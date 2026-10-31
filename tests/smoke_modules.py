@@ -10213,9 +10213,7 @@ def test_web_status_runtime_helpers():
         is_transient=lambda text: False,
         fallback_reason='',
     )
-    assert direct_raw_failure['api_status'].startswith('❌ Прямой доступ к api.telegram.org не проходит.')
-    assert 'Программа подбирает рабочий ключ из пула текущего режима' in direct_raw_failure['api_status']
-    assert 'Техническая ошибка записана в лог' in direct_raw_failure['api_status']
+    assert direct_raw_failure['api_status'] == web_status_runtime.telegram_api_refresh_message()
     assert 'HTTPSConnectionPool' not in direct_raw_failure['api_status']
     assert 'Max retries exceeded' not in direct_raw_failure['api_status']
     placeholder = web_status_runtime.build_web_status_snapshot(
@@ -10256,9 +10254,8 @@ def test_web_status_runtime_helpers():
         is_transient=lambda text: 'timeout' in text,
         fallback_reason='',
     )
-    assert fallback['socks_details'].endswith('доступен')
-    assert fallback['api_status'].startswith('⏳ Telegram API')
-    assert 'Программа подбирает рабочий ключ из пула текущего режима' in fallback['api_status']
+    assert fallback['socks_details'] == ''
+    assert fallback['api_status'] == web_status_runtime.telegram_api_refresh_message()
     attention = web_form_template._attention_items(
         {'api_status': '❌ Доступ к Telegram API через режим vless не проходит:'},
         {'used_percent': 0},

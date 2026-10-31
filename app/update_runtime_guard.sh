@@ -89,9 +89,9 @@ EOF
 bypass_apply_runtime_network_rules() {
     ipset_script="${BYPASS_IPSET_BOOT_SCRIPT:-/opt/etc/ndm/fs.d/100-ipset.sh}"
     redirect_script="${BYPASS_REDIRECT_SCRIPT:-/opt/etc/ndm/netfilter.d/100-redirect.sh}"
-    attempt=0
-    while [ "$attempt" -lt 4 ]; do
-        attempt=$((attempt + 1))
+    network_rules_attempt=0
+    while [ "$network_rules_attempt" -lt 4 ]; do
+        network_rules_attempt=$((network_rules_attempt + 1))
         [ ! -x "$ipset_script" ] || "$ipset_script" start >/dev/null 2>&1 || true
         if [ -x "$redirect_script" ]; then
             table=nat "$redirect_script" >/dev/null 2>&1 || true

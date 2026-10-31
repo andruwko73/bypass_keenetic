@@ -393,12 +393,12 @@ bypass_runtime_status_heartbeat() {
 
 start_updated_bot_transactionally() {
   load_runtime_guard "$BOT_RUNTIME_DIR/update_runtime_guard.sh" || return 1
-  attempt=0
-  while [ "$attempt" -lt 2 ]; do
-    attempt=$((attempt + 1))
-    runtime_start_attempt="$attempt"
+  update_start_attempt=0
+  while [ "$update_start_attempt" -lt 2 ]; do
+    update_start_attempt=$((update_start_attempt + 1))
+    runtime_start_attempt="$update_start_attempt"
     write_cli_update_status update true 88 Запуск \
-      "Проверяем готовность новой версии: попытка ${attempt}/2"
+      "Проверяем готовность новой версии: попытка ${update_start_attempt}/2"
     bypass_clear_stale_main_lock "$BOT_MAIN_PATH" || true
     start_rc=0
     "$BOT_SERVICE_PATH" start || start_rc=$?
@@ -411,7 +411,7 @@ start_updated_bot_transactionally() {
     bypass_capture_bot_start_failure \
       "$BOT_RUNTIME_DIR/error.log" \
       /opt/root/bypass-last-failed-update-bot.log \
-      "update-start-attempt-$attempt" >/dev/null 2>&1 || true
+      "update-start-attempt-$update_start_attempt" >/dev/null 2>&1 || true
     "$BOT_SERVICE_PATH" stop >/dev/null 2>&1 || true
     sleep 2
   done

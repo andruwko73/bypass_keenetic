@@ -134,25 +134,10 @@ def build_web_status_snapshot(
         socks_ok = bool(current_protocol.get('endpoint_ok'))
         socks_details = current_protocol.get('endpoint_message', '')
         api_status = api_status_from_protocol(proxy_mode, current_protocol, socks_ok, is_transient)
-    elif proxy_mode in PROXY_PROTOCOLS:
-        port = ports.get(proxy_mode)
-        if port:
-            socks_ok = check_socks5(port)
-            socks_state = 'доступен' if socks_ok else 'не отвечает как SOCKS5'
-            socks_details = f'Локальный SOCKS {proxy_mode} 127.0.0.1:{port}: {socks_state}'
-        api_status = api_status_from_runtime_check(
-            proxy_mode,
-            check_telegram_api(retries=0, retry_delay=0, connect_timeout=5, read_timeout=8),
-            socks_ok,
-            is_transient,
-        )
     else:
-        api_status = api_status_from_runtime_check(
-            'none',
-            check_telegram_api(retries=0, retry_delay=0, connect_timeout=5, read_timeout=8),
-            False,
-            is_transient,
-        )
+        # Rendering is cache-only. Network probes belong to background workers;
+        # even an empty/direct-mode snapshot must never wait for Telegram.
+        api_status = telegram_api_refresh_message()
     return {
         'state_label': state_label,
         'proxy_mode': proxy_mode,
