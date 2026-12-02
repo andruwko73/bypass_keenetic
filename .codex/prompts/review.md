@@ -7,4 +7,6 @@
 
 ## Proxy state recovery
 
+- Client refresh must distinguish bot readiness from polling. Test healthy API with polling false or missing; do not let JavaScript replace the server's cautious status with a false working-bot claim.
+
 - After a successful hot apply, verify subsequent controlled-load confirmation uses the committed logical config. Test stale/missing/corrupt receipts, PID reuse, API/I/O failure, pending transactions, manual supersession and bounded rollback. Never adopt unknown runtime from tags alone or require Telegram reachability for manual intent. Recovery must not run from GET or automatic failure fallback.
