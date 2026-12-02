@@ -20,6 +20,8 @@ def _proc_text(path, limit=4096):
 
 def _process_start_ticks(pid, proc_root='/proc'):
     fields = _proc_text(os.path.join(proc_root, str(int(pid)), 'stat')).rsplit(')', 1)[1].split()
+    if fields[0] in ('Z', 'X'):
+        return 0
     return int(fields[19])
 
 

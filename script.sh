@@ -1569,6 +1569,13 @@ run_update_prepare_step() {
   python3 -X utf8 - "$update_prepare_label" "$update_prepare_seconds" "$@" <<'PREPARE_PY'
 import os, queue, signal, subprocess, sys, threading, time
 label, seconds = sys.argv[1:3]
+cancelled = [0]
+def interrupted(signum, frame):
+    cancelled[0] = signum
+for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+    value = getattr(signal, name, None)
+    if value is not None:
+        signal.signal(value, interrupted)
 try:
     process = subprocess.Popen(sys.argv[3:], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1578,13 +1585,6 @@ except OSError as error:
     raise SystemExit(1)
 events = queue.Queue(maxsize=64)
 stop = threading.Event()
-cancelled = [0]
-def interrupted(signum, frame):
-    cancelled[0] = signum
-for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
-    value = getattr(signal, name, None)
-    if value is not None:
-        signal.signal(value, interrupted)
 def read_output():
     try:
         while not stop.is_set():
@@ -1640,6 +1640,13 @@ try:
             eof = True
         if eof and process.poll() is not None and events.empty():
             break
+except BaseException:
+    signal_child(hard=True)
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    raise
 finally:
     stop.set()
 if expired:

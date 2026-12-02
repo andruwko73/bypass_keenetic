@@ -129,3 +129,23 @@ def test_interrupted_wrapper_stops_its_own_child_group(tmp_path):
     finally:
         if process.poll() is None:
             process.kill();process.wait(timeout=3)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX child group and broken pipe')
+def test_lost_progress_reader_does_not_leave_running_child(tmp_path):
+    source = (ROOT / 'script.sh').read_text(encoding='utf-8')
+    code = source.split("<<'PREPARE_PY'\n", 1)[1].split('\nPREPARE_PY', 1)[0]
+    pid_file = tmp_path / 'owned-child.pid'
+    process = subprocess.Popen([sys.executable, '-X', 'utf8', '-', 'fixture', '60',
+                                'sh', '-c', 'echo $$ > "$1"; printf "ready\\n"; sleep 20', 'sh', str(pid_file)],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    process.stdout.close()
+    process.stdin.write(code.encode());process.stdin.close()
+    try:
+        assert process.wait(timeout=5) != 0
+        assert pid_file.is_file()
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+    finally:
+        if process.poll() is None:
+            process.kill();process.wait(timeout=3)

@@ -64,6 +64,14 @@ def test_same_pid_different_start_ticks_is_not_original_owner(proc):
     assert not result['running']
 
 
+def test_zombie_is_not_a_running_update_owner(proc):
+    process(proc, 77, argv=())
+    path = proc / '77/stat'
+    path.write_text(path.read_text().replace(') S ', ') Z '))
+    value = running(boot_id='boot-current', owner_pid=77, owner_start_ticks=100)
+    assert not update_status.reconcile_update_liveness(value, now=200, proc_root=str(proc))['running']
+
+
 @pytest.mark.parametrize('argv', [
     (b'python3', b'-c', b'import system_command_runtime; system_command_runtime.run_worker()'),
     (b'/bin/sh', b'/opt/root/backup-example/rollback.sh'),
