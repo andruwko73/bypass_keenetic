@@ -35,6 +35,9 @@ jobs:
       - name: Offline HTML and bounded update startup
         run: python -m pytest tests/test_web_readiness.py -q
 
+      - name: Interrupted updates and storage snapshot progress
+        run: python -m pytest tests/test_update_liveness.py tests/test_update_storage_progress.py -q
+
       - name: Manual key state recovery and offline intent
         run: python -m pytest tests/test_proxy_state_recovery.py tests/test_manual_key_policy.py -q
 

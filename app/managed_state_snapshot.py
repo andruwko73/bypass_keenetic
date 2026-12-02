@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+import time
 from contextlib import nullcontext
 
 
@@ -99,17 +100,28 @@ def _stored_link_content_path(snapshot_dir, source_path):
     return os.path.join(snapshot_dir, LINK_CONTENT_DIR_NAME, _snapshot_relative_path(source_path))
 
 
-def _copy_path(source, target):
+def _copy_path(source, target, progress=None):
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    def copy_file(source_file, target_file):
+        if progress is None:
+            return shutil.copy2(source_file, target_file, follow_symlinks=False)
+        if not stat.S_ISREG(os.lstat(source_file).st_mode):
+            raise ManagedStateSnapshotError('unsupported managed file type')
+        with open(source_file, 'rb') as reader, open(target_file, 'wb') as writer:
+            for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+                writer.write(chunk)
+                progress()
+        shutil.copystat(source_file, target_file, follow_symlinks=False)
+        return target_file
     if os.path.islink(source):
         os.symlink(os.readlink(source), target)
     elif os.path.isdir(source):
-        shutil.copytree(source, target, symlinks=True, copy_function=shutil.copy2)
+        shutil.copytree(source, target, symlinks=True, copy_function=copy_file)
     else:
-        shutil.copy2(source, target, follow_symlinks=False)
+        copy_file(source, target)
 
 
-def _path_fingerprint(path, include_modes):
+def _path_fingerprint(path, include_modes, progress=None):
     digest = hashlib.sha256()
     modes = {}
 
@@ -142,6 +154,8 @@ def _path_fingerprint(path, include_modes):
         with open(current, 'rb') as file:
             for chunk in iter(lambda: file.read(1024 * 1024), b''):
                 digest.update(chunk)
+                if progress:
+                    progress()
 
     visit(path, '.')
     return digest.hexdigest(), modes
@@ -151,8 +165,8 @@ def _path_digest(path):
     return _path_fingerprint(path, include_modes=True)[0]
 
 
-def _path_content_state(path):
-    return _path_fingerprint(path, include_modes=False)
+def _path_content_state(path, progress=None):
+    return _path_fingerprint(path, include_modes=False, progress=progress)
 
 
 def _legacy_regular_file_digest(path, mode):
@@ -233,7 +247,7 @@ def _apply_modes(path, modes):
         os.chmod(current, mode)
 
 
-def backup_managed_state(snapshot_dir, paths=None):
+def backup_managed_state(snapshot_dir, paths=None, progress=None):
     snapshot_dir = os.path.abspath(os.fspath(snapshot_dir))
     if os.path.lexists(snapshot_dir):
         raise ManagedStateSnapshotError('snapshot destination already exists')
@@ -241,13 +255,16 @@ def backup_managed_state(snapshot_dir, paths=None):
     os.makedirs(os.path.join(snapshot_dir, TREE_DIR_NAME), mode=0o700)
     os.chmod(snapshot_dir, 0o700)
     entries = []
-    for source_path in managed_paths:
+    for index, source_path in enumerate(managed_paths):
+        if progress:
+            progress(index, len(managed_paths))
         present = os.path.lexists(source_path)
         entry = {'path': source_path, 'present': present, 'sha256': '', 'modes': {}}
         if present:
             stored = _stored_path(snapshot_dir, source_path)
-            _copy_path(source_path, stored)
-            entry['sha256'], entry['modes'] = _path_content_state(stored)
+            pulse = (lambda: progress(index, len(managed_paths))) if progress else None
+            _copy_path(source_path, stored, progress=pulse)
+            entry['sha256'], entry['modes'] = _path_content_state(stored, progress=pulse)
             if os.path.islink(source_path) and (not os.path.exists(source_path) or os.path.isfile(source_path)):
                 link_content = {'present': os.path.isfile(source_path), 'sha256': '', 'mode': 0}
                 if link_content['present']:
@@ -255,10 +272,12 @@ def backup_managed_state(snapshot_dir, paths=None):
                     os.makedirs(os.path.dirname(stored_content), exist_ok=True)
                     resolved_source = os.path.realpath(source_path)
                     link_content['mode'] = stat.S_IMODE(os.stat(resolved_source).st_mode)
-                    shutil.copy2(resolved_source, stored_content)
-                    link_content['sha256'] = _path_content_state(stored_content)[0]
+                    _copy_path(resolved_source, stored_content, progress=pulse)
+                    link_content['sha256'] = _path_content_state(stored_content, progress=pulse)[0]
                 entry['link_content'] = link_content
         entries.append(entry)
+    if progress:
+        progress(len(managed_paths), len(managed_paths))
     manifest = {'format': SNAPSHOT_FORMAT, 'entries': entries}
     manifest_path = os.path.join(snapshot_dir, MANIFEST_NAME)
     with open(manifest_path, 'x', encoding='utf-8') as file:
@@ -427,12 +446,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('backup', 'verify', 'restore'))
     parser.add_argument('snapshot_dir')
+    parser.add_argument('--progress', action='store_true')
     args = parser.parse_args(argv)
     with _application_apply_lock():
         if args.action == 'backup':
             if os.path.lexists('/opt/etc/bot/.proxy-apply/transaction.json'):
                 raise ManagedStateSnapshotError('Unfinished key transaction requires recovery before backup')
-            result = backup_managed_state(args.snapshot_dir)
+            last = [-1, 0.0]
+            def report(done, total):
+                now = time.monotonic()
+                if done != last[0] or now - last[1] >= 5:
+                    print(f'Резервная копия: {done} из {total} объектов.', flush=True)
+                    last[:] = [done, now]
+            report = report if args.progress else None
+            result = backup_managed_state(args.snapshot_dir, progress=report)
         elif args.action == 'verify':
             result = verify_managed_state(args.snapshot_dir)
         else:

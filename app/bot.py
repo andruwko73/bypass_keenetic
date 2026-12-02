@@ -10396,8 +10396,7 @@ def _shared_command_job_running(state=None, source=None):
         return False
     if source and state.get('source') != source:
         return False
-    started_at = float(state.get('started_at') or 0)
-    return bool(started_at and time.time() - started_at < COMMAND_JOB_STALE_AFTER)
+    return update_status.command_job_running(state, stale_after=COMMAND_JOB_STALE_AFTER)
 
 
 def _web_background_command_code(command):
@@ -10521,6 +10520,7 @@ def _start_web_command(command):
             progress_label=state.get('progress_label', ''),
             message='Команда запущена',
             started_at=state['started_at'],
+            owner_pid=0,
         )
         _record_event('web_command_start', label, source='web', protocol='system', service=command)
     _write_json_file(TELEGRAM_COMMAND_JOB_FILE, {

@@ -579,6 +579,20 @@ def run_worker(
     if not command:
         _remove_file(job_file)
         return 2
+    if command in update_status.UPDATE_COMMANDS:
+        job.update(update_status.update_owner_identity())
+        _write_json(job_file, job)
+        if source == 'web' and command != 'rollback_update':
+            update_path = os.path.join(os.path.dirname(job_file), 'update_status.json')
+            previous = update_status.read_update_status(update_path, reconcile=False)
+            update_status.write_update_status(
+                command=command, running=True,
+                progress=previous.get('progress', 5),
+                progress_label=previous.get('progress_label', 'Подготовка'),
+                message=previous.get('message', 'Команда запущена'),
+                started_at=job.get('started_at'),
+                path=update_path,
+            )
     if command == 'rollback_update':
         time.sleep(1.0)
     executor = execute or execute_command

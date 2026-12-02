@@ -1280,6 +1280,7 @@ write_rollback_update_status() {
   progress_label="\${3:-Откат}"
   message="\${4:-Выполняется откат обновления}"
   PYTHONPATH="\$BACKUP_DIR/.rollback-tools" python3 - "\$running" "\$progress" "\$progress_label" "\$message" <<'PY' >/dev/null 2>&1 || true
+import os
 import sys
 import update_status
 
@@ -1291,6 +1292,7 @@ update_status.write_update_status(
     progress_label=progress_label,
     message=message,
     sync_web=True,
+    owner_pid=os.getppid(),
 )
 PY
 }
@@ -1560,6 +1562,23 @@ ensure_runtime_legacy_paths() {
   fi
 }
 
+run_update_prepare_step() {
+  update_prepare_label="$1"
+  update_prepare_seconds="$2"
+  shift 2
+  if ! command -v timeout >/dev/null 2>&1; then
+    echo "Ошибка: команда timeout недоступна; текущая программа не изменена."
+    return 1
+  fi
+  if timeout -k 10 "$update_prepare_seconds" "$@"; then
+    return 0
+  else
+    update_prepare_code=$?
+    echo "Не завершён этап: $update_prepare_label (код $update_prepare_code). Установка файлов не начата."
+    return "$update_prepare_code"
+  fi
+}
+
 write_cli_update_status() {
   command="${1:-update}"
   running="${2:-true}"
@@ -1660,6 +1679,16 @@ status = {
     'updated_at': now,
     'finished_at': 0 if is_running else now,
 }
+if is_running:
+    try:
+        owner_pid = os.getppid()
+        with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as file:
+            owner_boot = file.read(100).strip()
+        with open('/proc/%s/stat' % owner_pid, encoding='ascii') as file:
+            owner_ticks = int(file.read(4096).rsplit(')', 1)[1].split()[19])
+        status.update(boot_id=owner_boot, owner_pid=owner_pid, owner_start_ticks=owner_ticks)
+    except (OSError, ValueError, IndexError):
+        pass
 write_json(status_path, status)
 if matching_web_job:
     web_progress = max(0, min(100, int_value(web_state.get('progress'))))
@@ -2540,13 +2569,21 @@ if [ "$1" = "-update" ]; then
     download_update_file "$(repo_file_url managed_state_snapshot.py)" \
       "$stage_dir/managed_state_snapshot.py" "SNAPSHOT_FORMAT" "managed_state_snapshot.py" || exit 1
     mkdir -m 700 "$backup_dir"
-    PYTHONPATH="$stage_dir" python3 "$stage_dir/managed_state_snapshot.py" backup "$backup_dir/full-state" || exit 1
+    echo "Создаём резервную копию настроек перед обновлением."
+    write_cli_update_status update true 5 "Резервная копия" "Сохраняем настройки; установка файлов ещё не начата"
+    PYTHONPATH="$stage_dir" run_update_prepare_step "Резервная копия" 600 \
+      python3 -u "$stage_dir/managed_state_snapshot.py" backup "$backup_dir/full-state" --progress || exit 1
     mkdir -m 700 "$backup_dir/.rollback-tools"
     cp -p "$stage_dir/managed_state_snapshot.py" "$backup_dir/.rollback-tools/managed_state_snapshot.py"
     chmod 600 "$backup_dir/.rollback-tools/managed_state_snapshot.py"
 
     ensure_entware_dns
-    opkg update > /dev/null 2>&1
+    echo "Обновляем каталог пакетов Entware."
+    write_cli_update_status update true 6 "Пакеты" "Обновляем каталог пакетов Entware"
+    if ! run_update_prepare_step "Каталог пакетов Entware" 120 opkg update >/dev/null 2>&1; then
+      echo "Предупреждение: каталог пакетов не обновлён; используем сохранённый каталог."
+    fi
+    echo "Проверяем пакет основного прокси."
     core_proxy_pkg=$(detect_core_proxy_package)
     opkg install "$core_proxy_pkg" > /dev/null 2>&1 || true
     for legacy_pkg in obfs4 tor-geoip tor; do

@@ -64,8 +64,8 @@ def start_background_command(
 ):
     now = time.time if now is None else now
     state = read_json_file(job_file, {}) or {}
-    started_at = float(state.get('started_at', 0) or 0)
-    if state.get('running') and started_at and now() - started_at < stale_after:
+    import update_status
+    if update_status.command_job_running(state, stale_after=stale_after, now=now()):
         return False, JOB_ALREADY_RUNNING_MESSAGE
 
     write_json_file(job_file, {
