@@ -29,6 +29,9 @@ jobs:
       - name: Python compile
         run: python -m compileall -q .
 
+      - name: Telegram polling status regression
+        run: node tests/test_topbar_polling.js
+
       - name: Offline HTML and bounded update startup
         run: python -m pytest tests/test_web_readiness.py -q
 
