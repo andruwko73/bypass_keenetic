@@ -22,6 +22,14 @@ from xray_live_apply import (
 )
 
 
+class RuntimeStateChanged(LiveApplyError):
+    """A positive local mismatch, distinct from an API/storage failure."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__('Runtime is not attested: ' + code)
+
+
 class ProxyLiveRuntime:
     """Executor for an attested, fixed-balancer core.
 
@@ -118,6 +126,97 @@ class ProxyLiveRuntime:
         disk, _ = _regular(self.config_path, 2 * 1024 * 1024)
         return (disk is not None and json.loads(disk) == self.config_for_load(logical) and
                 state['observed'] == self._observe(state['targets']))
+
+    def require_confirmed(self, current):
+        """Never translate failed observation/I/O into permission to restart."""
+        self._owned()
+        if self.bundle.pending() or self.pending_path.exists() or self.pending_path.is_symlink():
+            raise LiveApplyError('An earlier transaction requires recovery')
+        try:
+            state = self._receipt()
+        except LiveApplyError:
+            raise RuntimeStateChanged('receipt_invalid') from None
+        if state is None:
+            raise RuntimeStateChanged('receipt_missing')
+        identity = self.identity()
+        if not identity:
+            raise RuntimeStateChanged('process_missing')
+        if state['process_identity'] != identity:
+            raise RuntimeStateChanged('process_changed')
+        if state['fingerprint'] != config_fingerprint(current):
+            raise RuntimeStateChanged('logical_changed')
+        disk, _ = _regular(self.config_path, 2 * 1024 * 1024)
+        try:
+            matches = disk is not None and json.loads(disk) == self.config_for_load(current)
+        except (ValueError, TypeError):
+            matches = False
+        if not matches:
+            raise RuntimeStateChanged('config_changed')
+        if self._observe(state['targets']) != state['observed']:
+            raise RuntimeStateChanged('runtime_changed')
+        if identity != self.identity():
+            raise RuntimeStateChanged('process_changed')
+        return state, identity
+
+    def reconcile_manual(self, current, *, ticket, restart):
+        """Explicit manual intent may reload saved settings once, never GET/auto.
+
+        Unknown runtime is not adopted from tags or a successful network probe.
+        Validate known settings, journal the file, then confirm a NEW process.
+        One additional restart is reserved exclusively for failed-load rollback.
+        """
+        self._owned()
+        self.coordinator.require_current(ticket)
+        try:
+            self.require_confirmed(current)
+            return None
+        except RuntimeStateChanged as error:
+            reason = error.code
+        if self.resource_guard is not None and self.resource_guard() is not True:
+            raise LiveApplyError('Insufficient resource budget for controlled recovery')
+        candidate = self.config_for_load(current)
+        self.api.validate(candidate)
+        self.coordinator.require_current(ticket)
+        previous_identity = self.identity()
+        _atomic_json(self.pending_path, {'phase': 'manual_reconcile', 'reason': reason})
+        started = False
+        try:
+            self.bundle.prepare({self.config_path: json.dumps(candidate, ensure_ascii=False).encode('utf-8')})
+
+            def activate():
+                nonlocal started
+                self.coordinator.require_current(ticket)
+                started = True
+                if restart() is not True:
+                    return False
+                self._inspect_controlled_load(current, previous_identity)
+                self.coordinator.require_current(ticket)
+                return True
+
+            self.bundle.commit(after_write=activate)
+        except Exception as cause:
+            try:
+                outcome = self.bundle.recover()
+                if outcome == 'committed':
+                    self.register_controlled_load(current, previous_identity=previous_identity,
+                                                  generation=ticket.generation)
+                    self.coordinator.require_current(ticket)
+                    return reason
+                if started:
+                    # Restore the former disk config, but do NOT attest unknown
+                    # runtime as current. A later explicit action may reconcile.
+                    if restart() is not True:
+                        raise LiveApplyError('Recovery rollback restart failed')
+                self._clear_pending()
+            except Exception:
+                raise LiveApplyError('Manual recovery is uncertain') from None
+            if isinstance(cause, StaleApply):
+                raise cause
+            raise LiveApplyError('Manual recovery failed; previous config restored') from cause
+        self.register_controlled_load(current, previous_identity=previous_identity,
+                                      generation=ticket.generation)
+        self.coordinator.require_current(ticket)
+        return reason
 
     def _observe(self, targets):
         return self.api.observation([balancer_tag(tag) for tag in targets])
@@ -230,7 +329,13 @@ class ProxyLiveRuntime:
             protocol = json.loads(pending).get('logical_tag', '').removeprefix('proxy-')
             if protocol in self.service_protocols and self.service_apply(protocol) is not True:
                 raise LiveApplyError('Dependent service recovery was not confirmed')
-        state = self._receipt()
+        try:
+            state = self._receipt()
+        except LiveApplyError:
+            # The journal has already been recovered. A bad receipt must not
+            # prevent the caller from validating/loading saved settings anew.
+            # It is not accepted as evidence and is replaced only after load.
+            state = None
         self.coordinator.recover_abandoned_manual(minimum_generation=(state or {}).get('generation', 0))
         return result
 
@@ -310,14 +415,8 @@ class ProxyLiveRuntime:
         new_out = {item['tag']: item for item in desired['outbounds']}
         if self.bundle.pending() or self.pending_path.exists() or self.pending_path.is_symlink():
             raise LiveApplyError('An earlier transaction requires recovery')
-        state = self._receipt()
-        identity = self.identity()
-        if (not identity or state is None or state['process_identity'] != identity or
-                state['fingerprint'] != config_fingerprint(current)):
-            raise LiveApplyError('Runtime is not attested; a controlled check is required')
-        observed = self._observe(state['targets'])
-        if observed != state['observed']:
-            raise LiveApplyError('Runtime changed outside the coordinator')
+        state, identity = self.require_confirmed(current)
+        observed = state['observed']
         self.coordinator.require_current(ticket)
         if not self.hysteria_guard.check(new_out[logical_tag], identity):
             # Official core cannot accept changed auth/TLS at a cached HY2

@@ -17086,6 +17086,14 @@ def _try_live_key_apply(proto, key, *, require_health=True, automatic=False):
     try:
         ticket = proxy_apply_control.active_ticket()
         current, desired = _logical_proxy_config(), _logical_proxy_config({proto: key})
+        reconciled = None
+        if not require_health and not automatic:
+            reconcile = getattr(backend, 'reconcile_manual', None)
+            if callable(reconcile):
+                reconciled = reconcile(current, ticket=ticket,
+                                       restart=lambda: _restart_cold_key_runtime(None))
+                if reconciled:
+                    _write_runtime_log(f'Key apply runtime reconciled: protocol={proto} reason={reconciled}')
         result = backend.try_apply(
             proto, key, current=current, desired=desired, ticket=ticket,
             verify=lambda: _live_key_data_check(proto, key),
@@ -17104,6 +17112,9 @@ def _try_live_key_apply(proto, key, *, require_health=True, automatic=False):
         raise RuntimeError(message) from None
     if requires_common_restart(result):
         return ApplyRequirement.COMMON_CORE_RESTART
+    # A later controlled service restart must confirm the last committed
+    # config, not the one prepared before an earlier successful hot switch.
+    globals()['proxy_live_prepared_config'] = desired
     if result == 'unhealthy':
         raise RuntimeError('Ключ сохранён, но передача данных через него сейчас не подтверждена. '
                            'Xray не перезапускался.')
@@ -17120,6 +17131,8 @@ def _try_live_key_apply(proto, key, *, require_health=True, automatic=False):
                     f' Отдельная служба {label} остановлена.')
     if result == 'hot_cleanup_pending':
         message += ' Очистка прежнего обработчика отложена; следующая смена требует восстановления.'
+    if reconciled:
+        message = ('Состояние Xray восстановлено с контролируемым перезапуском. ' + message)
     return message
 
 

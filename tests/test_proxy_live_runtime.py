@@ -146,7 +146,7 @@ def test_failed_candidate_preserves_key_config_and_receipt(setup, monkeypatch, f
 def test_external_api_change_blocks_apply_without_cold_fallback(setup):
     runtime, config, _ = setup
     runtime.api.handlers['external'] = {'protocol': 'freedom'}
-    with pytest.raises(LiveApplyError, match='outside the coordinator'):
+    with pytest.raises(LiveApplyError, match='runtime_changed'):
         apply(runtime, config)
     assert runtime.api.calls == []
 

@@ -2977,7 +2977,7 @@
             }
             const web = snapshot.web || {};
             const apiStatus = String(web.api_status || '').trim();
-            if (ENABLE_TELEGRAM && webStatusIsPending(apiStatus)) {
+            if (ENABLE_TELEGRAM && (!apiStatus || webStatusIsPending(apiStatus))) {
                 return ['info', 'Статус обновляется', 'Проверяется актуальное состояние', botReady];
             }
             if (ENABLE_TELEGRAM && apiStatusRequiresAttention(apiStatus)) {

@@ -158,7 +158,7 @@ def _topbar_status_item(status, router_health, pool_summary_note, enable_key_poo
         _api_status_is_pending_refresh(api_status) or
         _api_status_is_pending_refresh(override_text)
     )
-    if enable_telegram and pending_refresh:
+    if enable_telegram and (pending_refresh or not api_status):
         return 'info', 'Статус обновляется', 'Проверяется актуальное состояние'
     if enable_telegram and bot_ready and not bot_polling:
         failure_text = override_text or api_status
