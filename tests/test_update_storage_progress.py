@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -83,6 +84,7 @@ def test_preinstall_deadline_stops_slow_step_and_preserves_current_program(tmp_p
     function = re.search(r'^run_update_prepare_step\(\) \{\n.*?^\}', source, re.M | re.S).group(0)
     program = tmp_path / 'current-program'
     program.write_text('working')
+    function = function.replace('python3 -X utf8 - ', shlex.quote(sys.executable.replace('\\', '/')) + ' -X utf8 - ', 1)
     harness = function + '\nrun_update_prepare_step fixture 1 sleep 5\n'
     started = time.monotonic()
     result = subprocess.run([bash, '-s'], input=harness, text=True, encoding='utf-8',
@@ -91,3 +93,39 @@ def test_preinstall_deadline_stops_slow_step_and_preserves_current_program(tmp_p
     assert time.monotonic() - started < 4
     assert 'Установка файлов не начата' in result.stdout
     assert program.read_text() == 'working'
+
+
+@pytest.mark.parametrize('code', [0, 7])
+def test_deadline_forwards_actual_progress_and_child_result(code):
+    bash = r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else shutil.which('bash')
+    source = (ROOT / 'script.sh').read_text(encoding='utf-8')
+    function = re.search(r'^run_update_prepare_step\(\) \{\n.*?^\}', source, re.M | re.S).group(0)
+    function = function.replace('python3 -X utf8 - ', shlex.quote(sys.executable.replace('\\', '/')) + ' -X utf8 - ', 1)
+    harness = function + f'''\nrun_update_prepare_step fixture 5 sh -c 'printf "copy-progress\\n"; exit {code}'\n'''
+    result = subprocess.run([bash, '-s'], input=harness, text=True, encoding='utf-8', capture_output=True, timeout=5)
+    assert result.returncode == code and 'copy-progress' in result.stdout
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX process-group termination')
+def test_interrupted_wrapper_stops_its_own_child_group(tmp_path):
+    import signal
+    source = (ROOT / 'script.sh').read_text(encoding='utf-8')
+    code = source.split("<<'PREPARE_PY'\n", 1)[1].split('\nPREPARE_PY', 1)[0]
+    pid_file = tmp_path / 'owned-child.pid'
+    process = subprocess.Popen([sys.executable, '-X', 'utf8', '-', 'fixture', '60',
+                                'sh', '-c', 'echo $$ > "$1"; sleep 20', 'sh', str(pid_file)],
+                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    process.stdin.write(code.encode());process.stdin.close()
+    try:
+        deadline = time.monotonic() + 3
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert pid_file.is_file()
+        child = int(pid_file.read_text())
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=8) == 143
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    finally:
+        if process.poll() is None:
+            process.kill();process.wait(timeout=3)

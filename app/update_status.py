@@ -79,6 +79,8 @@ def update_process_liveness(status, *, now=None, proc_root='/proc'):
                 continue
             if ((b'-update' in argv and any(a.endswith(b'/script.sh') or a == b'script.sh' for a in argv))
                     or any(a.endswith(b'/rollback.sh') for a in argv)
+                    or any(a.endswith(b'/managed_state_snapshot.py') and
+                           (b'/update-' in a or b'/backup-' in a) for a in argv)
                     or any(b'system_command_runtime' in a and b'run_worker(' in a for a in argv)):
                 return 'alive'
         return 'unknown' if uncertain else 'dead'

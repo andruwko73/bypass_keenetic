@@ -67,6 +67,8 @@ def test_same_pid_different_start_ticks_is_not_original_owner(proc):
 @pytest.mark.parametrize('argv', [
     (b'python3', b'-c', b'import system_command_runtime; system_command_runtime.run_worker()'),
     (b'/bin/sh', b'/opt/root/backup-example/rollback.sh'),
+    (b'python3', b'/opt/root/update-example/managed_state_snapshot.py', b'backup'),
+    (b'python3', b'/opt/root/backup-example/.rollback-tools/managed_state_snapshot.py', b'restore'),
 ])
 def test_worker_handover_remains_running(proc, argv):
     process(proc, 123, argv=argv)

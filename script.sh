@@ -1566,17 +1566,90 @@ run_update_prepare_step() {
   update_prepare_label="$1"
   update_prepare_seconds="$2"
   shift 2
-  if ! command -v timeout >/dev/null 2>&1; then
-    echo "Ошибка: команда timeout недоступна; текущая программа не изменена."
-    return 1
-  fi
-  if timeout -k 10 "$update_prepare_seconds" "$@"; then
-    return 0
-  else
-    update_prepare_code=$?
-    echo "Не завершён этап: $update_prepare_label (код $update_prepare_code). Установка файлов не начата."
-    return "$update_prepare_code"
-  fi
+  python3 -X utf8 - "$update_prepare_label" "$update_prepare_seconds" "$@" <<'PREPARE_PY'
+import os, queue, signal, subprocess, sys, threading, time
+label, seconds = sys.argv[1:3]
+try:
+    process = subprocess.Popen(sys.argv[3:], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               start_new_session=(os.name == 'posix'))
+except OSError as error:
+    print(f'Не удалось запустить этап: {label} ({type(error).__name__}).', flush=True)
+    raise SystemExit(1)
+events = queue.Queue(maxsize=64)
+stop = threading.Event()
+cancelled = [0]
+def interrupted(signum, frame):
+    cancelled[0] = signum
+for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+    value = getattr(signal, name, None)
+    if value is not None:
+        signal.signal(value, interrupted)
+def read_output():
+    try:
+        while not stop.is_set():
+            line = process.stdout.readline(65536)
+            while not stop.is_set():
+                try:
+                    events.put(line, timeout=.1)
+                    break
+                except queue.Full:
+                    pass
+            if not line:
+                return
+    except OSError:
+        pass
+threading.Thread(target=read_output, daemon=True).start()
+def signal_child(hard=False):
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == 'posix':
+            os.killpg(process.pid, signal.SIGKILL if hard else signal.SIGTERM)
+        elif hard:
+            process.kill()
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
+deadline = time.monotonic() + max(1., float(seconds))
+eof = False
+expired = False
+try:
+    while True:
+        if cancelled[0] or time.monotonic() >= deadline:
+            expired = True
+            signal_child()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                signal_child(hard=True)
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            break
+        try:
+            line = events.get(timeout=.1)
+        except queue.Empty:
+            line = None
+        if line:
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+        elif line == b'':
+            eof = True
+        if eof and process.poll() is not None and events.empty():
+            break
+finally:
+    stop.set()
+if expired:
+    print(f'Не завершён этап: {label}. Установка файлов не начата.', flush=True)
+    raise SystemExit(128 + cancelled[0] if cancelled[0] else 124)
+code = process.returncode
+if code:
+    print(f'Не завершён этап: {label} (код {code}). Установка файлов не начата.', flush=True)
+raise SystemExit(code if code is not None and code >= 0 else 1)
+PREPARE_PY
 }
 
 write_cli_update_status() {
