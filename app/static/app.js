@@ -27,6 +27,9 @@
             hysteria2: 'Hysteria2'
         };
         let statusPollTimer = null;
+        let statusRequest = null;
+        let commandRequest = null;
+        let resumeCommand = false;
         let statusPollUntil = 0;
         let poolProbeWasRunning = false;
         let latestPoolProbeProgress = null;
@@ -1156,7 +1159,7 @@
                 });
             }).then(function(payload) {
                 if ((panel.dataset.listEpoch || '0') !== epoch) return;
-                if (textarea) {
+                if (textarea && textarea.value === textarea.defaultValue) {
                     textarea.value = String(payload.content || '');
                     textarea.defaultValue = textarea.value;
                     textarea.disabled = bulkRoutePending;
@@ -3151,12 +3154,17 @@
                 return;
             }
             statusPollTimer = null;
+            if (statusRequest) return;
+            statusRequest = new AbortController();
+            const deadline = window.setTimeout(() => statusRequest?.abort(), 12000);
             fetch('/api/status?compact=1&lite=1', {
+                signal: statusRequest.signal,
                 headers: {'Accept': 'application/json'},
                 cache: 'no-store'
             })
                 .then(function(response) { return response.json(); })
                 .then(function(payload) {
+                    if (payload.ok === false || document.hidden) return;
                     const pending = updateWebStatus(payload);
                     if (pending) {
                         statusPollUntil = Math.max(statusPollUntil, Date.now() + 30000);
@@ -3166,7 +3174,9 @@
                 })
                 .catch(function() {})
                 .finally(function() {
-                    if (!document.hidden) {
+                    window.clearTimeout(deadline);
+                    statusRequest = null;
+                    if (!document.hidden && !statusPollTimer) {
                         const delay = Date.now() < statusPollUntil ? STATUS_ACTIVE_POLL_MS : STATUS_IDLE_POLL_MS;
                         statusPollTimer = window.setTimeout(pollStatus, delay);
                     }
@@ -3178,7 +3188,7 @@
                 return;
             }
             statusPollUntil = Math.max(statusPollUntil, Date.now() + durationMs);
-            if (!statusPollTimer && !document.hidden) {
+            if (!statusPollTimer && !statusRequest && !document.hidden) {
                 const initialDelay = Math.max(0, Number(initialDelayMs || 0));
                 if (initialDelay > 0) {
                     statusPollTimer = window.setTimeout(pollStatus, initialDelay);
@@ -3501,12 +3511,17 @@
                 return;
             }
             commandPollTimer = null;
+            if (document.hidden || commandRequest) { resumeCommand = true; return; }
+            commandRequest = new AbortController();
+            const deadline = window.setTimeout(() => commandRequest?.abort(), 12000);
             fetch('/api/command_state', {
+                signal: commandRequest.signal,
                 headers: {'Accept': 'application/json'},
                 cache: 'no-store'
             })
                 .then(function(response) { return response.json(); })
                 .then(function(payload) {
+                    if (payload.ok === false) throw new Error('state');
                     const running = showCommandState(payload);
                     if (running) {
                         scheduleActionMessageHide(2500);
@@ -3518,7 +3533,11 @@
                     }
                 })
                 .catch(function() {
-                    commandPollTimer = window.setTimeout(pollCommandState, 6000);
+                    if (!document.hidden) commandPollTimer = window.setTimeout(pollCommandState, 6000);
+                    else resumeCommand = true;
+                }).finally(function() {
+                    window.clearTimeout(deadline);
+                    commandRequest = null;
                 });
         }
 
@@ -3590,13 +3609,25 @@
             }
             titleNode.textContent = title || 'Подтверждение';
             messageNode.textContent = message || 'Подтвердите действие';
+            const previousFocus = document.activeElement;
             modal.classList.remove('hidden');
+            cancelButton.focus();
             return new Promise(function(resolve) {
+                function keyboard(event) {
+                    if (event.key === 'Escape') { event.preventDefault(); cleanup(false); }
+                    if (event.key === 'Tab') {
+                        event.preventDefault();
+                        (document.activeElement === cancelButton ? acceptButton : cancelButton).focus();
+                    }
+                }
+                document.addEventListener('keydown', keyboard);
                 function cleanup(result) {
                     modal.classList.add('hidden');
                     cancelButton.removeEventListener('click', onCancel);
                     acceptButton.removeEventListener('click', onAccept);
                     modal.removeEventListener('click', onBackdrop);
+                    document.removeEventListener('keydown', keyboard);
+                    if (previousFocus) previousFocus.focus();
                     resolve(result);
                 }
                 function onCancel() { cleanup(false); }
@@ -4014,7 +4045,7 @@
                                 const card = form.closest('[data-protocol-card]');
                                 const textarea = card ? card.querySelector('[data-key-textarea]') : null;
                                 if (textarea) {
-                                    textarea.value = key;
+                                    if (textarea.value === key) textarea.value = '';
                                     autoResizeTextarea(textarea);
                                 }
                             }
@@ -4069,7 +4100,7 @@
                                     }
                                 }
                             }
-                            if (action === 'set-proxy') {
+                            if (ok && action === 'set-proxy') {
                                 const picker = document.getElementById('mode-picker');
                                 if (picker) {
                                     picker.classList.add('hidden');
@@ -4088,7 +4119,7 @@
                                     currentMode.textContent = selectedLabel;
                                 }
                             }
-                            if (action === 'set-app-mode') {
+                            if (ok && action === 'set-app-mode') {
                                 const picker = document.getElementById('app-mode-picker');
                                 if (picker) {
                                     picker.classList.add('hidden');
@@ -4107,7 +4138,7 @@
                                     }, Number(payload.reload_after_ms) || 1500);
                                 }
                             }
-                            if (action !== 'set-app-mode' && payload.reload_after_ms) {
+                            if (ok && action !== 'set-app-mode' && payload.reload_after_ms) {
                                 window.setTimeout(function() {
                                     window.location.reload();
                                 }, Number(payload.reload_after_ms) || 900);
@@ -4200,7 +4231,17 @@
                 }
             });
             document.addEventListener('visibilitychange', function() {
-                if (!document.hidden) {
+                if (document.hidden) {
+                    statusRequest?.abort();
+                    if (commandPollTimer || commandRequest) resumeCommand = true;
+                    window.clearTimeout(commandPollTimer);
+                    commandPollTimer = null;
+                    commandRequest?.abort();
+                } else {
+                    if (resumeCommand && !commandRequest && !commandPollTimer) {
+                        resumeCommand = false;
+                        pollCommandState();
+                    }
                     scheduleStatusPolling(30000);
                     if (poolProbeWasRunning) {
                         schedulePoolProbePolling(0);

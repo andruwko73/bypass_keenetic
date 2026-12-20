@@ -8630,6 +8630,15 @@ def _telegram_command_markup(menu_name):
 
 
 def _start_telegram_background_command(action, repo_owner, repo_name, chat_id, menu_name, branch='main'):
+    if not mutation_gate.acquire(blocking=False):
+        return False, 'Другая операция уже выполняется.'
+    try:
+        return _reserved_start_telegram_background_command(action, repo_owner, repo_name, chat_id, menu_name, branch)
+    finally:
+        mutation_gate.release()
+
+
+def _reserved_start_telegram_background_command(action, repo_owner, repo_name, chat_id, menu_name, branch='main'):
     return _telegram_start_background_command(
         job_file=TELEGRAM_COMMAND_JOB_FILE,
         action=action,
@@ -10399,7 +10408,7 @@ def _shared_command_job_running(state=None, source=None):
     return update_status.command_job_running(state, stale_after=COMMAND_JOB_STALE_AFTER)
 
 
-def _web_background_command_code(command):
+def _web_background_command_code(command, job_id=None):
     module_dir = os.path.dirname(BOT_SOURCE_PATH)
     return (
         'import os, sys; '
@@ -10407,7 +10416,7 @@ def _web_background_command_code(command):
         f"sys.path.insert(0, {module_dir!r}); "
         'import system_command_runtime as command_runtime; '
         f'raise SystemExit(command_runtime.run_worker({TELEGRAM_COMMAND_JOB_FILE!r}, '
-        f'{TELEGRAM_COMMAND_RESULT_FILE!r}, {WEB_COMMAND_STATE_FILE!r}))'
+        f'{TELEGRAM_COMMAND_RESULT_FILE!r}, {WEB_COMMAND_STATE_FILE!r}, expected_id={job_id!r}))'
     )
 
 
@@ -10491,6 +10500,15 @@ def _consume_web_flash_message():
 
 
 def _start_web_command(command):
+    if not mutation_gate.acquire(blocking=False):
+        return False, 'Другая операция уже выполняется.'
+    try:
+        return _reserved_start_web_command(command)
+    finally:
+        mutation_gate.release()
+
+
+def _reserved_start_web_command(command):
     label = _web_command_label(command)
     job_state = _read_json_file(TELEGRAM_COMMAND_JOB_FILE, {}) or {}
     if _shared_command_job_running(job_state):
@@ -10523,8 +10541,10 @@ def _start_web_command(command):
             owner_pid=0,
         )
         _record_event('web_command_start', label, source='web', protocol='system', service=command)
+    job_id = os.urandom(16).hex()
     _write_json_file(TELEGRAM_COMMAND_JOB_FILE, {
         'running': True,
+        'job_id': job_id,
         'source': 'web',
         'command': command,
         'repo_owner': fork_repo_owner,
@@ -10532,14 +10552,26 @@ def _start_web_command(command):
         'branch': 'main',
         'started_at': state['started_at'],
     })
-    subprocess.Popen(
-        [sys.executable, '-c', _web_background_command_code(command)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+    try:
+        subprocess.Popen(
+            [sys.executable, '-c', _web_background_command_code(command, job_id)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        if (_read_json_file(TELEGRAM_COMMAND_JOB_FILE, {}) or {}).get('job_id') == job_id:
+            _write_json_file(TELEGRAM_COMMAND_JOB_FILE, {})
+            state.update(running=False, finished_at=time.time(), success=False,
+                         result='Не удалось запустить процесс команды.')
+            _write_web_command_state_file(state)
+            with web_command_lock:
+                web_command_state.update(state)
+            if command in WEB_UPDATE_COMMANDS:
+                update_status.finish_update_status(command, state['result'], progress=0)
+        return False, 'Не удалось запустить команду.'
     return True, f'⏳ Команда "{label}" запущена. Статус обновится без перезагрузки страницы'
 
 
@@ -11774,13 +11806,15 @@ def _forget_unreferenced_key_probes(key_values, pools=None):
     return _forget_key_probes([value for value in candidates if value not in referenced])
 
 
-def _delete_pool_key(proto, key_value):
+def _delete_pool_key(proto, key_value, *, preserve_active=False):
     final_pools = None
     with key_pool_lock:
         pools, removed = _key_pool_store().delete_pool_key(_key_pool_store().load_key_pools(KEY_POOLS_PATH), proto, key_value)
         if not removed:
             raise ValueError('\u041a\u043b\u044e\u0447 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d \u0432 \u043f\u0443\u043b\u0435.')
         current_key = (_load_current_keys().get(proto) or '').strip()
+        if preserve_active and current_key == key_value:
+            raise ValueError('Активный ключ изменился. Перечитайте пул.')
         was_current = bool(current_key and current_key == key_value)
         keys = _dedupe_key_list(pools.get(proto, []) or [])
         promoted_key = ''
@@ -11827,12 +11861,15 @@ def _delete_pool_key(proto, key_value):
         _invalidate_pool_data_cache()
 
 
-def _clear_pool(proto):
+def _clear_pool(proto, *, preserve_active=False):
     current_removed = False
     with key_pool_lock:
         pools, removed_keys = _key_pool_store().clear_pool(_key_pool_store().load_key_pools(KEY_POOLS_PATH), proto)
         current_key = (_load_current_keys().get(proto) or '').strip()
-        if current_key and current_key in removed_keys:
+        if preserve_active and current_key:
+            pools[proto] = [current_key]
+            removed_keys = [key for key in removed_keys if key != current_key]
+        elif current_key and current_key in removed_keys:
             current_removed = True
             _pool_delete_context.removed_keys = tuple(removed_keys)
             try:
@@ -15535,6 +15572,46 @@ def _handle_pool_protocol_callback(call_id, action, data, chat_id, proto):
 
 # список смайлов для меню
 #  ✅ ❌ ♻️ 📃 📆 🔑 📄 ❗ ️⚠️ ⚙️ 📝 📆 🗑 📄️⚠️ 🔰 ❔ ‼️ 📑
+
+# Optional package lives outside the core update tree. No extra listener by default.
+_mini = None
+mutation_gate = threading.RLock()
+
+
+def _start_optional_mini():
+    global _mini
+    config_path = '/opt/etc/bk_mini.json'
+    if not os.path.isfile(config_path):
+        return
+    try:
+        import importlib.util
+        from pathlib import Path
+        root = Path('/opt/etc/bk_mini')
+        spec = importlib.util.spec_from_file_location('bk_mini', root / '__init__.py')
+        package = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = package
+        spec.loader.exec_module(package)
+        _mini = package.Runtime(sys.modules[__name__], Path(config_path)).start()
+    except Exception:
+        _write_runtime_log('Mini App unavailable. Check the local package and settings.')
+
+
+def _mini_button(message, explicit=False):
+    if _mini is None:
+        return
+    try:
+        _mini.telegram(message, explicit=explicit)
+    except Exception:
+        _write_runtime_log('Mini App button unavailable')
+
+
+@bot.message_handler(commands=['mini'])
+def mini_panel(message):
+    authorized, _ = _authorize_message(message, 'mini')
+    if authorized:
+        _mini_button(message, explicit=True)
+
+
 @bot.message_handler(commands=['start'])
 def start(message):
     authorized, reason = _authorize_message(message, 'start')
@@ -15544,6 +15621,7 @@ def start(message):
     _set_chat_menu_state(message.chat.id, level=0, bypass=None)
     markup = _build_main_menu_markup()
     bot.send_message(message.chat.id, '✅ Добро пожаловать в меню!', reply_markup=markup)
+    _mini_button(message)
 
 
 @bot.callback_query_handler(func=lambda call: bool((getattr(call, 'data', '') or '').startswith('pool:')))
@@ -16161,6 +16239,7 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
 
 
         return render_web_form(
+            mini_available=_mini is not None and self._request_host_is_local(),
             APP_BRANCH_DESCRIPTION=APP_BRANCH_DESCRIPTION,
             APP_BRANCH_LABEL=APP_BRANCH_LABEL,
             APP_VERSION_LABEL=APP_VERSION_LABEL,
@@ -16238,6 +16317,8 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
             return
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if path == '/mini-access' and _mini is not None and not _update_maintenance_active():
+            return _mini.admin(self)
         if _update_maintenance_active():
             maintenance_status = update_status.read_update_status()
             if path == '/api/command_state':
@@ -16337,7 +16418,15 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
                 return
             if not self._ensure_csrf_allowed(data):
                 return
-            action = _web_post_actions().dispatch(_web_action_context(), path, data)
+            if path == '/mini-access' and _mini is not None:
+                return _mini.admin(self, data)
+            if not mutation_gate.acquire(blocking=False):
+                self._send_json({'ok': False, 'result': 'Другая операция уже выполняется.'}, status=409)
+                return
+            try:
+                action = _web_post_actions().dispatch(_web_action_context(), path, data)
+            finally:
+                mutation_gate.release()
             if action is None:
                 self._send_html('<h1>404 Not Found</h1>', status=404)
                 return
@@ -17268,6 +17357,8 @@ def main():
         _start_youtube_edge_prefetch_thread()
         _start_telegram_call_learning_auto_thread()
     start_http_server()
+    if telegram_enabled:
+        _start_optional_mini()
     _restart_core_proxy_at_startup()
     _mark_bot_ready_from_autostart()
     _restore_startup_proxy_mode()

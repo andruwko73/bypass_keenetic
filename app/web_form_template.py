@@ -249,6 +249,7 @@ def render_web_form(
     enable_telegram=True,
     bot_ready=False,
     bot_polling=False,
+    mini_available=False,
 ):
     start_form_async_attr = ' data-async-action="start"' if enable_async_forms else ''
     quick_install_async_attr = ' data-async-action="install"' if enable_async_forms else ''
@@ -464,6 +465,7 @@ def render_web_form(
                     <strong>Панель управления</strong>
                     <span class="app-branch">Режим работы: {html.escape(app_runtime_mode_description)}</span>
                 </div>
+                {'<a class="theme-toggle" href="/mini-access">Mini App</a>' if mini_available else ''}
                 {telegram_topbar_block}
                 {bot_mode_control_block}
                 <div class="theme-control">

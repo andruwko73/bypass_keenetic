@@ -29,8 +29,11 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, request_handler_class, bind_and_activate=bind_and_activate)
 
     def process_request(self, request, client_address):
-        self._request_slots.acquire()
+        if not self._request_slots.acquire(timeout=2.0):
+            self.shutdown_request(request)
+            return
         try:
+            request.settimeout(12)
             super().process_request(request, client_address)
         except BaseException:
             self._request_slots.release()
@@ -280,7 +283,9 @@ class WebRequestMixin:
             length = 0
         if length > self.max_post_bytes:
             raise ValueError('POST body is too large.')
-        body = self.rfile.read(max(0, length)).decode('utf-8', errors='replace')
+        if length < 0 or self.headers.get('Transfer-Encoding'):
+            raise ValueError('Invalid body length')
+        body = self.rfile.read(length).decode('utf-8', errors='replace')
         return parse_qs(body)
 
     def _send_html(self, html, status=200):

@@ -570,10 +570,20 @@ def run_worker(
     web_state_file=WEB_COMMAND_STATE_FILE,
     *,
     execute=None,
+    expected_id=None,
 ):
     import update_status
 
     job = _read_json(job_file, {})
+    if expected_id != job.get('job_id'):
+        return 2
+
+    def current():
+        stored = _read_json(job_file, {})
+        return (stored.get('job_id') == expected_id and
+                stored.get('started_at') == job.get('started_at') and
+                stored.get('source') == job.get('source'))
+
     source = str(job.get('source') or 'telegram')
     command = str(job.get('command') if source == 'web' else job.get('action') or '')
     if not command:
@@ -598,7 +608,7 @@ def run_worker(
     executor = execute or execute_command
     progress_callback = None
     if source == 'web' and command in ('update', 'update_independent', 'update_no_bot'):
-        progress_callback = lambda text: _update_web_progress(web_state_file, command, text)
+        progress_callback = lambda text: current() and _update_web_progress(web_state_file, command, text)
     if command == 'rollback_update':
         update_status.write_update_status(
             command='rollback_update',
@@ -607,10 +617,14 @@ def run_worker(
             progress_label='Подготовка отката',
             message='Восстанавливается последняя резервная копия.',
         )
+    if not current():
+        return 2
     try:
         return_code, output = executor(command, job, progress_callback=progress_callback)
     except Exception as exc:
         return_code, output = 1, f'Ошибка запуска фоновой команды: {exc}'
+    if not current():
+        return 2
     try:
         if command == 'rollback_update' and source != 'web':
             update_status.finish_update_status('rollback_update', output, progress=100)
@@ -626,6 +640,7 @@ def run_worker(
                 'finished_at': time.time(),
             })
     finally:
-        _remove_file(job_file)
+        if current():
+            _remove_file(job_file)
     gc.collect()
     return int(return_code)

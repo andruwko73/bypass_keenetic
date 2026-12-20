@@ -1,0 +1,486 @@
+"""Offline integration tests. No user configuration or Telegram connection required."""
+
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from urllib.parse import urlencode
+import secrets
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "app"), str(ROOT / "extras")]
+from bk_mini.access import Access, Refusal, launch
+from bk_mini.bridge import Bridge, list_safe
+from bk_mini.server import Upstream, Handler
+import web_post_actions
+import key_pool_web
+
+
+def evidence(token, uid=42, now=None, **extra):
+    fields = dict(
+        auth_date=str(int(time.time() if now is None else now)),
+        user=json.dumps({"id": uid}),
+        query_id=secrets.token_hex(10),
+        **extra,
+    )
+    message = "\n".join(k + "=" + fields[k] for k in sorted(fields))
+    key = hmac.digest(b"WebAppData", token.encode(), "sha256")
+    return urlencode(
+        dict(fields, hash=hmac.new(key, message.encode(), hashlib.sha256).hexdigest())
+    )
+
+
+class Fixture:
+    APP_VERSION_LABEL = "test"
+    bot_ready = True
+    bot_polling = False
+    mode = "advanced"
+    proxy_mode = "vless"
+
+    def __init__(self):
+        self.token = secrets.token_hex(16)
+        self.mutation_gate = threading.RLock()
+        self.keys = [secrets.token_hex(18) for _ in range(29)]
+        self.current = {"vless": self.keys[0]}
+        self.writes = 0
+        self.files = {"vless.txt": "demo.example"}
+
+    def _load_key_pools(self):
+        return {"vless": self.keys}
+
+    def _key_pools_read_snapshot(self, active):
+        return self._load_key_pools()
+
+    def _app_mode_telegram_enabled(self):
+        return self.mode != "web_only"
+
+    def _load_app_runtime_mode(self):
+        return self.mode
+
+    def _load_current_keys(self):
+        return self.current.copy()
+
+    def _get_web_command_state(self):
+        return {}
+
+    def _get_pool_probe_progress(self):
+        return {}
+
+    def _has_pool_probe_resume_payload(self):
+        return False
+
+    def _update_maintenance_active(self):
+        return False
+
+    def _router_health_snapshot(self, **kw):
+        return {
+            "total_kb": 512000,
+            "used_kb": 302000,
+            "available_kb": 210000,
+            "cpu_percent": 11,
+            "flash_free_kb": 36000,
+            "flash_total_kb": 100000,
+            "note": self.token,
+        }
+
+    def _hash_key(self, k):
+        return hashlib.sha256(k.encode()).hexdigest()
+
+    def _service_route_summary(self):
+        return {"telegram": dict(complete_protocols=["vless"])}
+
+    def _sanitize_light_service_route_states(self, v):
+        return v
+
+    def _route_tools_runtime(self):
+        return SimpleNamespace(
+            service_items=lambda: [
+                {"id": "telegram", "label": "Telegram", "url": self.token}
+            ]
+        )
+
+    def _unblock_list_path(self, name):
+        return str(ROOT / "tests" / "nonexistent" / name)
+
+    def _load_key_probe_cache(self):
+        return {self._hash_key(self.keys[0]): dict(tg_ok=True, ts=1)}
+
+    def _key_pool_web(self):
+        return key_pool_web
+
+    def _load_custom_checks(self):
+        return [{"id": self.token, "label": self.token}]
+
+    def _web_unblock_list_payload(self, name):
+        return {"content": self.files.get(name, "")}
+
+    def _record_event(self, **kw):
+        pass
+
+    def _event_history_snapshot(self, limit):
+        return [dict(action="key_switch", source="web", message=self.token)]
+
+    def _dns_override_enabled(self):
+        return False
+
+    def _telegram_call_learning_snapshot(self):
+        return {"enabled": True}
+
+    def _subscription_public_settings(self):
+        return {"vless": {"sources": [dict(id=self.token, name=self.token)]}}
+
+    def _route_diagnostics(self):
+        return SimpleNamespace(
+            payload=lambda: dict(
+                profiles=[], generation=1, revision=1, diagnostics={}, wans=["WAN"]
+            )
+        )
+
+    def _web_post_actions(self):
+        return web_post_actions
+
+    def _web_action_context(self):
+        def apply(p, key, **kw):
+            self.current[p] = key
+            self.writes += 1
+            return self.token
+
+        return dict(
+            load_key_pools=self._load_key_pools,
+            hash_key=self._hash_key,
+            apply_manual_key=apply,
+            pool_actions_enabled=True,
+            invalidate_web_status_cache=lambda: None,
+            invalidate_key_status_cache=lambda: None,
+        )
+
+
+def fixture():
+    bot = Fixture()
+    auth = Access(bot.token, 42)
+    auth.earliest = int(time.time()) - 1
+    return bot, auth, Bridge(bot, auth, dict(write=True))
+
+
+def stand():
+    b, a, bridge = fixture()
+    cfg = dict(origin="https://mini.example", write=True, enabled=True)
+    runtime = SimpleNamespace(
+        api=bridge,
+        access=a,
+        config=cfg,
+        available=bridge.enabled,
+        read_lock=threading.Lock(),
+    )
+    srv = Upstream(("127.0.0.1", 0), Handler, max_request_threads=3)
+    srv.runtime = runtime
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "wrong",
+        "foreign",
+        "old",
+        "future",
+        "dup",
+        "wrong_user",
+        "before_restart",
+    ],
+)
+def test_refuse(kind):
+    token = secrets.token_hex(12)
+    raw = evidence(
+        token,
+        43 if kind == "wrong_user" else 42,
+        now={"old": 879, "future": 1031}.get(kind, 1000),
+    )
+    if kind == "wrong":
+        raw = raw[:-1] + ("1" if raw[-1] != "1" else "0")
+    if kind == "dup":
+        raw += "&user=1"
+    if kind == "missing":
+        raw = ""
+    with pytest.raises(Refusal):
+        launch(
+            raw,
+            "other" if kind == "foreign" else token,
+            42,
+            1000,
+            1001 if kind == "before_restart" else 0,
+        )
+
+
+def test_session_limits():
+    t = [1000]
+    a = Access("unit", 42, clock=lambda: t[0], tick=lambda: t[0])
+    raw = evidence(a.token, now=1000)
+    sid, csrf = a.exchange(raw)
+    a.authenticate(sid, csrf)
+    with pytest.raises(Refusal):
+        a.exchange(raw)
+    with pytest.raises(Refusal):
+        a.authenticate(sid, "bad")
+    t[0] += 600
+    with pytest.raises(Refusal):
+        a.authenticate(sid, csrf)
+    for _ in range(6):
+        a.exchange(evidence(a.token, now=t[0]))
+    assert len(a.sessions) == 4
+    a.revoke()
+    assert not a.sessions
+
+
+@pytest.mark.parametrize(
+    "view",
+    "overview pools checks subscriptions list journal health calls operations diagnostics commands".split(),
+)
+def test_public_projection(view):
+    b, a, bridge = fixture()
+    result = bridge.snapshot(view, dict(list_name="vless.txt"))
+    encoded = json.dumps(result)
+    assert len(encoded) < 16384
+    assert not any(value in encoded for value in [b.token, *b.keys])
+    if view == "pools":
+        assert len(result["rows"]) == 25
+
+
+def apply_request(api):
+    pool = api.snapshot("pools", {})
+    return dict(
+        op="pool_apply",
+        revision=pool["revision"],
+        args=dict(type="vless", key_id=pool["rows"][0]["id"]),
+    )
+
+
+def test_idempotent_manual_application():
+    b, a, api = fixture()
+    sid, _ = a.exchange(evidence(b.token))
+    req = apply_request(api)
+    ident = api.prepare(sid, req)["id"]
+    for _ in range(3):
+        a.execute(sid, ident, api.perform)
+    for _ in range(50):
+        if not a.busy:
+            break
+        time.sleep(0.02)
+    assert a.state(sid, ident)["state"] == "done"
+    assert b.current["vless"] == b.keys[1] and b.writes == 1
+    with pytest.raises(Refusal):
+        api.check(req)
+
+
+def test_mismatch_and_access():
+    b, a, api = fixture()
+    req = apply_request(api)
+    b.keys.reverse()
+    with pytest.raises(Refusal):
+        api.perform(req)
+    b.mode = "simple"
+    with pytest.raises(Refusal):
+        api.snapshot("pools", {})
+    b.mode = "web_only"
+    with pytest.raises(Refusal):
+        api.snapshot("overview", {})
+    b.mode = "advanced"
+    api.cfg["write"] = False
+    with pytest.raises(Refusal):
+        api.perform(req)
+    assert not b.writes
+
+
+def test_local_consent():
+    b, a, api = fixture()
+    sid, _ = a.exchange(evidence(b.token))
+    req = dict(
+        op="command",
+        revision=api.snapshot("commands", {})["revision"],
+        args={"command": "reboot"},
+    )
+    k = api.prepare(sid, req)["id"]
+    with pytest.raises(Refusal):
+        a.execute(sid, k, api.perform)
+    req["args"]["command"] = "remove"
+    with pytest.raises(Refusal):
+        api.check(req)
+    a.revoke()
+    with pytest.raises(Refusal):
+        a.state(sid, k)
+    assert not list_safe("https://secret.example")
+    assert not list_safe("x" * 34000)
+    assert list_safe("domain.example\n203.0.113.1")
+
+
+def test_optional_archive(tmp_path):
+    import tarfile
+    from mini_package import build
+
+    path = tmp_path / "mini.tgz"
+    build(path)
+    with tarfile.open(path) as archive:
+        names = set(archive.getnames())
+        assert names == {
+            "bk_mini/" + s
+            for s in (
+                "index.html.gz",
+                "mini.js.gz",
+                "mini.css.gz",
+                "__init__.py",
+                "server.py",
+                "access.py",
+                "bridge.py",
+            )
+        }
+        assert sum(i.size for i in archive.getmembers()) < 150 * 1024
+        assert all(i.mode == 0o600 for i in archive.getmembers())
+
+
+def test_pause_does_not_start_new_queue():
+    bot, auth, api = fixture()
+    bot._has_pool_probe_resume_payload = lambda: True
+    bot._resume_cancelled_pool_probe = lambda reason: (True, 5)
+    view = api.snapshot("operations", {})
+    assert view["paused"]
+    action = dict(op="pool_resume", args={}, revision=view["revision"])
+    assert api.perform(action) == "accepted"
+    bot._has_pool_probe_resume_payload = lambda: False
+    with pytest.raises(Refusal):
+        api.perform(action)
+
+
+def test_revoke_and_pair(monkeypatch):
+    from bk_mini.server import Runtime
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.config = dict(owner=0, write=False, enabled=True)
+    runtime.access = Access("example", 0)
+    runtime.pairing = {}
+    runtime.httpd = object()
+    runtime.available = lambda: True
+    deliveries = []
+    runtime.b = SimpleNamespace(
+        bot=SimpleNamespace(send_message=lambda *a, **kw: deliveries.append(kw))
+    )
+    handler = SimpleNamespace(
+        connection=SimpleNamespace(getsockname=lambda: ("192.168.1.1", 8080)),
+        headers={"Host": "192.168.1.1:8080", "Origin": "http://192.168.1.1:8080"},
+        client_address=("192.168.1.3", 42121),
+        _get_or_create_csrf_token=lambda: "stub",
+        _request_is_allowed=lambda: True,
+        web_auth_token_getter=lambda: True,
+        _send_html=lambda html, status=200: status,
+    )
+
+    def update(**kw):
+        runtime.config.update(kw)
+        runtime.access.owner = runtime.config["owner"]
+        runtime.access.revoke()
+        runtime.pairing.clear()
+
+    monkeypatch.setattr(runtime, "update", update)
+    msg = SimpleNamespace(
+        chat=SimpleNamespace(type="group", id=42), from_user=SimpleNamespace(id=42)
+    )
+    runtime.telegram(msg, True)
+    assert not runtime.pairing
+    msg.chat.type = "private"
+    runtime.telegram(msg, True)
+    assert deliveries == [dict(protect_content=True)]
+    form = {"op": ["pair"], "code": [runtime.pairing["code"]]}
+    handler.headers["X-Forwarded-For"] = "192.168.1.3"
+    assert runtime.admin(handler, form) == 403
+    handler.headers.pop("X-Forwarded-For")
+    assert not runtime.access.owner
+    runtime.admin(handler, form)
+    assert runtime.access.owner == 42 and not runtime.config["write"]
+    runtime.access.earliest = 0
+    sid, _ = runtime.access.exchange(evidence("example"))
+    runtime.admin(handler, {"op": ["write"]})
+    assert runtime.config["write"] and sid not in runtime.access.sessions
+    before = runtime.access.preferences()
+    runtime.admin(handler, {"op": ["forget"]})
+    assert not runtime.access.owner and not runtime.config["write"]
+    assert runtime.access.preferences() != before
+
+
+def test_no_private_address_in_form():
+    from bk_mini.bridge import address
+
+    assert address("https://one.example/")
+    for s in [
+        "https://localhost",
+        "http://one.example",
+        "https://127.0.0.1",
+        "https://printer.local",
+        "https://127.1",
+        "https://example.org?secret=1",
+    ]:
+        assert not address(s)
+
+
+def test_local_read_budget():
+    _, _, api = fixture()
+    sizes = {}
+    for view in ("overview", "pools"):
+        timings = []
+        for i in range(32):
+            start = time.perf_counter()
+            size = len(json.dumps(api.snapshot(view, {})).encode())
+            timings.append((time.perf_counter() - start) * 1000)
+        sizes[view] = (size, round(sorted(timings[2:])[28], 3))
+    print("isolated bytes/p95 ms", sizes)
+    assert sizes["overview"][0] <= 16384 and sizes["pools"][0] <= 65536
+
+
+@pytest.mark.parametrize(
+    "host,source,claimed,status",
+    [
+        ("mini.example", "https://mini.example", None, 200),
+        ("mini.example", None, "https://mini.example", 403),
+        ("127.0.0.1", None, None, 403),
+        ("127.0.0.1", None, "https://other.example", 403),
+        ("127.0.0.1", "https://other.example", "https://mini.example", 403),
+        ("127.0.0.1", None, "https://mini.example", 200),
+        ("other.example", "https://mini.example", "https://mini.example", 403),
+    ],
+)
+def test_keendns_origin(host, source, claimed, status):
+    import http.client
+
+    srv = stand()
+    try:
+        headers = {"Host": host, "Content-Type": "application/json", "X-BK": "1"}
+        if claimed:
+            headers["X-BK-Origin"] = claimed
+        if source:
+            headers["Origin"] = source
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=6)
+        raw = evidence(srv.runtime.api.b.token)
+        # Reject a mismatched origin before reading even a valid launch body.
+        payload = json.dumps(dict(initData=raw))
+        conn.putrequest("POST", "/mini/v1/session", skip_host=True)
+        for key, value in headers.items():
+            conn.putheader(key, value)
+        conn.putheader("Content-Length", str(len(payload)))
+        conn.endheaders()
+        if status == 200:
+            conn.send(payload.encode())
+        r = conn.getresponse()
+        assert r.status == status
+        assert not r.getheader("Access-Control-Allow-Origin")
+        assert bool(r.getheader("Set-Cookie")) == (status == 200)
+        r.read()
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

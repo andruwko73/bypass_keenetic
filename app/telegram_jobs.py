@@ -28,6 +28,7 @@ def background_command_code(
     menu_name=None,
     branch=None,
     *,
+    expected_id=None,
     job_file='/opt/etc/bot/telegram_command_job.json',
     result_file='/opt/etc/bot/telegram_command_result.json',
     web_state_file='/opt/etc/bot/web_command_state.json',
@@ -38,7 +39,7 @@ def background_command_code(
         "os.environ['BYPASS_KEENETIC_COMMAND_WORKER'] = '1'; "
         f"sys.path.insert(0, {module_dir!r}); "
         'import system_command_runtime as command_runtime; '
-        f'raise SystemExit(command_runtime.run_worker({job_file!r}, {result_file!r}, {web_state_file!r}))'
+        f'raise SystemExit(command_runtime.run_worker({job_file!r}, {result_file!r}, {web_state_file!r}, expected_id={expected_id!r}))'
     )
 
 
@@ -68,8 +69,11 @@ def start_background_command(
     if update_status.command_job_running(state, stale_after=stale_after, now=now()):
         return False, JOB_ALREADY_RUNNING_MESSAGE
 
+    import secrets
+    job_id = secrets.token_hex(16)
     write_json_file(job_file, {
         'running': True,
+        'job_id': job_id,
         'source': source,
         'action': action,
         'chat_id': int(chat_id),
@@ -82,18 +86,23 @@ def start_background_command(
 
     code = background_command_code(
         bot_source_path,
-        job_file=job_file,
+        job_file=job_file, expected_id=job_id,
         result_file=result_file,
         web_state_file=web_state_file,
     )
-    popen(
-        [sys_executable, '-c', code],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+    try:
+        popen(
+            [sys_executable, '-c', code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        if (read_json_file(job_file, {}) or {}).get('job_id') == job_id:
+            write_json_file(job_file, {})
+        return False, 'Не удалось запустить команду.'
     return True, ''
 
 

@@ -81,6 +81,8 @@ def _load_list_content(ctx, list_name, success):
 
 
 def _pool_payload(ctx, protocols=None):
+    if _ctx(ctx, 'mini'):
+        return {}
     web_pool_snapshot = _ctx(ctx, 'web_pool_snapshot')
     load_current_keys = _ctx(ctx, 'load_current_keys')
     if not web_pool_snapshot or not load_current_keys:
@@ -129,6 +131,8 @@ def _route_tools_payload(ctx):
 
 
 def _custom_check_payload(ctx):
+    if _ctx(ctx, 'mini'):
+        return {}
     payload = _route_tools_payload(ctx)
     web_custom_checks = _ctx(ctx, 'web_custom_checks')
     if web_custom_checks:
@@ -243,6 +247,7 @@ def _service_route_apply(ctx, data):
     service_key = form_value(data, 'service_key')
     target_protocol = form_value(data, 'target_protocol')
     success = True
+    partial = False
     try:
         result_data = _ctx(ctx, 'apply_service_route')(service_key, target_protocol)
         if result_data.get('changed') is False:
@@ -261,6 +266,7 @@ def _service_route_apply(ctx, data):
                 _refresh_pool_status(ctx, active_only=True)
                 result += f' {check_result} Активные ключи перепроверяются в фоне.'
             except Exception as exc:
+                partial = True
                 result += f' Проверку добавить не удалось: {exc}'
         _call(
             ctx,
@@ -276,6 +282,8 @@ def _service_route_apply(ctx, data):
         success = False
         result = f'Ошибка переноса маршрута сервиса: {exc}'
     extra = _custom_check_payload(ctx)
+    if partial:
+        extra['partial'] = True
     return _result(result, success=success, extra=extra)
 
 
