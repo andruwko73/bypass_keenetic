@@ -3,6 +3,7 @@
 import math
 import os
 import re
+import subprocess
 import time
 from functools import partial
 from urllib.parse import urlsplit
@@ -17,6 +18,24 @@ FILES = (
     "trojan.txt",
     "hysteria2.txt",
     "shadowsocks.txt",
+)
+# Local files already shipped with the ordinary web UI, never URLs from a request.
+SERVICE_ICONS = frozenset(
+    (
+        "telegram",
+        "youtube",
+        "chatgpt",
+        "claude",
+        "gemini",
+        "copilot",
+        "perplexity",
+        "grok",
+        "deepseek",
+        "discord",
+        "chrome_remote_desktop",
+        "instagram",
+        "tiktok",
+    )
 )
 PROFILES = ("youtube_vless2_rest_vless", "all_vless", "all_vless2")
 COMMANDS = (
@@ -157,6 +176,7 @@ class Bridge:
         self.b, self.access, self.cfg = bot, access, config
         self.digest = access.opaque
         self.route_cache = None
+        self.overlap_cache = None
 
     def enabled(self):
         return self.b._app_mode_telegram_enabled() and not self.access.disabled
@@ -292,13 +312,57 @@ class Bridge:
 
     def health(self):
         h = self.b._router_health_snapshot(compact=True)
+        state = select(
+            h.get("memory_state"), ("normal", "economy", "warning", "danger"), "unknown"
+        )
+        # The background RSS limit is advisory for interactive actions.
+        blocked = state in ("warning", "danger") or (
+            state == "unknown" and bool(h.get("memory_guard_active"))
+        )
+        available, slow = (
+            number(h.get("available_kb")),
+            number(h.get("memory_slow_available_kb")),
+        )
         return dict(
             {k: number(h.get(k)) for k in HEALTH},
-            pressure=bool(h.get("memory_guard_active")),
+            memory=state,
+            pressure=blocked,
+            background_rss=bool(
+                state == "economy"
+                and available
+                and slow is not None
+                and available >= slow
+            ),
+            age=number(h.get("health_age_seconds")),
+            stale=bool(h.get("health_stale")),
+            refreshing=bool(h.get("health_refreshing")),
+            failed=bool(h.get("health_refresh_failed")),
             storage=select(
                 h.get("flash_storage_kind"), ("internal", "usb", "external")
             ),
         )
+
+    def check_memory(self):
+        # A web snapshot can be stale. For writes verify the two blocking
+        # conditions directly via /proc, without probing the network.
+        h = self.health()
+        if h["memory"] == "unknown" or not hasattr(self.b, "router_health"):
+            require(not h["pressure"], 503, "memory")
+            return
+        from router_health_runtime import classify_memory_pressure
+
+        available = self.b._available_memory_kb()
+        rss = self.b._process_rss_kb()
+        if not available or not rss:
+            require(not h["pressure"] and not h["stale"], 503, "unavailable")
+            return
+        live = classify_memory_pressure(
+            available_kb=available,
+            bot_rss_kb=rss,
+            guard_program_rss_kb=0,
+            limits=self.b.router_health.memory_limits,
+        )
+        require(live["state"] not in ("warning", "danger"), 503, "memory")
 
     def pool(self, proto, info):
         b = self.b
@@ -374,7 +438,11 @@ class Bridge:
 
     def catalog(self):
         return [
-            dict(id=v["id"], label=v["label"])
+            dict(
+                id=v["id"],
+                label=v["label"],
+                icon=select(v.get("icon") or v["id"], SERVICE_ICONS),
+            )
             for v in self.b._route_tools_runtime().service_items()
             if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", v["id"])
         ][:64]
@@ -407,18 +475,79 @@ class Bridge:
                 items=[
                     x
                     for x in items
-                    if x["id"] in ("telegram", "youtube", "chatgpt", "openai")
+                    if x["id"]
+                    in ("telegram", "youtube", "chatgpt_services", "chatgpt", "openai")
                 ][:3]
             )
-        from route_intersections import analyze_route_intersections
-
-        # Avoid the older HTML helper here: it can start an automatic repair.
-        report = analyze_route_intersections(include_runtime=False)
         return dict(
             items=items,
-            conflicts=number(report.get("count")),
             revision=self.digest(self.mode(), signature, items),
+            **self.intersections(signature),
         )
+
+    def intersections(self, signature):
+        # The HTML helper can schedule changes. The two read-only analyses
+        # below never trigger repair and keep dynamic sets out of file moves.
+        import route_intersections as ri
+
+        key = (signature, ri.runtime_ipset_signature())
+        cached = self.overlap_cache
+        if cached and cached[0] == key and time.monotonic() - cached[1] < 10:
+            return cached[2]
+        static = ri.analyze_route_intersections(include_runtime=False)
+        files = number(static.get("file_count"))
+        shared = number(static.get("allowed_shared_count"))
+        valid = False
+
+        def snapshot(command, **kw):
+            nonlocal valid
+            # One bounded read. No fallback to dozens of per-set commands.
+            if command != ["ipset", "save"]:
+                raise OSError("no snapshot")
+            proc = subprocess.run(command, **kw)
+            valid = proc.returncode == 0 and any(
+                line.startswith(("create ", "add "))
+                for line in (proc.stdout or "").splitlines()
+            )
+            return proc
+
+        dynamic = ri.analyze_runtime_route_intersections(run_command=snapshot)
+        runtime = number(dynamic.get("count")) if valid else None
+        issues = dynamic.get("issues", []) if valid else []
+        by_route = {f[:-4]: p for p, f in zip(PROTOS, FILES)}
+        traffic = {
+            name: kind for sets in ri.ROUTE_IPSET_SETS.values() for name, kind in sets
+        }
+        details = [
+            dict(
+                traffic=next(
+                    (
+                        traffic[name]
+                        for name in item.get("set_names", [])
+                        if name in traffic
+                    ),
+                    "",
+                ),
+                routes=[by_route[r] for r in item.get("routes", []) if r in by_route],
+                matches=number(item.get("match_count")),
+            )
+            for item in issues[:12]
+        ]
+        total = files + runtime if files is not None and runtime is not None else None
+        result = dict(
+            conflicts=total,
+            files=files,
+            shared=shared,
+            runtime=runtime,
+            overlaps=details,
+            truncated=bool(
+                static.get("truncated")
+                or len(issues) >= ri.MAX_ISSUES
+                or (files or 0) >= ri.MAX_ISSUES
+            ),
+        )
+        self.overlap_cache = (key, time.monotonic(), result)
+        return result
 
     def diagnostics(self):
         from route_profiles import profile_fingerprint
@@ -537,7 +666,7 @@ class Bridge:
                 )
             )
         if op not in ("pool_probe_cancel", "route_diagnostics/cancel"):
-            require(not self.health()["pressure"], 503, "memory")
+            self.check_memory()
         p = args.get("type") or "vless"
         snap = self.snapshot(view, dict(type=p, list_name=args.get("list_name")))
         require(
@@ -545,6 +674,8 @@ class Bridge:
             409,
             "changed",
         )
+        if op == "route_intersections_resolve":
+            require((snap.get("files") or 0) > 0, 409, "changed")
         require(not snap.get("local") and not snap.get("readonly"), 403, "local")
         form = {k: (v if isinstance(v, list) else [v]) for k, v in args.items()}
         if "key_id" in args:

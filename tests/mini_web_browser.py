@@ -1,0 +1,100 @@
+"""Real local web template with a synthetic router and no credentials."""
+
+import threading
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+import ui_fixture_server as fixture
+
+
+def main(output=None):
+    server = fixture.FixtureHTTPServer(("127.0.0.1", 0), fixture.FixtureHandler)
+    base = f"http://127.0.0.1:{server.server_port}"
+    real = fixture.web_form_template.render_web_form
+
+    def render(*args, **kw):
+        kw["start_button_label"] = "Повторить запуск бота"
+        kw["mini_available"] = True
+        kw["quick_start_note"] = (
+            "После установки ключей можно запустить или перезапустить Telegram-бота."
+        )
+        return real(*args, **kw)
+
+    assert "/mini-access" not in fixture._page_html()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    errors = []
+    try:
+        with patch.object(
+            fixture.web_form_template, "render_web_form", render
+        ), sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_default_timeout(6000)
+            page.on("pageerror", lambda e: errors.append(str(e)[:90]))
+            page.route(
+                "**/*",
+                lambda r: r.continue_()
+                if r.request.url.startswith(base + "/")
+                else r.abort(),
+            )
+            page.goto(base + "/", wait_until="domcontentloaded")
+            box = page.locator(".quick-start-card")
+            box.wait_for()
+            buttons = box.locator(".quick-start-actions button")
+            assert buttons.all_inner_texts() == ["Повторить запуск бота", "Mini App"]
+            assert page.locator('[action="/mini-access"]').count() == 1
+            for width, height in [
+                (320, 690),
+                (360, 740),
+                (390, 844),
+                (430, 900),
+                (768, 980),
+                (812, 375),
+                (1120, 1000),
+                (1440, 950),
+            ]:
+                page.set_viewport_size(dict(width=width, height=height))
+                page.wait_for_timeout(220)
+                style = buttons.evaluate_all("""buttons=>buttons.map(el=>{
+                 const s=getComputedStyle(el),r=el.getBoundingClientRect();
+                 return {x:r.left,y:r.top,w:r.width,h:r.height,look:[s.backgroundColor,s.color,s.fontWeight,s.fontSize,s.borderRadius],crop:el.scrollWidth>el.clientWidth+1}
+                })""")
+                a, b = style
+                inside = box.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                if width <= 430:
+                    assert a["h"] >= 44
+                assert inside and not a["crop"] and not b["crop"], (width, style)
+                assert (
+                    a["look"] == b["look"]
+                    and abs(a["w"] - b["w"]) < 1
+                    and abs(a["h"] - b["h"]) < 1
+                ), (width, style)
+                assert min(a["x"], b["x"]) >= 0 and b["x"] + b["w"] <= width + 1
+                assert abs(a["y"] - b["y"]) < 1 or b["y"] >= a["y"] + a["h"]
+                print(
+                    "Web",
+                    width,
+                    round(a["w"]),
+                    round(a["h"]),
+                    "row" if abs(a["y"] - b["y"]) < 1 else "stack",
+                )
+                if output and width in (390, 1440):
+                    box.screenshot(path=output / f"web-{width}.png")
+            page.route(
+                base + "/mini-access*",
+                lambda r: r.fulfill(status=200, body="OK", content_type="text/plain"),
+            )
+            with page.expect_request(lambda req: "/mini-access" in req.url) as info:
+                buttons.nth(1).click()
+            assert info.value.method == "GET" and not info.value.post_data
+            assert not errors, errors
+            page.unroute_all(behavior="ignoreErrors")
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

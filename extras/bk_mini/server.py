@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, parse_qsl
 
 from web_http_common import BoundedThreadingHTTPServer
 from .access import Access, Refusal, require, unique
-from .bridge import Bridge
+from .bridge import Bridge, SERVICE_ICONS
 
 ROOT = Path(__file__).parent
 COOKIE = "__Host-bkmini"
@@ -77,7 +77,10 @@ class Handler(BaseHTTPRequestHandler):
             if len(data) > 65536:
                 data, code = b'{"error":"limit"}', 413
         self.send_response(code)
-        self.send_header("Content-Type", content + "; charset=utf-8")
+        self.send_header(
+            "Content-Type",
+            content if content.startswith("image/") else content + "; charset=utf-8",
+        )
         self.send_header("Content-Length", str(len(data)))
         if compressed:
             self.send_header("Content-Encoding", "gzip")
@@ -136,6 +139,20 @@ class Handler(BaseHTTPRequestHandler):
         # Never derive the trusted HTTPS origin from forwarded headers.
         local_proxy = self.client_address[0] == "127.0.0.1" and hosts == ["127.0.0.1"]
         require(local_proxy or hosts == [cfg["origin"][8:]], 403, "origin")
+        if url.path.startswith("/icons/") and get:
+            name = url.path[len("/icons/") :]
+            require(
+                name.endswith(".png") and name[:-4] in SERVICE_ICONS, 404, "missing"
+            )
+            path = Path(runtime.api.b.STATIC_DIR) / "service-icons" / name
+            require(
+                not path.is_symlink()
+                and path.is_file()
+                and path.stat().st_size <= 32768,
+                404,
+                "missing",
+            )
+            return self.reply(200, path.read_bytes(), "image/png")
         if url.path in STATIC and get:
             filename, mime = STATIC[url.path]
             zipped = "gzip" in self.headers.get("Accept-Encoding", "")

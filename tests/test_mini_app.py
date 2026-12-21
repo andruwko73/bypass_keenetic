@@ -37,6 +37,7 @@ def evidence(token, uid=42, now=None, **extra):
 
 
 class Fixture:
+    STATIC_DIR = ROOT / "app" / "static"
     APP_VERSION_LABEL = "test"
     bot_ready = True
     bot_polling = False
@@ -80,6 +81,9 @@ class Fixture:
 
     def _router_health_snapshot(self, **kw):
         return {
+            "memory_state": "economy",
+            "memory_guard_active": True,
+            "memory_slow_available_kb": 160000,
             "total_kb": 512000,
             "used_kb": 302000,
             "available_kb": 210000,
@@ -484,3 +488,117 @@ def test_keendns_origin(host, source, claimed, status):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.parametrize(
+    "state,block",
+    [("normal", False), ("economy", False), ("warning", True), ("danger", True)],
+)
+def test_background_guard_is_not_a_write_ban(state, block):
+    b, a, api = fixture()
+    b._router_health_snapshot = lambda **kw: dict(
+        memory_state=state,
+        memory_guard_active=state != "normal",
+        available_kb=172640,
+        memory_slow_available_kb=160000,
+    )
+    snap = api.health()
+    assert snap["pressure"] is block and snap["background_rss"] == (state == "economy")
+    if block:
+        with pytest.raises(Refusal) as error:
+            api.check(apply_request(api))
+        assert error.value.code == "memory"
+    else:
+        assert api.check(apply_request(api))[0] == "W"
+
+
+def test_live_memory_before_write():
+    b, a, api = fixture()
+    b.router_health = SimpleNamespace(
+        memory_limits={
+            "pause_available_kb": 125000,
+            "slow_available_kb": 160000,
+            "watchdog_soft_bot_rss_kb": 120000,
+        }
+    )
+    b._process_rss_kb = lambda: 80940
+    b._available_memory_kb = lambda: 90000
+    with pytest.raises(Refusal):
+        api.check_memory()
+    b._available_memory_kb = lambda: 152684
+    api.check_memory()
+    b._process_rss_kb = lambda: 130000
+    with pytest.raises(Refusal):
+        api.check_memory()
+
+
+def test_route_icons_from_application_catalog():
+    from service_routes import route_service_items
+
+    b, a, api = fixture()
+    b._route_tools_runtime = lambda: SimpleNamespace(service_items=route_service_items)
+    assert len(api.catalog()) >= 13
+    for v in api.catalog():
+        assert (
+            v["icon"]
+            and (b.STATIC_DIR / "service-icons" / (v["icon"] + ".png")).is_file()
+        )
+    assert [v["id"] for v in api.routes(False)["items"]] == [
+        "telegram",
+        "youtube",
+        "chatgpt_services",
+    ]
+
+
+@pytest.mark.parametrize("ipset,expected", [(True, 2), (False, None)])
+def test_separate_static_shared_and_live_overlaps(ipset, expected, monkeypatch):
+    import route_intersections as ri
+    import bk_mini.bridge as bridge
+
+    b, a, api = fixture()
+    sample = "203.0.113.7"
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(
+            returncode=0 if ipset else 1,
+            stdout="".join(
+                f"create {s} hash:ip\nadd {s} {sample}\n"
+                for s in (
+                    "unblockvless",
+                    "unblockvless2",
+                    "unblockvlessudp",
+                    "unblockvless2udp",
+                )
+            )
+            if ipset
+            else "",
+        )
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    monkeypatch.setattr(
+        ri,
+        "analyze_route_intersections",
+        lambda include_runtime: dict(file_count=0, allowed_shared_count=1),
+    )
+    result = api.routes(True)
+    assert result["runtime"] == expected and result["conflicts"] == expected
+    assert (
+        result["files"] == 0
+        and result["shared"] == 1
+        and sample not in json.dumps(result)
+    )
+    if ipset:
+        assert len(result["overlaps"]) == 2
+        assert {v["traffic"] for v in result["overlaps"]} == {"tcp", "udp"}
+        assert sorted(result["overlaps"][0]["routes"]) == ["vless", "vless2"]
+    with pytest.raises(Refusal):
+        api.check(
+            dict(
+                op="route_intersections_resolve",
+                args=dict(target_route="vless.txt"),
+                revision=result["revision"],
+            )
+        )
+    assert calls == [["ipset", "save"]]

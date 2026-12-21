@@ -264,6 +264,10 @@ def render_web_form(
                                     {csrf_input_html}
                                     <button type="submit">{html.escape(start_button_label)}</button>
                                 </form>''')
+    if mini_available:
+        quick_start_forms.append('''<form method="get" action="/mini-access">
+                                    <button type="submit">Mini App</button>
+                                </form>''')
     quick_start_block = f'''
                             <div class="status-card-actions quick-start-actions">
                                 {''.join(quick_start_forms)}
@@ -465,7 +469,6 @@ def render_web_form(
                     <strong>Панель управления</strong>
                     <span class="app-branch">Режим работы: {html.escape(app_runtime_mode_description)}</span>
                 </div>
-                {'<a class="theme-toggle" href="/mini-access">Mini App</a>' if mini_available else ''}
                 {telegram_topbar_block}
                 {bot_mode_control_block}
                 <div class="theme-control">
