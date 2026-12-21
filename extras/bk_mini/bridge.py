@@ -433,6 +433,9 @@ class Bridge:
                 file=file, **projection, revision=opaque(mode, file, body, page)
             )
         require(mode == "advanced", 403, "mode")
+        if name in ("subscriptions", "checks"):
+            offset = int(info.get("offset", 0))
+            require(0 <= offset <= 100000)
         if name == "subscriptions":
             sources = (
                 b._subscription_public_settings().get(proto, {}).get("sources") or []
@@ -446,15 +449,23 @@ class Bridge:
                     last=number(v.get("last_success_at")),
                     error=bool(v.get("last_error")),
                 )
-                for v in sources[:64]
+                for v in sources[offset : offset + 25]
             ]
-            return dict(rows=rows, revision=opaque(mode, proto, sources))
+            return dict(
+                rows=rows,
+                total=len(sources),
+                offset=offset,
+                revision=opaque(mode, proto, sources),
+            )
         if name == "checks":
             checks = b._load_custom_checks()
+            page = checks[offset : offset + 25]
             return dict(
+                total=len(checks),
+                offset=offset,
                 rows=[
                     dict(id=opaque(v["id"]), **meta)
-                    for v, meta in zip(checks, self.check_labels(checks[:64]))
+                    for v, meta in zip(page, self.check_labels(page, offset))
                 ],
                 presets=[
                     v
@@ -572,7 +583,7 @@ class Bridge:
             )
         return dict(events=entries)
 
-    def check_labels(self, checks):
+    def check_labels(self, checks, offset=0):
         catalog = {v["id"]: v for v in self.catalog()}
         return [
             dict(
@@ -581,7 +592,7 @@ class Bridge:
                 or f"Проверка № {i}",
                 icon=catalog.get(v.get("id"), {}).get("icon", ""),
             )
-            for i, v in enumerate(checks, 1)
+            for i, v in enumerate(checks, 1 + offset)
         ]
 
     def pool(self, proto, info):
@@ -598,7 +609,8 @@ class Bridge:
             for k in ("telegram", "youtube")
             if k not in core and proto in states.get(k, {}).get("partial_protocols", [])
         ]
-        checks = web.protocol_custom_checks(b._load_custom_checks(), states, proto)[:32]
+        checks = web.protocol_custom_checks(b._load_custom_checks(), states, proto)
+        visible = set(core).union(partial)
         rows = []
         for i, value in enumerate(values, 1):
             r = cache.get(b._hash_key(value)) or {}
@@ -648,8 +660,8 @@ class Bridge:
             if status not in ("ok", "fail", "unknown"):
                 return True
             pair = (
-                ([row["tg"]] if "telegram" in core else [])
-                + ([row["yt"]] if "youtube" in core else [])
+                ([row["tg"]] if "telegram" in visible else [])
+                + ([row["yt"]] if "youtube" in visible else [])
                 + details(row)["extra"]
             )
             if status == "unknown":

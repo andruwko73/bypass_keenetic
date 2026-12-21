@@ -17,6 +17,8 @@ LINK_CONTENT_DIR_NAME = 'link-content'
 # Persistent state owned or modified by bypass_keenetic. Transient command,
 # progress, worker and log files are deliberately excluded from rollback.
 MANAGED_PATHS = (
+    '/opt/etc/bk_mini',
+    '/opt/etc/bk_mini.json',
     '/etc/resolv.conf',
     '/etc/hosts',
     '/opt/etc/bot_config.py',
@@ -278,7 +280,7 @@ def backup_managed_state(snapshot_dir, paths=None, progress=None):
         entries.append(entry)
     if progress:
         progress(len(managed_paths), len(managed_paths))
-    manifest = {'format': SNAPSHOT_FORMAT, 'entries': entries}
+    manifest = {'format': SNAPSHOT_FORMAT, 'entries': entries, 'optional_mini': True}
     manifest_path = os.path.join(snapshot_dir, MANIFEST_NAME)
     with open(manifest_path, 'x', encoding='utf-8') as file:
         json.dump(manifest, file, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -336,6 +338,11 @@ def _load_verified_manifest(snapshot_dir, paths=None):
                     raise ManagedStateSnapshotError('absent managed link content unexpectedly has stored data')
         elif os.path.lexists(stored):
             raise ManagedStateSnapshotError('absent managed state unexpectedly has stored data')
+    # Old snapshots predate both optional paths. Their absence is not a
+    # request to delete a module or change current access rights.
+    if (paths is None and 'optional_mini' not in manifest
+            and allowed_paths - seen == {'/opt/etc/bk_mini', '/opt/etc/bk_mini.json'}):
+        allowed_paths = seen
     if seen != allowed_paths:
         raise ManagedStateSnapshotError('managed state manifest is incomplete')
     return snapshot_dir, entries
@@ -405,12 +412,17 @@ def _restore_link_content(snapshot_dir, entry):
         _remove_path(resolved_target)
 
 
-def restore_managed_state(snapshot_dir, paths=None):
+def restore_managed_state(snapshot_dir, paths=None, *, keep_user_data=False):
     snapshot_dir, entries = _load_verified_manifest(snapshot_dir, paths=paths)
     restored = 0
     removed = 0
     for entry in entries:
         target = entry['path']
+        # Access grants belong to the current owner, never a historical backup.
+        if target == '/opt/etc/bk_mini.json':
+            continue
+        if keep_user_data and target != '/opt/etc/bk_mini':
+            continue
         if _current_entry_matches(entry):
             if entry.get('present') is True:
                 restored += 1
@@ -447,6 +459,7 @@ def main(argv=None):
     parser.add_argument('action', choices=('backup', 'verify', 'restore'))
     parser.add_argument('snapshot_dir')
     parser.add_argument('--progress', action='store_true')
+    parser.add_argument('--keep-user-data', action='store_true')
     args = parser.parse_args(argv)
     with _application_apply_lock():
         if args.action == 'backup':
@@ -463,7 +476,7 @@ def main(argv=None):
         elif args.action == 'verify':
             result = verify_managed_state(args.snapshot_dir)
         else:
-            result = restore_managed_state(args.snapshot_dir)
+            result = restore_managed_state(args.snapshot_dir, keep_user_data=args.keep_user_data)
     print(f'managed_state_{args.action}=ok entries={result["entries"]}')
     return 0
 

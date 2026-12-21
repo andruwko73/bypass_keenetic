@@ -268,7 +268,7 @@ recover_runtime_after_failed_update() {
   fi
   echo "Обновление прервано в режиме обслуживания. Восстанавливаем рабочее состояние."
   if [ -n "${backup_dir:-}" ] && [ -x "$backup_dir/rollback.sh" ]; then
-    /bin/sh "$backup_dir/rollback.sh" && return 0
+    BYPASS_FAILED_UPDATE=1 /bin/sh "$backup_dir/rollback.sh" && return 0
     echo "Предупреждение: автоматический откат не удался; пробуем запустить установленный сервис бота."
   fi
   if [ "${update_application_was_running:-0}" = "1" ] && [ -n "$(main_application_pids)" ]; then
@@ -1423,9 +1423,13 @@ bypass_runtime_status_heartbeat() {
 }
 
 full_state_restored=0
+restore_flags=""
+if [ "\${BYPASS_FAILED_UPDATE:-0}" != 1 ]; then
+  restore_flags=--keep-user-data
+fi
 if [ -f "\$BACKUP_DIR/full-state/manifest.json" ] && [ -f "\$BACKUP_DIR/.rollback-tools/managed_state_snapshot.py" ]; then
   PYTHONPATH="\$BACKUP_DIR/.rollback-tools" python3 \
-    "\$BACKUP_DIR/.rollback-tools/managed_state_snapshot.py" restore "\$BACKUP_DIR/full-state"
+    "\$BACKUP_DIR/.rollback-tools/managed_state_snapshot.py" restore "\$BACKUP_DIR/full-state" \$restore_flags
   full_state_restored=1
 fi
 write_rollback_update_status true 35 Состояние "Настройки, ключи и DNS восстановлены из полного снимка"
@@ -1442,6 +1446,7 @@ restore_file bot.py "\$BOT_MAIN_PATH"
 restore_file installer.py "\$INSTALLER_MAIN_PATH"
 restore_file S98telegram_bot_installer "\$INSTALLER_SERVICE_PATH"
 restore_file S99telegram_bot "\$BOT_SERVICE_PATH"
+if [ -z "\$restore_flags" ] || [ "\$full_state_restored" != 1 ]; then
 restore_file bot_app_mode /opt/etc/bot_app_mode
 restore_file bot_proxy_mode /opt/etc/bot_proxy_mode
 restore_file bot_autostart /opt/etc/bot_autostart
@@ -1469,6 +1474,7 @@ restore_file unblock_vmess.txt /opt/etc/unblock/vmess.txt
 restore_file unblock_vless.txt /opt/etc/unblock/vless.txt
 restore_file unblock_vless2.txt /opt/etc/unblock/vless-2.txt
 restore_file unblock_hysteria2.txt /opt/etc/unblock/hysteria2.txt
+fi
 
 for module in \$ROLLBACK_MODULES; do
   if [ -f "\$BACKUP_DIR/.runtime-absent-\$module" ]; then
@@ -1549,7 +1555,7 @@ activate_runtime_modules() {
   done
 }
 
-BOT_RUNTIME_MODULES="app_version.py app_runtime_mode.py auto_failover_runtime.py custom_check_policy.py custom_checks_store.py entware_dns_runtime.py dns_route_generator.py route_dns_batch.py route_ipset_batch.py route_move_runtime.py event_history.py failover_candidate_runner.py failover_services.py health_check_runner.py installer_common.py key_pool_store.py key_pool_web.py managed_state_snapshot.py pool_probe_controller.py pool_probe_process_runner.py pool_probe_resume.py pool_probe_runner.py post_apply_runtime.py proxy_apply_coordinator.py proxy_apply_plan.py proxy_apply_attestation.py proxy_apply_state.py proxy_apply_result.py proxy_live_runtime.py proxy_live_services.py proxy_live_errors.py xray_live_apply.py route_quality.py route_egress.py route_profiles.py route_probe_runtime.py route_diagnostics_runtime.py route_diagnostics_web.py route_diagnostics_service.py youtube_stream_evidence.py probe_cache.py protocol_catalog.py proxy_apply_runtime.py proxy_config_builder.py proxy_config_recovery.py proxy_key_store.py proxy_protocols.py proxy_status.py repo_update.py route_intersections.py background_policy.py runtime_logging.py router_health_runtime.py router_metrics.py service_catalog.py service_routes.py subscription_pool_fetch.py subscription_runtime.py subscription_refresh_runtime.py system_command_runtime.py telegram_auth_state.py telegram_call_learning.py telegram_confirm.py telegram_healthcheck.py telegram_info_runtime.py telegram_install_ui.py telegram_jobs.py telegram_key_ui.py telegram_message_flow.py telegram_pool_ui.py transparent_route_policy.py unblock_lists.py update_maintenance_runtime.py update_runtime_guard.sh update_status.py web_background.py web_command_state.py web_commands_runtime.py web_form_blocks.py web_form_template.py web_get_actions.py web_http_common.py web_pool_form_blocks.py web_pool_snapshot_worker.py web_post_actions.py web_route_tools_runtime.py web_service_routes_worker.py web_status_builder.py web_status_runtime.py xray_compat_runtime.py youtube_edge_prefetch.py youtube_edge_prefetch_runner.py youtube_failover_policy.py youtube_failover_runtime.py youtube_failover_transaction.py youtube_healthcheck.py youtube_route_owner.py pool_probe_curl.py version.md README.md"
+BOT_RUNTIME_MODULES="app_version.py mini_manager.py app_runtime_mode.py auto_failover_runtime.py custom_check_policy.py custom_checks_store.py entware_dns_runtime.py dns_route_generator.py route_dns_batch.py route_ipset_batch.py route_move_runtime.py event_history.py failover_candidate_runner.py failover_services.py health_check_runner.py installer_common.py key_pool_store.py key_pool_web.py managed_state_snapshot.py pool_probe_controller.py pool_probe_process_runner.py pool_probe_resume.py pool_probe_runner.py post_apply_runtime.py proxy_apply_coordinator.py proxy_apply_plan.py proxy_apply_attestation.py proxy_apply_state.py proxy_apply_result.py proxy_live_runtime.py proxy_live_services.py proxy_live_errors.py xray_live_apply.py route_quality.py route_egress.py route_profiles.py route_probe_runtime.py route_diagnostics_runtime.py route_diagnostics_web.py route_diagnostics_service.py youtube_stream_evidence.py probe_cache.py protocol_catalog.py proxy_apply_runtime.py proxy_config_builder.py proxy_config_recovery.py proxy_key_store.py proxy_protocols.py proxy_status.py repo_update.py route_intersections.py background_policy.py runtime_logging.py router_health_runtime.py router_metrics.py service_catalog.py service_routes.py subscription_pool_fetch.py subscription_runtime.py subscription_refresh_runtime.py system_command_runtime.py telegram_auth_state.py telegram_call_learning.py telegram_confirm.py telegram_healthcheck.py telegram_info_runtime.py telegram_install_ui.py telegram_jobs.py telegram_key_ui.py telegram_message_flow.py telegram_pool_ui.py transparent_route_policy.py unblock_lists.py update_maintenance_runtime.py update_runtime_guard.sh update_status.py web_background.py web_command_state.py web_commands_runtime.py web_form_blocks.py web_form_template.py web_get_actions.py web_http_common.py web_pool_form_blocks.py web_pool_snapshot_worker.py web_post_actions.py web_route_tools_runtime.py web_service_routes_worker.py web_status_builder.py web_status_runtime.py xray_compat_runtime.py youtube_edge_prefetch.py youtube_edge_prefetch_runner.py youtube_failover_policy.py youtube_failover_runtime.py youtube_failover_transaction.py youtube_healthcheck.py youtube_route_owner.py pool_probe_curl.py version.md README.md"
 
 ensure_runtime_legacy_paths() {
   if [ "$BOT_MAIN_PATH" = "/opt/etc/bot/main.py" ] && [ -f "$BOT_MAIN_PATH" ]; then
@@ -2645,7 +2651,31 @@ if [ "$1" = "-update" ]; then
     now=$(date +"%Y.%m.%d.%H-%M-%S")
     stage_dir="/opt/root/update-${now}"
     backup_dir="/opt/root/backup-${now}"
-    mkdir -m 700 "$stage_dir"
+    mkdir -m 700 "$stage_dir" || exit 1
+    # Check space before fetching the fallback archive or taking a second snapshot.
+    if [ -f /opt/etc/bk_mini.json ]; then
+      python3 - <<'SPACE' || exit 1
+import os
+space = os.statvfs('/opt')
+if space.f_bavail * space.f_frsize < 12 * 1024 * 1024:
+    raise SystemExit("Мало места на /opt для безопасного обновления.")
+SPACE
+    fi
+    download_update_file "$(repo_file_url app_version.py)" "$stage_dir/app_version.py" "APP_VERSION_COUNTER" "app_version.py" || exit 1
+    python3 - "$BOT_RUNTIME_DIR/app_version.py" "$stage_dir/app_version.py" <<'VERSION' || exit 1
+import pathlib, re, sys, os
+def number(path):
+    value = re.search(r"(?m)^APP_VERSION_COUNTER = ['\"]1\.([0-9]+)['\"]", pathlib.Path(path).read_text())
+    if not value:
+        raise SystemExit("Не удалось определить номер сборки.")
+    return int(value.group(1))
+if os.path.isfile(sys.argv[1]) and number(sys.argv[2]) < number(sys.argv[1]):
+    raise SystemExit("Отмена понижения версии. Используйте штатный откат.")
+if os.path.exists('/opt/etc/bk_mini.json'):
+    space = os.statvfs('/opt')
+    if space.f_bavail * space.f_frsize < 12 * 1024 * 1024:
+        raise SystemExit("Недостаточно места на /opt для обновления с резервом.")
+VERSION
     download_update_file "$(repo_file_url managed_state_snapshot.py)" \
       "$stage_dir/managed_state_snapshot.py" "SNAPSHOT_FORMAT" "managed_state_snapshot.py" || exit 1
     mkdir -m 700 "$backup_dir"
@@ -2691,6 +2721,10 @@ if [ "$1" = "-update" ]; then
     for module in $staged_runtime_modules; do
       stage_runtime_module "$module" "" || exit 1
     done
+    if [ -f /opt/etc/bk_mini.json ] && [ ! -s "$stage_dir/mini_manager.py" ]; then
+      echo "Модуль управления Mini App отсутствует. Обновление остановлено."
+      exit 1
+    fi
     stage_runtime_module pool_probe_runner.py run_pool_probe_worker || exit 1
     stage_runtime_module key_pool_store.py "def normalize_key_pools" || exit 1
     stage_runtime_module key_pool_web.py pool_status_summary || exit 1
@@ -2717,6 +2751,10 @@ if [ "$1" = "-update" ]; then
     download_update_file "$(repo_file_url S98telegram_bot_installer)" "$stage_dir/S98telegram_bot_installer" "Installer started" "S98telegram_bot_installer" || exit 1
     download_update_file "$(repo_file_url S99telegram_bot)" "$stage_dir/S99telegram_bot" "Bot started" "S99telegram_bot" || exit 1
     stage_static_assets || exit 1
+    if [ -f /opt/etc/bk_mini.json ]; then
+      write_cli_update_status update true 35 "Mini App" "Проверяем совместимость дополнительного пакета"
+      python3 -B "$stage_dir/mini_manager.py" stage "$stage_dir" "$REPO_REF" "${UPDATE_ARCHIVE_ROOT:-${BYPASS_INSTALL_REPO:-}}" || exit 1
+    fi
 
     set_type="$(detect_ipset_type)"
     sed -i "s/hash:net/${set_type}/g" "$stage_dir/100-ipset.sh"
@@ -2802,6 +2840,9 @@ if [ "$1" = "-update" ]; then
     echo "Бэкап создан."
     write_cli_update_status update true 65 Установка "Устанавливаем подготовленные файлы"
 
+    if [ -d "$stage_dir/bk_mini" ]; then
+      python3 -B "$stage_dir/mini_manager.py" apply "$stage_dir" || exit 1
+    fi
     touch /opt/etc/hosts && chmod 0644 /opt/etc/hosts
     mv "$stage_dir/script.sh" /opt/root/script.sh
     chmod 755 /opt/root/script.sh || chmod +x /opt/root/script.sh

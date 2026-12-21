@@ -2,6 +2,7 @@
 
 import http.client
 from urllib.parse import urlencode, urlsplit
+import os
 from playwright.sync_api import sync_playwright
 from test_mini_app import stand, evidence
 
@@ -241,7 +242,7 @@ def main(output=None):
 
     try:
         with sync_playwright() as pw:
-            br = pw.chromium.launch(channel="msedge")
+            br = pw.chromium.launch(channel=os.environ.get("MINI_BROWSER", "msedge") or None)
             page = br.new_page(viewport={"width": 390, "height": 844})
             page.set_default_timeout(6000)
             page.on("pageerror", lambda e: errors.append(str(e)[:150]))

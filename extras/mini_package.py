@@ -3,6 +3,8 @@
 import argparse
 import gzip
 import io
+import hashlib
+import re
 import tarfile
 from pathlib import Path
 
@@ -38,7 +40,33 @@ def build(output):
                     bundle.addfile(item, io.BytesIO(data))
 
 
+def sync():
+    """Refresh the allowlist from public source files before making a release."""
+    manager = ROOT.parents[1] / "app" / "mini_manager.py"
+    content = manager.read_text(encoding="utf-8")
+    lines = ["SOURCES = {"]
+    for name in SOURCES + ASSETS:
+        data = (ROOT / name).read_bytes()
+        lines.append(
+            f'    "{name}": ({len(data)}, "{hashlib.sha256(data).hexdigest()}"),'
+        )
+    lines.append("}")
+    updated, count = re.subn(
+        r"(?ms)^SOURCES = \{.*?\}", "\n".join(lines), content, count=1
+    )
+    if count != 1:
+        raise ValueError("manifest missing")
+    manager.write_bytes(updated.encode("utf-8"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    build(parser.parse_args().output)
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--sync", action="store_true")
+    args = parser.parse_args()
+    if args.sync:
+        sync()
+    if args.output:
+        build(args.output)
+    elif not args.sync:
+        parser.error("provide output or --sync")

@@ -93,9 +93,10 @@ function requestPath(){
  case 'home':case 'bot':case 'mode':return 'overview';
  case 'keys':
   if(!advanced())return 'overview';
-  if(tab===2)return 'subscriptions?'+params;
+  if(tab===2)return 'subscriptions?'+params+'&offset='+offset;
   if(tab===1){params.set('q',search);params.set('sort',['original','tg','yt','score','ts'][sort]);params.set('filter',['all','ok','fail','unknown'][filter]);params.set('offset',offset)}
   return 'pools?'+params;
+ case 'checks':return 'checks?offset='+offset;
  case 'lists':case 'routes':case 'move':case 'cross':return 'routes';
  case 'editor':return 'list?list_name='+currFile()+'&page='+listPage;
  case 'log':return 'journal';
@@ -252,8 +253,8 @@ function keys(){
    (a?primary('tab:1','Выбрать ключ из пула','list'):act('local','Установить ключ','key'))+(a?gap+card(row('local','key','Ввести новый ключ','Применить к '+t)+
    row('import','upload','Импорт ключей и подписок')+row('go:checks','globe','Дополнительные проверки')):'')
  }else if(tab===2){
-  part=sec('Подписки',tx('import','Добавить'))+(join(data.rows.map((o,i)=>pad(pair('<b>'+esc(o.name||'Источник № '+(i+1))+'</b>',chip(o.hwid?'С HWID':'Без HWID'))+
-   p('Ключей · '+o.count+' · '+stamp(o.last)+(o.error?' · Ошибка обновления':''))+two(act('renew:'+i,'Обновить','sync'),act('unsubscribe:'+i,'Убрать','trash')))))||note('Нет подписок','Подключите источник из домашней панели.'))
+  part=sec('Подписки',tx('import','Добавить'))+(join(data.rows.map((o,i)=>pad(pair('<b>'+esc(o.name||'Источник № '+(offset+i+1))+'</b>',chip(o.hwid?'С HWID':'Без HWID'))+
+   p('Ключей · '+o.count+' · '+stamp(o.last)+(o.error?' · Ошибка обновления':''))+two(act('renew:'+i,'Обновить','sync'),act('unsubscribe:'+i,'Убрать','trash')))))||note('Нет подписок','Нажмите «Добавить», чтобы подключить источник по HTTPS.'))+pager()
  }else{
   part=(data.current?card(keyRow(data.current)):p('Активный ключ не выбран.'))+field('Найти ключ',input('query',search,64,'type="search" placeholder="Название или номер"'))+
    '<div class="filter">'+field('Показать',sel('filter',['Все','Работают','Проблемные','Не проверены'],filter))+
@@ -274,9 +275,10 @@ function showKey(id){
   ((data.core||[]).includes('youtube')&&o.score!=null?row('','pulse','Качество YouTube','Оценка из 100',o.score):'')):p('Нет назначенных проверок для этого протокола.'))+
  gap+(o.active?note('Используется сейчас','Для замены выберите другой ключ из списка.'):!info.write?note('Только просмотр',labels.readonly):primary('apply:'+o.id,'Применить ключ','check')+act('delete:'+o.id,'Удалить ключ','trash','risk')))
 }
+function pager(){return data.total>25||offset?pair(offset?tx('prev','← Назад'):'',small('Всего · '+data.total),offset+25<data.total?tx('next','Далее →'):''):''}
 function checks(){return title('Проверки','Правила для пула ключей')+card(row('',serviceIcon({icon:'telegram'}),'Telegram')+row('',serviceIcon({icon:'youtube'}),'YouTube'))+sec('Дополнительные',tx('checkAdd','Добавить'))+
  (data.rows.length?card(join(data.rows.map((v,i)=>row('checkDelete:'+i,serviceIcon(v),esc(v.label),'','Убрать','danger')))):p('Нет дополнительных проверок.'))+
- gap+act('checksList','Добавить адреса в '+pro[selection],'route')}
+ pager()+gap+act('checksList','Добавить адреса в '+pro[selection],'route')}
 function conflictBadge(){
  const known=(data.files??0)+(data.runtime??0);
  if(data.conflicts==null)return known?'≥ '+known:'Нет данных';
@@ -439,7 +441,7 @@ async function click(a){
  const [k,x]=a.split(':'),i=Number(x),type=proto(),list_name=currFile(),j=selection;
  if(requiresWrite(k)&&!info.write)return sheet('Только просмотр',p(labels.readonly)+act('close','Закрыть'));
  switch(k){
- case 'go':go(x);break;
+ case 'go':if(x==='checks')offset=0;go(x);break;
  case 'nav':go(x,'root');break;
  case 'back':go('','back');break;
  case 'reload':discard(()=>{dirty=false;close();refresh(true)});break;
@@ -482,7 +484,7 @@ async function click(a){
   if(!$('#entry')||proto()!==type||val('entry')!==value)return;
   propose(single?'install':'pool_import',req,(single?'Заменить ключ':sub?'Добавить подписку':'Импортировать ключи')+' · '+pro[j],single?'Соединение может кратковременно прерваться.':sub?(hwid?'Источник получит HWID роутера.':'Без передачи HWID.'):'Строк к импорту · '+count+'. Новые ключи будут проверены.',revision);
   break}
- case 'renew':case 'unsubscribe':propose('pool_subscription_'+(k==='renew'?'refresh':'remove'),{type,subscription_id:data.rows[i].id},'Источник № '+(i+1),k==='renew'?'Загрузить изменения источника?':'Отключить источник с сохранением ключей?');break;
+ case 'renew':case 'unsubscribe':propose('pool_subscription_'+(k==='renew'?'refresh':'remove'),{type,subscription_id:data.rows[i].id},'Источник № '+(offset+i+1),k==='renew'?'Загрузить изменения источника?':'Отключить источник с сохранением ключей?');break;
  case 'resume':propose('pool_resume',{},'Продолжить проверку?','Будут проверены только оставшиеся ключи.',operation.revision);break;
  case 'all':case 'probe':{
   const all=k!=='probe', selected=all?'':type, source=all?await api('pools?type=vless'):data;

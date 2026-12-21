@@ -261,6 +261,7 @@ class Runtime:
         self.menu_lock = threading.Lock()
         self.menu_worker = None
         self.menu_queue = set()
+        self.menu_status = "Ожидание привязки"
 
     def available(self):
         return self.config["enabled"] and self.api.enabled() and self.path.exists()
@@ -277,13 +278,17 @@ class Runtime:
                 name="mini-loopback",
                 kwargs={"poll_interval": 2},
             ).start()
-            self.queue_menu(self.access.owner)
+            try:
+                self.queue_menu(self.access.owner)
+            except RuntimeError:
+                self.menu_status = "Повторите синхронизацию после освобождения памяти."
         return self
 
     def queue_menu(self, uid):
         if not uid:
             return
         with self.menu_lock:
+            self.menu_status = "Выполняется проверка"
             self.menu_queue.add(uid)
             if not self.menu_worker:
                 self.menu_worker = threading.Thread(
@@ -309,9 +314,15 @@ class Runtime:
                             and self.access.owner == uid
                             and self.httpd is not None
                         )
-                    self.sync_menu(uid, enable)
+                    result = self.sync_menu(uid, enable)
+                    self.menu_status = result or (
+                        "Настроена" if enable else "Отключена"
+                    )
                     break
                 except Exception:
+                    self.menu_status = (
+                        "Нет подтверждения от Telegram. Повторите проверку."
+                    )
                     continue
 
     def sync_menu(self, uid, enabled):
@@ -334,8 +345,10 @@ class Runtime:
             and current.text == "Mini App"
         )
         if enabled:
-            if ours or current.type not in ("default", "commands"):
+            if ours:
                 return
+            if current.type not in ("default", "commands"):
+                return "В чате уже есть другая кнопка. Используйте /mini."
             button = types.MenuButtonWebApp(
                 type="web_app", text="Mini App", web_app=types.WebAppInfo(url=url)
             )
@@ -450,6 +463,8 @@ class Runtime:
                         )
                     else:
                         result = "Код недействителен. Запросите новый через /mini."
+                elif op == "sync" and self.access.owner and self.httpd:
+                    self.queue_menu(self.access.owner)
                 elif op == "revoke":
                     self.access.revoke()
                 elif op == "forget":
@@ -491,6 +506,11 @@ class Runtime:
                 + result
                 + "</p>"
             )
+            content += (
+                "<p>Версия "
+                + html.escape(str(getattr(self.b, "APP_VERSION_LABEL", "")))
+                + " · Пакет проверен</p>"
+            )
             if self.httpd:
                 if not self.access.owner:
                     content += "<p>Отправьте /mini вашему боту в личном чате. Введите полученный код здесь.</p>"
@@ -512,6 +532,12 @@ class Runtime:
                         else button("write", "Разрешить изменения владельцу")
                     )
                     content += "<p>Смена прав завершает все сеансы. Войдите снова через /mini.</p>"
+                    content += (
+                        "<p>Кнопка Telegram · "
+                        + html.escape(getattr(self, "menu_status", "Ожидается ответ"))
+                        + "</p>"
+                    )
+                    content += button("sync", "Обновить кнопку в Telegram")
                     content += button("revoke", "Завершить все сеансы") + button(
                         "forget", "Отвязать владельца"
                     )

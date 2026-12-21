@@ -3,6 +3,7 @@
 import threading
 from unittest.mock import patch
 
+import os
 from playwright.sync_api import sync_playwright
 import ui_fixture_server as fixture
 
@@ -28,7 +29,7 @@ def main(output=None):
         with patch.object(
             fixture.web_form_template, "render_web_form", render
         ), sync_playwright() as pw:
-            browser = pw.chromium.launch(channel="msedge")
+            browser = pw.chromium.launch(channel=os.environ.get("MINI_BROWSER", "msedge") or None)
             page = browser.new_page(viewport={"width": 390, "height": 844})
             page.set_default_timeout(6000)
             page.on("pageerror", lambda e: errors.append(str(e)[:90]))

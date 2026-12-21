@@ -15607,22 +15607,48 @@ _mini = None
 mutation_gate = threading.RLock()
 
 
-def _start_optional_mini():
+def _load_optional_mini():
     global _mini
-    config_path = '/opt/etc/bk_mini.json'
-    if not os.path.isfile(config_path):
+    import importlib.util
+    import mini_manager
+    config_path = mini_manager.ETC / 'bk_mini.json'
+    mini_manager.private_file(config_path)
+    mini_manager.recover(mini_manager.ETC)
+    root = mini_manager.ETC / 'bk_mini'
+    mini_manager.verify(root)
+    for key in tuple(sys.modules):
+        if key == 'bk_mini' or key.startswith('bk_mini.'):
+            sys.modules.pop(key, None)
+    spec = importlib.util.spec_from_file_location('bk_mini', root / '__init__.py')
+    package = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = package
+    spec.loader.exec_module(package)
+    _mini = package.Runtime(sys.modules[__name__], config_path).start()
+
+
+def _start_optional_mini():
+    if not os.path.isfile('/opt/etc/bk_mini.json'):
         return
     try:
-        import importlib.util
-        from pathlib import Path
-        root = Path('/opt/etc/bk_mini')
-        spec = importlib.util.spec_from_file_location('bk_mini', root / '__init__.py')
-        package = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = package
-        spec.loader.exec_module(package)
-        _mini = package.Runtime(sys.modules[__name__], Path(config_path)).start()
-    except Exception:
-        _write_runtime_log('Mini App unavailable. Check the local package and settings.')
+        _load_optional_mini()
+    except Exception as exc:
+        import mini_manager
+        reason = str(exc) if isinstance(exc, mini_manager.SetupError) else 'port' if isinstance(exc, OSError) and exc.errno == 98 else 'config'
+        mini_manager.STATUS = mini_manager.ERRORS.get(reason, mini_manager.ERRORS['package'])
+        _write_runtime_log('Mini App unavailable: ' + reason)
+
+
+def _mini_settings(handler, form=None):
+    import mini_manager
+    if form is not None and not mutation_gate.acquire(blocking=False):
+        return handler._send_html('Другая операция ещё выполняется.', status=409)
+    try:
+        if _mini is not None:
+            return _mini.admin(handler, form)
+        return mini_manager.wizard(handler, sys.modules[__name__], form)
+    finally:
+        if form is not None:
+            mutation_gate.release()
 
 
 def _mini_button(message, explicit=False):
@@ -16268,7 +16294,7 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
 
 
         return render_web_form(
-            mini_available=_mini is not None and self._request_host_is_local(),
+            mini_available=self._request_is_allowed() and self._request_host_is_local() and bool(self.web_auth_token_getter()),
             APP_BRANCH_DESCRIPTION=APP_BRANCH_DESCRIPTION,
             APP_BRANCH_LABEL=APP_BRANCH_LABEL,
             APP_VERSION_LABEL=APP_VERSION_LABEL,
@@ -16346,8 +16372,8 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
             return
         parsed_url = urlparse(self.path)
         path = parsed_url.path
-        if path == '/mini-access' and _mini is not None and not _update_maintenance_active():
-            return _mini.admin(self)
+        if path == '/mini-access' and not _update_maintenance_active():
+            return _mini_settings(self)
         if _update_maintenance_active():
             maintenance_status = update_status.read_update_status()
             if path == '/api/command_state':
@@ -16447,8 +16473,8 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
                 return
             if not self._ensure_csrf_allowed(data):
                 return
-            if path == '/mini-access' and _mini is not None:
-                return _mini.admin(self, data)
+            if path == '/mini-access':
+                return _mini_settings(self, data)
             if not mutation_gate.acquire(blocking=False):
                 self._send_json({'ok': False, 'result': 'Другая операция уже выполняется.'}, status=409)
                 return

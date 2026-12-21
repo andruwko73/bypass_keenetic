@@ -151,6 +151,8 @@ def run_script_action(action, repo_owner=None, repo_name=None, *, progress_callb
         progress_callback('\n'.join(logs))
     if repo_owner and repo_name:
         url, script_text, repo_ref = repo_update.download_repo_script(repo_owner, repo_name, branch=branch)
+        if action in ('update', '-update') and 'mini_manager.py' not in script_text:
+            return 1, 'Версия без поддержки Mini App. Для возврата используйте штатный откат.'
         direct_env['REPO_REF'] = repo_ref
         logs.append(f'Скрипт загружен из {url}')
         logs.append(f'Коммит обновления: {repo_ref[:12]}')
