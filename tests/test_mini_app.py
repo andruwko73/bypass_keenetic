@@ -887,11 +887,14 @@ def test_private_input_confirmation_cannot_be_replaced():
     assert a.state(sid, intent["id"])["state"] == "readonly" and not b.writes
 
 
-def test_menu_is_private_idempotent_and_removable(monkeypatch):
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_menu_is_private_idempotent_and_removable(monkeypatch, as_dict):
     from bk_mini.server import Runtime
 
     types = SimpleNamespace(
-        MenuButtonWebApp=lambda **kw: SimpleNamespace(type="web_app", **kw),
+        MenuButtonWebApp=lambda *, type, text, web_app: SimpleNamespace(
+            type=type, text=text, web_app=web_app
+        ),
         WebAppInfo=SimpleNamespace,
         MenuButtonDefault=lambda: SimpleNamespace(type="default"),
     )
@@ -902,7 +905,12 @@ def test_menu_is_private_idempotent_and_removable(monkeypatch):
 
     def get(*, chat_id):
         assert chat_id == 42
-        return updates[-1] if updates else types.MenuButtonDefault()
+        current = updates[-1] if updates else types.MenuButtonDefault()
+        if as_dict and current.type == "web_app":
+            return SimpleNamespace(
+                type=current.type, text=current.text, web_app=vars(current.web_app)
+            )
+        return current
 
     def put(*, chat_id, menu_button):
         assert chat_id == 42
@@ -915,13 +923,16 @@ def test_menu_is_private_idempotent_and_removable(monkeypatch):
     runtime.sync_menu(42, True)
     runtime.sync_menu(42, True)
     assert len(updates) == 1 and updates[0].web_app.url == "https://mini.example/"
+    assert (updates[0].type, updates[0].text) == ("web_app", "Mini App")
     runtime.sync_menu(42, False)
     assert updates[-1].type == "default"
     with pytest.raises(Refusal):
         runtime.sync_menu(0, True)
     updates.append(
         types.MenuButtonWebApp(
-            text="Other", web_app=types.WebAppInfo(url="https://different.example")
+            type="web_app",
+            text="Other",
+            web_app=types.WebAppInfo(url="https://different.example"),
         )
     )
     runtime.sync_menu(42, False)

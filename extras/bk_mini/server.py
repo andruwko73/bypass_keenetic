@@ -321,16 +321,23 @@ class Runtime:
         url = self.config["origin"] + "/"
         client = self.b.bot
         current = client.get_chat_menu_button(chat_id=uid)
+        # Some pyTelegramBotAPI versions leave nested WebAppInfo as a dict.
+        web_app = getattr(current, "web_app", None)
+        current_url = (
+            web_app.get("url")
+            if isinstance(web_app, dict)
+            else getattr(web_app, "url", None)
+        )
         ours = (
             current.type == "web_app"
-            and getattr(current.web_app, "url", None) == url
+            and current_url == url
             and current.text == "Mini App"
         )
         if enabled:
             if ours or current.type not in ("default", "commands"):
                 return
             button = types.MenuButtonWebApp(
-                text="Mini App", web_app=types.WebAppInfo(url=url)
+                type="web_app", text="Mini App", web_app=types.WebAppInfo(url=url)
             )
         else:
             if not ours:
