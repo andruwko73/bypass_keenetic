@@ -14,14 +14,144 @@ def main(output=None):
     from types import SimpleNamespace
 
     fixture.bot_polling = True
-    fixture.APP_VERSION_LABEL = "1.1100 · стенд"
+    fixture.APP_VERSION_LABEL = "1.1101 · стенд"
+    fixture.keys[2] = "demo://hidden.example#Север%20%E2%9A%A1"
+    fixture.keys[3] = "demo://hidden.example#Амстердам"
+    fixture.keys[4] = "demo://hidden.example#Стокгольм"
+    fixture.keys[0] = "demo://hidden.example#Финляндия"
+    fixture.current["vless"] = fixture.keys[0]
+    fixture._load_key_probe_cache = lambda: {
+        fixture._hash_key(k): dict(
+            ts=1797652145,
+            tg_ok=True,
+            yt_ok=i % 2 == 0,
+            custom={"meta": i % 2 == 0},
+        )
+        for i, k in enumerate(fixture.keys)
+    }
+    fixture._load_custom_checks = lambda: [dict(id="meta", label="Meta")]
+    fixture._event_history_snapshot = lambda limit: [
+        dict(
+            action="key_switch_auto",
+            protocol="vless",
+            source="telegram_auto_failover",
+            service="telegram",
+            ts=1797668460,
+            key_hash=fixture._hash_key(fixture.keys[0])[:12],
+        ),
+        dict(
+            action="key_switch",
+            protocol="vless",
+            source="web_pool_apply",
+            ts=1797668360,
+            key_hash=fixture._hash_key(fixture.keys[3])[:12],
+            details={"reason": "manual install"},
+        ),
+        dict(
+            action="web_command_start",
+            source="web",
+            service="restart_services",
+            ts=1797666300,
+        ),
+        dict(
+            action="service_route_apply",
+            protocol="vless2",
+            source="mini",
+            service="youtube",
+            ts=1797662200,
+        ),
+    ]
+    fixture._telegram_call_learning_snapshot = lambda: dict(
+        enabled=True, auto_enabled=True, paused=False, route_protocols=["vless"]
+    )
+    fixture._subscription_public_settings = lambda: {
+        "vless": {"sources": [{"id": "demo", "key_count": 5}]}
+    }
+    fixture._dns_override_enabled = lambda: True
+    routes = {"youtube": "vless2", "claude": "trojan", "deepseek": "vmess", "grok": ""}
+
+    def move(service, target):
+        routes[service] = target
+        return dict(changed=True)
+
+    ctx = fixture._web_action_context()
+    fixture._web_action_context = lambda: dict(
+        ctx, apply_service_route=move, custom_checks_enabled=True
+    )
+    fixture.current["vless2"] = "test"
+
+    # Run the real form dispatcher with in-memory substitutes after cancelling each
+    # interactive intent. Never hand a test command to an OS or a network service.
+    def fake(*args, **kwargs):
+        return {}
+
+    fixture._clear_pool = fixture._delete_pool_key = fake
+    fixture._resume_cancelled_pool_probe = lambda source: (True, "")
+    fixture._pause_call_learning = fake
+    ctx.update(
+        start_web_command=lambda command: (True, ""),
+        get_web_command_state=fixture._get_web_command_state,
+        update_proxy=lambda proxy: (True, ""),
+        proxy_mode_label=str,
+        start_bot=fake,
+        set_app_runtime_mode=lambda mode: (True, "", {}),
+        probe_all_pool_keys_async=lambda **kw: (True, 5),
+        pool_keys_for_proto=lambda proto: fixture.keys,
+        probe_pool_keys_background=lambda *a, **kw: (True, 5),
+        cancel_pool_probe=lambda: (True, ""),
+        remove_pool_subscription=fake,
+        refresh_pool_subscription=fake,
+        add_custom_check=lambda **kw: ([], ""),
+        delete_custom_check=fake,
+        append_custom_checks_to_unblock_list=fake,
+        normalize_unblock_route_name=str,
+        unblock_route_for_key_type=str,
+        save_unblock_list=fake,
+        append_socialnet_list=fake,
+        remove_socialnet_list=fake,
+        apply_service_profile=fake,
+        resolve_route_intersections=fake,
+        move_route_list=lambda *a: dict(
+            changed=True,
+            entries=1,
+            source_label="A",
+            target_label="B",
+            list_contents={},
+        ),
+        route_diagnostics_action=lambda action, data: dict(success=True, extra={}),
+    )
+    intents = {}
+    dispatched = set()
+    original = runtime.api.prepare
+    prepared = set()
+
+    def traced(sid, request):
+        result = original(sid, request)
+        intents[result["id"]] = request
+        prepared.add(request["op"])
+        return result
+
+    runtime.api.prepare = traced
     fixture._route_tools_runtime = lambda: SimpleNamespace(
         service_items=route_service_items
     )
     fixture._service_route_summary = lambda: {
         v["id"]: dict(
-            complete_protocols=["vless2" if v["id"] == "youtube" else "vless"],
-            partial_protocols=[],
+            complete_protocols=[routes.get(v["id"], "vless")]
+            if routes.get(v["id"], "vless")
+            else [],
+            partial_protocols=["vless"] if v["id"] in ("youtube", "grok") else [],
+            total=20,
+            routes={
+                p: {
+                    "matched": 20
+                    if p == routes.get(v["id"], "vless")
+                    else 1
+                    if p == "vless"
+                    else 0
+                }
+                for p in ("vless", "vless2", "trojan", "vmess")
+            },
         )
         for v in route_service_items()
     }
@@ -126,6 +256,60 @@ def main(output=None):
             page.set_viewport_size(dict(width=390, height=844))
             if output:
                 page.screenshot(path=output / "services.png")
+
+            def verify_layout():
+                for w in (320, 390, 768):
+                    page.set_viewport_size(dict(width=w, height=844))
+                    assert page.evaluate(
+                        "['#view','#modal'].every(s=>{let v=document.querySelector(s);return v.scrollWidth<=v.clientWidth+1})"
+                    )
+                page.set_viewport_size(dict(width=390, height=844))
+
+            def review(button, risk=False):
+                hit(button)
+                page.locator("#modal [data-a=yes]").wait_for()
+                if risk:
+                    assert "risk" in page.locator("#modal [data-a=yes]").get_attribute(
+                        "class"
+                    )
+                hit("yes")
+                page.locator("#modal [data-a=execute]").wait_for()
+                if risk:
+                    assert "risk" in page.locator(
+                        "#modal [data-a=execute]"
+                    ).get_attribute("class")
+                with page.expect_response(
+                    lambda r: r.url.endswith("/dismiss") and r.status == 200
+                ):
+                    hit("close")
+                request = intents.pop(next(reversed(intents)))
+                assert runtime.api.perform(request) in ("done", "accepted")
+                dispatched.add(request["op"])
+
+            for service in route_service_items():
+                hit("route:" + service["id"])
+                page.locator("#target").wait_for()
+                hit("close")
+            hit("route:grok")
+            assert page.input_value("#target") == "0"
+            hit("assign:grok")
+            contains("Выберите протокол назначения")
+            hit("close")
+            hit("route:youtube")
+            assert page.input_value("#target") == "2"
+            if output:
+                page.screenshot(path=output / "select.png")
+            page.select_option("#target", "4")
+            hit("assign:youtube")
+            contains("YouTube → Trojan")
+            hit("yes")
+            hit("execute")
+            page.locator('[data-a="route:youtube"]').get_by_text("Trojan").wait_for(
+                timeout=11000
+            )
+            assert routes["youtube"] == "trojan"
+            hit("profile")
+            review("preset:0")
             hit("nav:lists")
             hit("go:cross")
             contains("Активные пересечения")
@@ -134,6 +318,124 @@ def main(output=None):
             assert not page.locator('[data-a="resolve"]').count()
             if output:
                 page.screenshot(path=output / "intersections.png")
+            hit("nav:home")
+            contains("В сети")
+            fixture._get_pool_probe_progress = lambda: dict(
+                running=True, checked=3, total=12
+            )
+            hit("nav:home")
+            review("stopProbe")
+            fixture._get_pool_probe_progress = lambda: dict(
+                running=False, checked=3, total=12
+            )
+            fixture._has_pool_probe_resume_payload = lambda: True
+            hit("nav:home")
+            review("resume")
+            fixture._has_pool_probe_resume_payload = lambda: False
+            fixture._get_pool_probe_progress = lambda: {}
+            hit("nav:home")
+            contains("В сети")
+            hit("nav:keys")
+            hit("tab:1")
+            contains("Стокгольм")
+            verify_layout()
+            if output:
+                page.screenshot(path=output / "keys.png")
+            page.fill("#query", "Север")
+            contains("Найдено · 1")
+            page.get_by_text("Север ⚡", exact=True).click()
+            contains("Доступность")
+            verify_layout()
+            if output:
+                page.screenshot(path=output / "key.png")
+            review(
+                page.locator('#modal [data-a^="delete:"]').get_attribute("data-a"), True
+            )
+            page.fill("#query", "")
+            contains("Стокгольм")
+            page.select_option("#sort", "4")
+            contains("Стокгольм")
+            page.select_option("#filter", "0")
+            contains("Стокгольм")
+            review("clear", True)
+            review("probe")
+            review("all")
+            hit("go:checks")
+            review("checkDelete:0", True)
+            review("checksList")
+            hit("checkAdd")
+            page.select_option("#preset", "1")
+            review("checkSave")
+            hit("back")
+            hit("tab:2")
+            review("renew:0")
+            review("unsubscribe:0", True)
+            hit("tab:0")
+            hit("local")
+            hit("close")
+            hit("import")
+            hit("close")
+            for ix in range(6):
+                hit("proto:" + str(ix))
+                page.locator(
+                    '[data-a="proto:' + str(ix) + '"][aria-pressed=true]'
+                ).wait_for()
+            hit("proto:0")
+            hit("nav:log")
+            contains("Автосмена ключа")
+            verify_layout()
+            if output:
+                page.screenshot(path=output / "journal.png")
+            page.select_option("#source", "4")
+            assert page.locator("article.event").count() == 1
+            page.select_option("#source", "0")
+            page.select_option("#kind", "2")
+            assert page.locator("article.event").count() == 1
+            hit("go:health")
+            contains("Службы")
+            hit("go:calls")
+            review("toggleCalls")
+            hit("back")
+            hit("go:bot")
+            review("start")
+            hit("proxy")
+            review("proxySet:1")
+            hit("nav:more")
+            hit("go:mode")
+            review("mode:0", True)
+            hit("nav:more")
+            hit("go:commands")
+            contains("Перезагрузить роутер")
+            assert page.locator("button.line.danger").count() == 3
+            verify_layout()
+            if output:
+                page.screenshot(path=output / "commands.png")
+            for ix in (0, 1, 2, 4, 5):
+                review("cmd:" + str(ix), ix in (4, 5))
+            hit("remove")
+            contains("Только локально")
+            hit("close")
+            fixture._dns_override_enabled = lambda: False
+            hit("nav:more")
+            hit("go:commands")
+            review("cmd:3")
+            hit("nav:lists")
+            hit("go:move")
+            review("move", True)
+            intersect = runtime.api.intersections
+            runtime.api.intersections = lambda signature: dict(
+                intersect(signature), files=2, conflicts=4
+            )
+            hit("nav:lists")
+            hit("go:cross")
+            review("resolve")
+            runtime.api.intersections = intersect
+            hit("nav:lists")
+            hit("edit:0")
+            hit("addSet")
+            review("append:telegram")
+            hit("dropSet")
+            review("removeSet:telegram", True)
             hit("nav:home")
             contains("В сети")
             hit("go:theme")
@@ -190,6 +492,13 @@ def main(output=None):
             hit("execute")
             contains("Требуется подтверждение")
             hit("close")
+            assert (
+                runtime.api.perform(
+                    next(v for v in intents.values() if v["op"] == "save_unblock_list")
+                )
+                == "done"
+            )
+            dispatched.add("save_unblock_list")
             hit("nav:log")
             hit("yes")
             contains("Журнал")
@@ -197,9 +506,62 @@ def main(output=None):
             hit("go:diag")
             hit("newDiag")
             contains("От 1 до 3 прокси")
+            page.fill("#label", "Сравнение")
+            page.fill("#url", "https://example.org/")
+            review("saveDiag")
+            profile = dict(
+                id="0123456789ab",
+                url="https://example.org/",
+                destination="example.org",
+                device="router",
+                wan="WAN",
+                label="Тест",
+                protocols=["vless"],
+                direct_allowed=False,
+            )
+            job = dict(running=False)
+            fixture._route_diagnostics = lambda: SimpleNamespace(
+                payload=lambda: dict(
+                    profiles=[profile],
+                    revision=1,
+                    generation=1,
+                    diagnostics=dict(job=job),
+                    wans=["WAN"],
+                ),
+                store=SimpleNamespace(snapshot=lambda: dict(profiles=[profile])),
+            )
+            hit("nav:more")
+            hit("go:diag")
+            review("run:0")
+            review("dropDiag:0", True)
+            job["running"] = True
+            hit("nav:more")
+            hit("go:diag")
+            review("cancelDiag")
+            from bk_mini.bridge import ACTIONS
+
+            assert prepared == set(ACTIONS), set(ACTIONS) - prepared
+            assert dispatched | {
+                "service_route_apply",
+                "pool_apply",
+                "save_unblock_list",
+            } == set(ACTIONS), set(ACTIONS) - dispatched
+            runtime.api.cfg["write"] = False
+            hit("nav:home")
+            contains("В сети")
+            hit("go:routes")
+            hit("route:youtube")
+            assert not page.locator("#target").count()
             hit("close")
             hit("nav:more")
+            hit("go:commands")
+            assert page.locator('[data-a="cmd:5"]').is_disabled()
+            print("prepared", len(prepared), sorted(prepared))
+            hit("nav:more")
             hit("go:access")
+            hit("revoke")
+            hit("yes")
+            contains("Открытые сеансы")
             hit("logout")
             hit("yes")
             contains("Сеанс завершён")

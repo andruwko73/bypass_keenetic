@@ -222,6 +222,13 @@ class Handler(BaseHTTPRequestHandler):
                     if other != sid:
                         auth.revoke(other)
             return self.reply(200, {})
+        if op == "dismiss":
+            with auth.lock:
+                key = data.get("id")
+                item = auth.get(sid, key)
+                require(item["state"] == "confirm", 409, "busy")
+                del auth.pending[key]
+            return self.reply(200, {})
         if op == "intents":
             with runtime.read_lock:
                 return self.reply(200, api.prepare(sid, data))
@@ -393,7 +400,7 @@ class Runtime:
                 "<title>Доступ к Mini App</title><style>body{max-width:540px;margin:24px auto;padding:12px;"
                 "background:#101c27;color:#eefafa;font:17px/1.5 system-ui}button,input{padding:12px;"
                 "font:inherit;border:0;border-radius:12px;margin:4px}button{background:#77dec7}a{color:#77dec7}"
-                'pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><a href="/">← Панель</a><h1>Mini App</h1>'
+                'button[value=approve],button[value=disable],button[value=forget]{color:white;background:#b52e47}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><a href="/">← Панель</a><h1>Mini App</h1>'
                 + "<p>"
                 + result
                 + "</p>"

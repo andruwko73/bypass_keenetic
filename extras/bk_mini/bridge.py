@@ -6,7 +6,8 @@ import re
 import subprocess
 import time
 from functools import partial
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+import unicodedata
 
 from .access import require
 
@@ -63,6 +64,7 @@ READS = (
 )
 # operation -> required form fields, snapshot to guard, authority
 ACTIONS = {
+    "call_learning": ("paused", "calls", "H"),
     "set_proxy": ("proxy_type", "overview", "W"),
     "start": ("", "overview", "W"),
     "set_app_mode": ("app_mode", "overview", "H"),
@@ -107,6 +109,13 @@ HEALTH = (
     "flash_used_kb",
 )
 EVENTS = (
+    "key_switch_auto",
+    "route_intersections_resolve",
+    "route_list_move",
+    "script_action_start",
+    "script_action_finish",
+    "call_learning_pause",
+    "call_learning_resume",
     "key_switch",
     "web_command_start",
     "web_command_finish",
@@ -171,6 +180,58 @@ def list_safe(body):
     )
 
 
+def safe_name(value):
+    # Only display an explicit label, never a host, userinfo or an opaque fallback.
+    if not isinstance(value, str):
+        return ""
+    value = " ".join(unicodedata.normalize("NFKC", value).split())
+    if (
+        not value
+        or len(value) > 96
+        or any(
+            unicodedata.category(c) in ("Cc", "Cf", "Cs") and c != "\u200d"
+            for c in value
+        )
+    ):
+        return ""
+    if re.search(
+        r"[:/@\\?#=%<>&]|[\w-]\.[^\W\d_]|(?:\d+\.){2}|\d{6}|[a-z0-9_-]{18}|(?:token|secret|passwd|password|api[_-]?key|uuid|hwid)\b",
+        value,
+        re.I,
+    ):
+        return ""
+    return value
+
+
+def key_name(bot, key):
+    try:
+        if key.startswith("vmess://"):
+            return safe_name(bot._parse_vmess_key(key).get("ps"))
+        if "://" in key and "#" in key:
+            return safe_name(unquote(key.split("#", 1)[1], errors="strict"))
+    except Exception:
+        pass
+    return ""
+
+
+def event_source(source):
+    if source in ("web_pool_apply", "web", "web_install", "web_key_install"):
+        return "web"
+    if source in ("telegram", "telegram_pool_apply", "bot"):
+        return "telegram"
+    if source in (
+        "telegram_auto_failover",
+        "youtube_auto_failover",
+        "chatgpt_auto_failover",
+        "auto_failover",
+        "telegram_auto_failover_recovery",
+        "youtube_auto_failover_recovery",
+        "auto",
+    ):
+        return "auto"
+    return select(source, ("mini",), "system")
+
+
 class Bridge:
     def __init__(self, bot, access, config):
         self.b, self.access, self.cfg = bot, access, config
@@ -220,7 +281,17 @@ class Bridge:
                 revision=opaque(mode, probe.get("started_at")),
             )
         if name == "health":
-            return self.health()
+            c = b._telegram_call_learning_snapshot()
+            return dict(
+                self.health(),
+                dns=bool(b._dns_override_enabled()),
+                learning=bool(
+                    mode == "advanced"
+                    and c.get("enabled")
+                    and c.get("auto_enabled")
+                    and not c.get("paused")
+                ),
+            )
         if name == "commands":
             active = bool(b._dns_override_enabled())
             return dict(dns=active, revision=opaque(mode, active, b.APP_VERSION_LABEL))
@@ -245,27 +316,17 @@ class Bridge:
                 data["routes"] = self.routes(False)["items"]
             return data
         if name == "journal":
-            entries = []
-            for e in b._event_history_snapshot(limit=50):
-                entries.append(
-                    dict(
-                        event=select(
-                            e.get("action") or e.get("event"), EVENTS, "event"
-                        ),
-                        ts=number(e.get("ts") or e.get("timestamp")),
-                        source=select(
-                            e.get("source"),
-                            ("telegram", "web", "mini", "auto"),
-                            "system",
-                        ),
-                        proto=select(e.get("protocol"), PROTOS),
-                    )
-                )
-            return dict(events=entries)
+            return self.journal(mode)
         if name == "calls":
             c = b._telegram_call_learning_snapshot()
             return dict(
                 enabled=bool(c.get("enabled")),
+                paused=bool(c.get("paused")),
+                watching=bool(c.get("watching")),
+                routes=[p for p in PROTOS if p in (c.get("route_protocols") or [])],
+                revision=opaque(
+                    mode, c.get("enabled"), c.get("auto_enabled"), c.get("paused")
+                ),
                 auto=bool(c.get("auto_enabled")),
                 added=len(c.get("added") or []),
                 candidates=len(c.get("candidates") or []),
@@ -304,8 +365,15 @@ class Bridge:
         if name == "checks":
             checks = b._load_custom_checks()
             return dict(
-                rows=[dict(id=opaque(v["id"])) for v in checks[:64]],
-                presets=self.catalog(),
+                rows=[
+                    dict(id=opaque(v["id"]), **meta)
+                    for v, meta in zip(checks, self.check_labels(checks[:64]))
+                ],
+                presets=[
+                    v
+                    for v in self.catalog()
+                    if v["preset"] and v["id"] not in {c["id"] for c in checks}
+                ],
                 revision=opaque(mode, checks, self.file_versions()),
             )
         return self.pool(proto, info)
@@ -364,6 +432,71 @@ class Bridge:
         )
         require(live["state"] not in ("warning", "danger"), 503, "memory")
 
+    def journal(self, mode):
+        b = self.b
+        events = b._event_history_snapshot(limit=50)
+        names = {}
+        if mode == "advanced" and any(e.get("key_hash") for e in events):
+            active = b._load_current_keys()
+            pools = b._key_pools_read_snapshot(active)
+            wanted = {(e.get("protocol"), e.get("key_hash")) for e in events}
+            for proto in PROTOS:
+                for i, key in enumerate(pools.get(proto, []), 1):
+                    index = (proto, b._hash_key(key)[:12])
+                    if index in wanted:
+                        names[index] = (
+                            (key_name(b, key) or "Ключ № " + str(i))
+                            if index not in names
+                            else ""
+                        )
+        services = {v["id"]: v["label"] for v in self.catalog()}
+        entries = []
+        for e in events:
+            action = select(e.get("action") or e.get("event"), EVENTS, "event")
+            proto = select(e.get("protocol"), PROTOS)
+            source = event_source(e.get("source"))
+            service = e.get("service")
+            detail = e.get("details") if isinstance(e.get("details"), dict) else {}
+            entries.append(
+                dict(
+                    event=action,
+                    ts=number(e.get("ts") or e.get("timestamp")),
+                    source=source,
+                    proto=proto,
+                    level=select(e.get("level"), ("error", "warning", "warn"), "info"),
+                    command=select(service, COMMANDS + ("remove",)),
+                    profile=select(service, PROFILES),
+                    service=services.get(service, ""),
+                    key=names.get((proto, e.get("key_hash")), ""),
+                    reason=select(
+                        detail.get("reason"),
+                        (
+                            "manual install",
+                            "manual pool apply",
+                            "manual active key refresh",
+                        ),
+                    ),
+                    recovery=e.get("source")
+                    in (
+                        "telegram_auto_failover_recovery",
+                        "youtube_auto_failover_recovery",
+                    ),
+                )
+            )
+        return dict(events=entries)
+
+    def check_labels(self, checks):
+        catalog = {v["id"]: v for v in self.catalog()}
+        return [
+            dict(
+                label=catalog.get(v.get("id"), {}).get("label")
+                or safe_name(v.get("label"))
+                or f"Проверка № {i}",
+                icon=catalog.get(v.get("id"), {}).get("icon", ""),
+            )
+            for i, v in enumerate(checks, 1)
+        ]
+
     def pool(self, proto, info):
         b = self.b
         active = b._load_current_keys()
@@ -371,17 +504,29 @@ class Bridge:
         values = pools.get(proto, [])
         cache = b._load_key_probe_cache()
         web = b._key_pool_web()
-        checks = b._load_custom_checks()[:32]
+        states = {v["id"]: v for v in self.assignments() if "complete_protocols" in v}
+        core = web.core_services_for_protocol(states, proto)
+        partial = [
+            k
+            for k in ("telegram", "youtube")
+            if k not in core and proto in states.get(k, {}).get("partial_protocols", [])
+        ]
+        checks = web.protocol_custom_checks(b._load_custom_checks(), states, proto)[:32]
         rows = []
         for i, value in enumerate(values, 1):
             r = cache.get(b._hash_key(value)) or {}
-            state = lambda field: select(
-                web.web_probe_state(r, field), ("ok", "warn", "fail"), "unknown"
-            )
+
+            def state(field):
+                return select(
+                    web.web_probe_state(r, field), ("ok", "warn", "fail"), "unknown"
+                )
+
             rows.append(
                 dict(
                     id=self.digest(proto, value),
                     index=i,
+                    name=key_name(b, value),
+                    tg_ts=number(r.get("tg_checked_ts") or r.get("ts")),
                     active=active.get(proto) == value,
                     tg=state("tg_ok"),
                     yt=state("yt_ok"),
@@ -403,15 +548,25 @@ class Bridge:
             return row
 
         revision = self.digest("advanced", proto, values, active)
-        term = str(info.get("q", ""))[:20].strip()
+        term = str(info.get("q", ""))[:64].strip().casefold()
         status = info.get("filter")
 
         def matches(row):
-            pair = row["tg"], row["yt"]
-            if term and term not in str(row["index"]):
+            if (
+                term
+                and term not in str(row["index"])
+                and term not in row["name"].casefold()
+            ):
                 return False
+            if status not in ("ok", "fail", "unknown"):
+                return True
+            pair = (
+                ([row["tg"]] if "telegram" in core else [])
+                + ([row["yt"]] if "youtube" in core else [])
+                + details(row)["extra"]
+            )
             if status == "unknown":
-                return not row["ts"]
+                return not pair or all(s == "unknown" for s in pair)
             if status == "ok":
                 return "ok" in pair and not set(pair).intersection(("fail", "warn"))
             if status == "fail":
@@ -429,6 +584,9 @@ class Bridge:
         offset = int(info.get("offset", 0))
         require(0 <= offset <= 100000)
         return dict(
+            core=core,
+            partial=partial,
+            checks=self.check_labels(checks),
             current=details(next((r for r in rows if r["active"]), None)),
             rows=[details(r) for r in filtered[offset : offset + 25]],
             count=len(filtered),
@@ -441,6 +599,7 @@ class Bridge:
             dict(
                 id=v["id"],
                 label=v["label"],
+                preset=bool(v.get("is_custom_check")),
                 icon=select(v.get("icon") or v["id"], SERVICE_ICONS),
             )
             for v in self.b._route_tools_runtime().service_items()
@@ -457,19 +616,39 @@ class Bridge:
                 items.append(None)
         return items
 
-    def routes(self, full):
+    def assignments(self):
         signature = self.file_versions()
         cached = self.route_cache
-        if cached and cached[0] == signature:
-            items = cached[1]
-        else:
-            states = self.b._sanitize_light_service_route_states(
-                self.b._service_route_summary()
+        if cached and cached[0] == signature and time.monotonic() - cached[2] < 5:
+            return cached[1]
+        raw = self.b._service_route_summary()
+        states = self.b._sanitize_light_service_route_states(raw)
+        items = []
+        for item in self.catalog():
+            key = item["id"]
+            r = raw.get(key, {})
+            counts = {
+                p: number((r.get("routes") or {}).get(p, {}).get("matched"))
+                for p in PROTOS
+            }
+            items.append(
+                dict(
+                    item,
+                    **{
+                        field: [p for p in states[key].get(field, []) if p in PROTOS]
+                        for field in ("complete_protocols", "partial_protocols")
+                        if key in states
+                    },
+                    total=number(r.get("total")),
+                    matches=counts,
+                )
             )
-            items = [
-                dict(item, **states.get(item["id"], {})) for item in self.catalog()
-            ]
-            self.route_cache = (signature, items)
+        self.route_cache = (signature, items, time.monotonic())
+        return items
+
+    def routes(self, full):
+        signature = self.file_versions()
+        items = self.assignments()
         if not full:
             return dict(
                 items=[
@@ -578,6 +757,7 @@ class Bridge:
                 dict(
                     id=self.digest(v["id"]),
                     index=i + 1,
+                    label=safe_name(v.get("label")),
                     direct=v["direct_allowed"],
                     protocols=v["protocols"],
                     windows=rows,
@@ -629,7 +809,7 @@ class Bridge:
                 require(value in ("advanced", "simple", "web_only"))
             if key == "content":
                 require(list_safe(value))
-            if key in ("add_check", "direct_allowed"):
+            if key in ("add_check", "direct_allowed", "paused"):
                 require(value in ("0", "1"))
             if key == "url":
                 require(
@@ -644,6 +824,24 @@ class Bridge:
                     or value == "all"
                     and op in ("append_socialnet", "remove_socialnet")
                 )
+        if op == "call_learning":
+            c = self.b._telegram_call_learning_snapshot()
+            require(
+                mode == "advanced" and c.get("enabled") and c.get("auto_enabled"),
+                403,
+                "mode",
+            )
+            require(bool(c.get("paused")) != (args["paused"] == "1"), 409, "changed")
+        if op == "service_route_apply":
+            require(args["service_key"] in {v["id"] for v in self.catalog()})
+            if args["add_check"] == "0":
+                policy = "W"
+        if op == "service_route_apply" and args["add_check"] == "1":
+            require(
+                args["service_key"] in {v["id"] for v in self.catalog() if v["preset"]}
+            )
+        if op == "pool_probe_cancel":
+            require(self.b._get_pool_probe_progress().get("running"), 409, "changed")
         if op == "pool_resume":
             require(self.b._has_pool_probe_resume_payload(), 409, "changed")
         if op == "pool_probe" and (
@@ -718,7 +916,27 @@ class Bridge:
 
     def prepare(self, sid, request):
         level, _ = self.check(request)
-        return self.access.prepare(sid, request, level, request["op"])
+        label = {
+            "call_learning": "Автообучение звонков",
+            "command": "Сервисная команда",
+            "pool_delete": "Удалить ключ",
+            "pool_clear": "Очистить пул",
+            "set_app_mode": "Режим программы",
+            "service_route_apply": "Маршрут и проверка",
+            "service_profile_apply": "Профиль маршрутов",
+            "save_unblock_list": "Сохранить список",
+            "route_list_move": "Перенести список",
+            "route_intersections_resolve": "Собрать пересечения",
+            "append_socialnet": "Добавить набор",
+            "remove_socialnet": "Удалить набор",
+            "custom_check_add": "Добавить проверку",
+            "custom_check_delete": "Удалить проверку",
+            "custom_checks_to_list": "Добавить в список",
+            "pool_subscription_remove": "Убрать подписку",
+            "route_diagnostics/save": "Сохранить профиль диагностики",
+            "route_diagnostics/remove": "Удалить профиль диагностики",
+        }.get(request["op"], request["op"])
+        return self.access.prepare(sid, request, level, label)
 
     def perform(self, request):
         b = self.b
@@ -730,7 +948,21 @@ class Bridge:
                 started, _ = b._resume_cancelled_pool_probe("запроса Mini App")
                 require(started, 409, "busy")
                 return "accepted"
+            if operation == "call_learning":
+                paused = form["paused"] == ["1"]
+                b._pause_call_learning(paused)
+                b._record_event(
+                    action="call_learning_pause" if paused else "call_learning_resume",
+                    source="mini",
+                    service="telegram",
+                )
+                return "done"
             ctx = b._web_action_context()
+            if operation == "pool_apply" and callable(ctx.get("apply_manual_key")):
+                apply = ctx["apply_manual_key"]
+                ctx["apply_manual_key"] = lambda *a, **kw: apply(
+                    *a, **dict(kw, source="mini")
+                )
             # Avoid expensive HTML renders and child processes for hidden legacy response fields.
             ctx.update(
                 mini=True,
@@ -751,11 +983,39 @@ class Bridge:
                 require(
                     result.get("extra", {}).get("pool_probe_started"), 409, "failed"
                 )
+            if operation == "pool_probe_cancel":
+                require(
+                    result.get("extra", {}).get("pool_probe_cancelled"), 409, "changed"
+                )
             if operation == "pool_apply":
                 p = request["args"]["type"]
                 current = b._load_current_keys().get(p)
                 require(
                     current and self.digest(p, current) == request["args"]["key_id"],
+                    409,
+                    "unknown",
+                )
+            if operation in (
+                "service_route_apply",
+                "service_profile_apply",
+                "save_unblock_list",
+                "route_intersections_resolve",
+                "route_list_move",
+                "append_socialnet",
+                "remove_socialnet",
+            ):
+                self.route_cache = self.overlap_cache = None
+            if operation == "service_route_apply":
+                item = next(
+                    (
+                        v
+                        for v in self.assignments()
+                        if v["id"] == form["service_key"][0]
+                    ),
+                    {},
+                )
+                require(
+                    form["target_protocol"][0] in item.get("complete_protocols", ()),
                     409,
                     "unknown",
                 )

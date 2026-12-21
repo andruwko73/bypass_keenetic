@@ -4343,6 +4343,9 @@ memory_cleanup_lock = threading.Lock()
 memory_cleanup_last_at = 0.0
 youtube_edge_prefetch_lock = threading.Lock()
 telegram_call_learning_lock = threading.Lock()
+_call_learning_control = threading.Lock()
+_call_learning_paused = threading.Event()
+_call_learning_preference = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_learning_paused.json')
 telegram_call_learning_cancel_event = threading.Event()
 telegram_call_learning_auto_thread = None
 telegram_call_learning_state_last_write = 0.0
@@ -4991,6 +4994,9 @@ def _telegram_call_learning_snapshot():
         snapshot['seen_clients'] = list(snapshot.get('seen_clients') or [])
     snapshot['enabled'] = TELEGRAM_CALL_LEARNING_ENABLED
     snapshot['auto_enabled'] = TELEGRAM_CALL_LEARNING_AUTO_ENABLED
+    snapshot['paused'] = _call_learning_paused.is_set()
+    if snapshot['paused']:
+        snapshot.update(watching=False, running=False)
     return snapshot
 
 
@@ -5262,6 +5268,18 @@ def _telegram_call_learning_auto_scan(
     return current_flows, seen_addresses, candidates_payload, added_payload, changed
 
 
+def _pause_call_learning(paused):
+    """Only pause an already configured learner. Never change the call forwarding policy."""
+    if type(paused) is not bool or not (TELEGRAM_CALL_LEARNING_ENABLED and TELEGRAM_CALL_LEARNING_AUTO_ENABLED):
+        raise ValueError('Автообучение недоступно')
+    with _call_learning_control:
+        _write_json_file_private(_call_learning_preference, {'paused': paused})
+        if paused:
+            _call_learning_paused.set()
+        else:
+            _call_learning_paused.clear()
+
+
 def _telegram_call_learning_auto_worker():
     previous_flows_by_protocol = {}
     seen_addresses_by_protocol = {}
@@ -5272,6 +5290,12 @@ def _telegram_call_learning_auto_worker():
     previous_udp_activity_by_protocol = {}
     follow_up_scan_pending = False
     while not shutdown_requested.is_set():
+        if _call_learning_paused.is_set():
+            was_watching = follow_up_scan_pending = False
+            previous_flows_by_protocol.clear()
+            previous_udp_activity_by_protocol.clear()
+            shutdown_requested.wait(5)
+            continue
         try:
             route_protocols = _telegram_call_learning_route_protocols()
             active_clients_by_protocol = {}
@@ -5338,15 +5362,18 @@ def _telegram_call_learning_auto_worker():
             combined_clients = []
             for proto, active_clients in active_clients_by_protocol.items():
                 combined_clients.extend(active_clients)
-                previous_flows, seen_addresses, candidates_payload, added_payload, changed = _telegram_call_learning_auto_scan(
-                    previous_flows_by_protocol.get(proto, {}),
-                    seen_addresses_by_protocol.get(proto, set()),
-                    candidates_payload,
-                    added_payload,
-                    active_clients=active_clients,
-                    target_protocols=[proto],
-                    route_protocols=route_protocols,
-                )
+                with _call_learning_control:
+                    if _call_learning_paused.is_set():
+                        break
+                    previous_flows, seen_addresses, candidates_payload, added_payload, changed = _telegram_call_learning_auto_scan(
+                        previous_flows_by_protocol.get(proto, {}),
+                        seen_addresses_by_protocol.get(proto, set()),
+                        candidates_payload,
+                        added_payload,
+                        active_clients=active_clients,
+                        target_protocols=[proto],
+                        route_protocols=route_protocols,
+                    )
                 previous_flows_by_protocol[proto] = previous_flows
                 seen_addresses_by_protocol[proto] = seen_addresses
                 changed_any = changed_any or changed
@@ -5392,6 +5419,8 @@ def _start_telegram_call_learning_auto_thread():
         return
     if telegram_call_learning_auto_thread and telegram_call_learning_auto_thread.is_alive():
         return
+    if _read_json_file(_call_learning_preference, {}) == {'paused': True}:
+        _call_learning_paused.set()
     telegram_call_learning_auto_thread = threading.Thread(
         target=_telegram_call_learning_auto_worker,
         name='telegram-call-learning-auto',

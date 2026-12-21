@@ -8,7 +8,7 @@ Object.assign(icons,{paint:'M13 2C7 2 2 6 2 12c0 5 4 10 9 10 2 0 3-1 3-3l-1-2q-1
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)],esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),copy=o=>JSON.parse(JSON.stringify(o)),join=a=>a.join(''),uniq=a=>[...new Set(a)],val=id=>$('#'+id).value.trim(),checked=id=>$('#'+id).checked;
 const app=$('#app'),modal=$('#modal'),view=$('#view'),sticky=$('#sticky'),review=$('#review');
 const btn=(a,t,c='action',attr='')=>'<button type="button" class="'+c+'" data-a="'+a+'" '+attr+'>'+t+'</button>',ib=(a,i,t)=>btn(a,ico(i,21),'ib','aria-label="'+t+'" title="'+t+'"'),act=(a,t,i='',c='')=>btn(a,(i?ico(i,18):'')+t,'action '+c),primary=(a,t,i)=>act(a,t,i,'primary'),tx=(a,t)=>btn(a,t,'text'),gap='<div class="sp"></div>',two=(a,b)=>'<div class="two">'+a+b+'</div>',card=(t,p='')=>'<div class="card '+p+'">'+t+'</div>',pad=t=>card(t,'pad'),p=t=>'<p>'+t+'</p>',small=t=>'<span class="small">'+t+'</span>',chip=(t,c='')=>'<span class="chip '+c+'">'+t+'</span>',sec=(t,r='')=>'<div class="sec"><h2>'+t+'</h2>'+r+'</div>',title=(t,s='',r='')=>'<div class="heading"><div class="grow"><h1>'+t+'</h1>'+(s?p(s):'')+'</div>'+r+'</div>',note=(t,s='',r='')=>'<div class="note"><b>'+t+'</b>'+(s?p(s):'')+r+'</div>',tile=(i,c='')=>'<span class="tile '+c+'">'+ico(i,19)+'</span>',bar=(n,c='')=>'<div class="bar '+c+'"><i style="--percent:'+n+'%"></i></div>',flag=t=>'<span class="flag">'+t+'</span>',pair=(a,b)=>'<div class="pair">'+a+b+'</div>';
-function row(a,i,t,s='',r='',c=''){const b=(i?(i.startsWith('<')?i:tile(i,c)):'')+'<span class="grow"><b>'+t+'</b>'+(s?small(s):'')+'</span>'+(r?'<span class="tail">'+r+'</span>':'')+(a?'<span class="chev">'+ico('arr',16)+'</span>':'');return a?btn(a,b,'line'):'<div class="line">'+b+'</div>'}
+function row(a,i,t,s='',r='',c=''){const b=(i?(i.startsWith('<')?i:tile(i,c)):'')+'<span class="grow"><b>'+t+'</b>'+(s?small(s):'')+'</span>'+(r?'<span class="tail">'+r+'</span>':'')+(a?'<span class="chev">'+ico('arr',16)+'</span>':'');return a?btn(a,b,'line'+(c==='danger'?' danger':'')):'<div class="line datum">'+b+'</div>'}
 const seg=(a,options,k)=>'<div class="seg">'+join(options.map((t,i)=>btn(a+':'+i,t,'','aria-pressed="'+(k===i)+'"')))+'</div>',field=(t,x)=>'<label class="field">'+t+x+'</label>',input=(id,v='',max=64,attr='')=>'<input id="'+id+'" value="'+esc(v)+'" maxlength="'+max+'" autocomplete="off" spellcheck="false" '+attr+'>',sel=(id,names,n=0)=>'<select id="'+id+'">'+join(names.map((t,k)=>'<option value="'+k+'" '+(n===k?'selected':'')+'>'+esc(t)+'</option>'))+'</select>',check=(id,t,v=false,cls='')=>'<label class="check"><input type="checkbox" class="'+cls+'" id="'+id+'" '+(v?'checked':'')+'>'+t+'</label>';
 const pro=['Vless 1','Vless 2','Vmess','Trojan','Hysteria2','Shadowsocks'],files=['vless.txt','vless-2.txt','vmess.txt','trojan.txt','hysteria2.txt','shadowsocks.txt'],modes=['Простой','Сложный','Только веб'];
 const nav=[['home','Обзор','home'],['keys','Ключи','key'],['lists','Списки','route'],['log','Журнал','pulse'],['more','Ещё','dots']];
@@ -43,7 +43,7 @@ const commands=['restart_services','update','rollback_update','dns_on','dns_off'
 const cmdLabels=['Перезапустить сервисы','Обновить программу','Откатить обновление','Включить DNS Override','Выключить DNS Override','Перезагрузить роутер'];
 const profileIds=['youtube_vless2_rest_vless','all_vless','all_vless2'];
 const profiles=['YouTube → Vless 2, остальные → Vless 1','Все сервисы → Vless 1','Все сервисы → Vless 2'];
-const labels={readonly:'Только просмотр. Разрешите изменения в домашней панели.',mode:'Недоступно в этом режиме.',session:'Сеанс завершён. Снова откройте /mini в личном чате.',launch:'Откройте /mini в личном чате текущего бота.',pair:'Сначала привяжите владельца через /mini и домашнюю панель.',disabled:'Владелец отключил Mini App.',origin:'Проверьте адрес HTTPS и настройки прокси.',replay:'Ссылка уже использована. Откройте Mini App заново.',local:'Требуется подтверждение в домашней панели.',memory:'Сработала защита памяти. Операция не запущена. Проверьте ресурсы роутера.',maintenance:'Идёт обслуживание. Запись временно закрыта.',busy:'Выполняется другая операция.',changed:'Состояние изменилось. Обновите раздел и проверьте выбор заново.',expired:'Срок подтверждения истёк. Сверьте состояние.',invalid:'Проверьте поля и допустимые значения.',slow:'Слишком много запросов. Повторите позже.',unknown:'Итог не подтверждён. Сверьте состояние перед повтором.',failed:'Программа отклонила действие. Проверьте состояние в локальной панели.',unavailable:'Сервис временно недоступен.',partial:'Маршрут изменён. Проверка не добавлена.',network:'Нет связи. После подключения перечитайте состояние.',limit:'Превышен размер запроса или ответа.'};
+const labels={readonly:'В домашней панели откройте «Быстрый старт → Mini App → Разрешить изменения владельцу». Затем снова откройте /mini в Telegram.',mode:'Недоступно в этом режиме.',session:'Сеанс завершён. Снова откройте /mini в личном чате.',launch:'Откройте /mini в личном чате текущего бота.',pair:'Сначала привяжите владельца через /mini и домашнюю панель.',disabled:'Владелец отключил Mini App.',origin:'Проверьте адрес HTTPS и настройки прокси.',replay:'Ссылка уже использована. Откройте Mini App заново.',local:'Требуется подтверждение в домашней панели.',memory:'Сработала защита памяти. Операция не запущена. Проверьте ресурсы роутера.',maintenance:'Идёт обслуживание. Запись временно закрыта.',busy:'Выполняется другая операция.',changed:'Состояние изменилось. Обновите раздел и проверьте выбор заново.',expired:'Срок подтверждения истёк. Сверьте состояние.',invalid:'Проверьте поля и допустимые значения.',slow:'Слишком много запросов. Повторите позже.',unknown:'Итог не подтверждён. Сверьте состояние перед повтором.',failed:'Программа отклонила действие. Проверьте состояние в локальной панели.',unavailable:'Сервис временно недоступен.',partial:'Маршрут изменён. Проверка не добавлена.',network:'Нет связи. После подключения перечитайте состояние.',limit:'Превышен размер запроса или ответа.'};
 const display=p=>pro[protocols.indexOf(p)]||(p==='none'?'Без прокси':p==='direct'?'Напрямую':'—'), mb=x=>x==null?'—':Math.round(x/1024),stamp=x=>x?new Date(x*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'Нет данных';
 let csrf='',alive=false,screen='home',trail=[],themeDraft=null,dirty=false,toastTimer,prevFocus,confirmAction;
 let info={},data={},operation={},selection=0,file=0,tab=0,sort=0,filter=0,search='',offset=0,epoch=0;
@@ -113,7 +113,7 @@ function schedule(){
 }
 async function refresh(fresh=false,y=0){
  if(!alive)return;
- if(!fresh&&(reading||dirty||modal.open||working||screen==='theme'||screen==='editor'||document.hidden)){schedule();return}
+ if(!fresh&&(reading||dirty||modal.open||working||['theme','editor','move','cross'].includes(screen)||document.hidden)){schedule();return}
  const seq=++epoch;
  reading?.abort();const req=reading=new AbortController(),path=requestPath();
  if(fresh){data={};sticky.innerHTML='';chromeUI();view.innerHTML=p('Загрузка…');view.focus({preventScroll:true})}
@@ -131,7 +131,9 @@ async function refresh(fresh=false,y=0){
    operation=await api('operations',undefined,req.signal);
    if(seq!==epoch||!alive||dirty||modal.open)return
   }
+  const focusQuery=!fresh&&document.activeElement?.id==='query',caret=focusQuery?$('#query').selectionStart:0;
   data=result;stale=false;render();
+  if(focusQuery&&$('#query')){$('#query').focus({preventScroll:true});$('#query').setSelectionRange(caret,caret)}
   if(fresh)view.scrollTop=y
  }catch(e){
   if(seq!==epoch||!alive)return;
@@ -146,10 +148,17 @@ function chromeUI(){
  $('#header').innerHTML=(trail.length?ib('back','back','Назад'):ib('reload','sync','Обновить'))+'<div class="grow"><b>Bypass Keenetic</b><span class="demo">'+(stale?'Снимок устарел':info.write?'Управление':'Только просмотр')+' · '+(modes[modeKeys.indexOf(info.mode)]||'Mini App')+'</span></div>'+ib(screen==='theme'?'back':'go:theme',screen==='theme'?'close':'paint',screen==='theme'?'Закрыть':'Оформление');
  $('#nav').innerHTML=join(nav.map(([a,t,i])=>btn('nav:'+a,ico(i,21)+t,'',a===area?'aria-current="page"':'')))
 }
+const mutating=new Set('start mode cmd proxy proxySet apply delete clear renew unsubscribe resume all probe stopProbe checkAdd checkSave checkDelete checksList save addSet dropSet append removeSet move resolve assign profile preset newDiag saveDiag run dropDiag cancelDiag toggleCalls'.split(' '));
+const requiresWrite=a=>mutating.has((a||'').split(':')[0]);
 function render(){
  const y=view.scrollTop;chromeUI();sticky.innerHTML='';
  const task=operation.running?note('Сервисная команда',esc(cmdLabels[commands.indexOf(operation.command)]||'Выполнение')+' · '+(operation.progress||0)+' %',bar(operation.progress||0)):operation.checking?note('Проверка ключей',(operation.checked||0)+' из '+(operation.total||0),tx('stopProbe','Остановить')):operation.paused?note('Проверка приостановлена',(operation.checked||0)+' из '+(operation.total||0)+' · продолжится при освобождении ресурсов',tx('resume','Продолжить')):'';
- view.innerHTML=(screen==='theme'?'':task)+pages[screen]();
+ const readHint=!info.write&&!['theme','log','more','access','home'].includes(screen)?note('Только просмотр',labels.readonly):'';
+ view.innerHTML=(screen==='theme'?'':task)+readHint+pages[screen]();
+ if(!info.write)for(const b of document.querySelectorAll('#view button,#sticky button')){
+  if(requiresWrite(b.dataset.a)){b.disabled=true;b.title=labels.readonly}
+ }
+ if(!info.write&&$('#editor'))$('#editor').readOnly=true;
  if(screen==='theme')paint(themeDraft);
  view.scrollTop=y
 }
@@ -164,11 +173,16 @@ document.addEventListener('error',e=>{
   tile.textContent=tile.closest('.line')?.querySelector('b')?.textContent?.slice(0,2).toUpperCase()||'•'
  }
 },true);
+function routeSummary(o){
+ const full=(o.complete_protocols||[]).map(display);
+ const part=(o.partial_protocols||[]).map(k=>display(k)+(o.matches?.[k]&&o.total?' · '+o.matches[k]+' из '+o.total:''));
+ return [full.length?'Полностью · '+full.join(', '):'',part.length?'Частично · '+part.join(', '):''].filter(Boolean).join(' / ')||(o.complete_protocols?'Не назначен':'Нет данных')
+}
 function routeRow(o){
- const full=(o.complete_protocols||[]).map(display),part=(o.partial_protocols||[]).map(display);
- const known=Array.isArray(o.complete_protocols)&&Array.isArray(o.partial_protocols);
- const status=full.length?full.join(', '):part.length?'Частично':known?'Не назначен':'Нет данных';
- return row('route:'+o.id,serviceIcon(o),esc(o.label),part.length?'Частично · '+part.join(', '):'',chip(status),'')
+ const full=o.complete_protocols||[],part=o.partial_protocols||[];
+ const target=full.length?full.map(display).join(', '):part.length?'Частично':o.complete_protocols?'Не назначен':'Нет данных';
+ const details=part.length?part.map(k=>display(k)+(o.total?' · '+o.matches[k]+' из '+o.total:'')).join(', '):'';
+ return row('route:'+o.id,serviceIcon(o),esc(o.label),details?(full.length?'Частично · ':'')+details:'',chip(target,full.length?'pos':'warn'))
 }
 function memoryNotice(h,detail=false){
  if(h.failed)return note('Состояние памяти не обновлено','Откройте ресурсы роутера ещё раз.');
@@ -195,36 +209,58 @@ function home(){
 }
 function health(){const h=data;return title('Ресурсы роутера',h.stale?'Последние доступные данные':h.age!=null?'Обновлено '+h.age+' с назад':'Состояние системы',ib('reload','sync','Обновить'))+
  memoryNotice(h,true)+pad(pair('<h2>Загрузка CPU</h2>',chip((h.cpu_percent??'—')+' %'))+gap+bar(h.cpu_percent||0))+
- card(row('','box','ОЗУ','Доступно '+mb(h.available_kb)+' из '+mb(h.total_kb)+' МБ')+row('','bot','Бот · RSS','Память процесса',mb(h.bot_rss_kb)+' МБ')+row('','shield','Xray · RSS','Память процесса',mb(h.xray_rss_kb)+' МБ')+row('','folder','Накопитель','Свободно '+mb(h.flash_free_kb)+' из '+mb(h.flash_total_kb)+' МБ',mb(h.flash_used_kb)+' МБ занято'))+sec('Службы')+card(row('go:bot','tg','Telegram-бот')+row('go:commands','globe','DNS и обслуживание')+row('go:calls','signal','Звонки'))}
+ card(row('','box','ОЗУ','Доступно '+mb(h.available_kb)+' из '+mb(h.total_kb)+' МБ')+row('','bot','Бот · RSS','Память процесса',mb(h.bot_rss_kb)+' МБ')+row('','shield','Xray · RSS','Память процесса',mb(h.xray_rss_kb)+' МБ')+row('','folder','Накопитель','Свободно '+mb(h.flash_free_kb)+' из '+mb(h.flash_total_kb)+' МБ',mb(h.flash_used_kb)+' МБ занято'))+sec('Службы')+card(row('go:bot','tg','Telegram-бот',botState()+' · '+display(info.proxy),'Настроить')+row('go:commands','globe','DNS и обслуживание','DNS Override '+(data.dns?'включён':'выключен'),'Настроить')+row('go:calls','signal','Звонки','Автообучение '+(data.learning?'включено':'неактивно'),'Настроить')+row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)],'Изменить'))}
 function more(){return title('Ещё')+card(row('go:theme','paint','Оформление',themes[theme.mode]+' · свой фон и оттенки текста','','purple')+row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)])+row('go:bot','tg','Telegram-бот',display(info.proxy),'','blue')+row('go:access','lock','Доступ к Mini App','Привязка и сеансы'))+sec('Инструменты')+card(row('go:diag','pulse','Диагностика маршрутов')+row('go:health','cpu','Состояние роутера')+row('go:commands','system','Сервисные команды','Обновление, откат и перезапуск'))+p('Bypass Keenetic · '+esc(info.version))}
 function bot(){return title('Telegram-бот')+card(row('','bot','Состояние',botState()))+gap+primary('start','Повторить запуск','play')+sec('Маршрут')+card(row('proxy','route','Прокси бота',display(info.proxy))+row('fast','key','Замена ключа'))+note('Если нет связи','Откройте домашнюю панель. Бот и Mini App не нужны для локального управления.')}
 function mode(){return title('Режим программы')+card(join(modes.map((n,i)=>row('mode:'+i,info.mode===modeKeys[i]?'check':'settings',n,['Без пула, подписок и своих проверок','Все возможности пула','Отключит бота и Mini App'][i]))))}
 function access(){return title('Доступ к Mini App')+card(row('','lock','Владелец подтверждён',data.write?'Изменения разрешены':'Только просмотр')+row('','system','Открытые сеансы','Включая этот',data.count))+gap+act('revoke','Закрыть другие сеансы')+act('logout','Выйти')+note('Привязка и отключение','В домашней панели откройте Mini App. Там можно отозвать сеансы, изменить права, сменить владельца или отключить надстройку.')}
-function service(){return title('Сервисные команды','Версия '+esc(info.version))+card(join(cmdLabels.map((n,i)=>row('cmd:'+i,['sync','upload','clock','globe','globe','system'][i],n,(i===3||i===4)?'Потребуется перезагрузка':'',(i===3&&data.dns||i===4&&!data.dns)?'Сейчас':'')))+row('remove','trash','Удалить программу','Только в домашней панели'))+note('Перед изменением','Подтвердите доступность резервной копии и независимый способ восстановления связи.')}
-
+const warnings=['Службы прокси и DNS перезапустятся. Возможен краткий перерыв связи.','Будут обновлены программа и служебные файлы. Проверьте резервную копию и свободное место.','Из последней резервной копии будут восстановлены программа, ключи, списки, настройки прокси и режим работы.','Роутер сохранит настройки DNS и перезагрузится. Связь временно прервётся.','Роутер выключит DNS Override, сохранит настройки и перезагрузится. Связь временно прервётся.','Связь с роутером пропадёт до окончания перезагрузки.'];
+function commandRow(i){
+ const danger=[4,5].includes(i);
+ if((i===3&&data.dns)||(i===4&&!data.dns))return row('','check',cmdLabels[i],'Текущий режим');
+ return row('cmd:'+i,['sync','upload','clock','globe','globe','system'][i],cmdLabels[i],['Прокси и DNS','До последнего релиза','Из резервной копии','С перезагрузкой','С перезагрузкой','Связь временно прервётся'][i],'',danger?'danger':'')
+}
+function service(){return title('Сервисные команды','Версия '+esc(info.version))+
+ card(commandRow(0)+commandRow(1)+commandRow(2))+
+ sec('DNS Override',chip(data.dns?'Включён':'Выключен'))+card(commandRow(3)+commandRow(4))+
+ sec('Роутер')+card(commandRow(5)+row('remove','trash','Удалить компоненты','Только в домашней панели','','danger'))+
+ note('Подтверждение','Для каждой команды потребуется разовое разрешение в домашней панели. Перед изменением проверьте резервную копию и доступ к роутеру.')}
 function protocolGrid(a,k,f){return '<div class="proto">'+join(pro.map((t,i)=>btn(a+':'+i,'<span>'+t+'</span><span>'+f(i)+'</span>','choose','aria-pressed="'+(k===i)+'"')))+'</div>'}
 
-function nameOf(o){return 'Ключ № '+o.index}
-function keyRow(o){if(!o)return '';return row('detail:'+o.id,flag('#'+o.index),nameOf(o),
- [o.ms!=null?o.ms+' мс':'',o.mb!=null?o.mb+' Мбит/с':'',stamp(o.ts)].filter(Boolean).join(' · '),
- o.active?chip('Активен','pos'):chip(o.tg==='ok'?'TG ✓':o.tg==='fail'?'TG ×':'TG —',o.tg==='fail'?'warn':''))}
+function nameOf(o){return o.name||'Ключ № '+o.index}
+function results(o){
+ const part=data.partial||[],core=[...(data.core||['telegram','youtube']),...part];
+ return [
+ ...(core.includes('telegram')?[{icon:'telegram',label:part.includes('telegram')?'Telegram (частично)':'Telegram',state:o.tg,ts:o.tg_ts,value:o.ms!=null?o.ms+' мс':''}]:[]),
+ ...(core.includes('youtube')?[{icon:'youtube',label:part.includes('youtube')?'YouTube (частично)':'YouTube',state:o.yt,value:o.mb!=null?o.mb+' Мбит/с':''}]:[]),
+ ...(o.extra||[]).map((state,i)=>({...data.checks?.[i],state}))];
+}
+function keyRow(o){
+ if(!o)return '';
+ const checks=results(o);
+ const badges=join(checks.map(v=>'<span class="probe '+v.state+'" title="'+esc(v.label+' · '+serviceName[v.state])+'">'+serviceIcon(v)+'<span>'+esc(v.label)+' '+({ok:'✓',warn:'!',fail:'×',unknown:'—'}[v.state])+'</span></span>'));
+ const mark=o.active?chip('Активен','pos'):'<span class="chooseKey">'+(info.write?'Выбрать':'Открыть')+ico('arr',15)+'</span>';
+ return btn('detail:'+o.id,'<span class="keyTitle"><b>'+esc(nameOf(o))+'</b>'+mark+'</span>'+
+ small((o.name?'№ '+o.index+' · ':'')+(o.ts?'Проверен '+stamp(o.ts):'Ещё не проверен'))+
+ '<span class="keyChecks">'+(badges||small('Нет назначенных проверок'))+'</span>','line keyItem')
+}
 function keys(){
  const a=advanced(),t=pro[selection],g=protocolGrid('proto',selection,i=>data.counts?.[i]??(info.active?.[protocols[i]]?'✓':'—'));
  let part='';
  if(!a||tab===0){
   part=(data.current?card(keyRow(data.current)):note(info.active?.[proto()]?'Ключ установлен':'Нет активного ключа'))+gap+
-   primary('local','Установить или заменить','key')+(a?gap+card(row('tab:1','list','Выбрать из пула')+
+   (a?primary('tab:1','Выбрать ключ из пула','list'):act('local','Установить в домашней панели','key'))+(a?gap+card(row('local','key','Ввести новый ключ','В домашней панели')+
    row('import','upload','Импорт ключей и подписок')+row('go:checks','globe','Дополнительные проверки')):'')
  }else if(tab===2){
   part=sec('Подписки',tx('import','Добавить'))+(join(data.rows.map((o,i)=>pad(pair('<b>Источник № '+(i+1)+'</b>',chip(o.hwid?'С HWID':'Без HWID'))+
    p('Ключей · '+o.count+' · '+stamp(o.last)+(o.error?' · Ошибка обновления':''))+two(act('renew:'+i,'Обновить','sync'),act('unsubscribe:'+i,'Убрать','trash')))))||note('Нет подписок','Подключите источник из домашней панели.'))
  }else{
-  part=card(keyRow(data.current))+field('Найти ключ по номеру',input('query',search,10,'inputmode="numeric" placeholder="Номер в исходном порядке"'))+
+  part=(data.current?card(keyRow(data.current)):p('Активный ключ не выбран.'))+field('Найти ключ',input('query',search,64,'type="search" placeholder="Название или номер"'))+
    '<div class="filter">'+field('Показать',sel('filter',['Все','Работают','Проблемные','Не проверены'],filter))+
    field('Порядок',sel('sort',['Исходный','Telegram','YouTube','Качество YouTube','Свежесть'],sort))+'</div>'+
-   (data.rows.length?card(join(data.rows.map(keyRow))):note('Других записей нет'))+
+   sec('Другие ключи',small('✓ работает · ! нестабильно · × нет ответа'))+(data.rows.length?card(join(data.rows.map(keyRow))):note('Других записей нет'))+
    pair(offset?tx('prev','← Назад'):'',small('Найдено · '+data.count), '')+(offset+25<data.count?act('next','Ещё ключи','down'):'')+
-   gap+two(act('import','Добавить','plus'),act('clear','Очистить','trash'))+sec('Проверка')+
+   gap+two(act('import','Добавить','plus'),act('clear','Очистить','trash','risk'))+sec('Проверка')+
    card(row('go:checks','globe','Сервисы для проверки')+row('probe','play','Проверить '+t)+row('all','sync','Проверить все ключи'))
  }
  return title('Ключи',t,ib('local','plus','Добавить ключ'))+g+(a?seg('tab',['Подключение','Пул','Подписки'],tab):gap)+part
@@ -233,12 +269,13 @@ const serviceName={ok:'Работает',warn:'Нестабильно',fail:'Н�
 function showKey(id){
  const o=[data.current,...data.rows].find(r=>r?.id===id);
  if(!o)return;
- sheet(nameOf(o),pair(chip(pro[selection]),small(stamp(o.ts)))+sec('Доступность')+card(row('',serviceIcon({icon:'telegram'}),'Telegram',serviceName[o.tg],o.ms!=null?o.ms+' мс':'','blue')+
- row('',serviceIcon({icon:'youtube'}),'YouTube',serviceName[o.yt],o.mb!=null?o.mb+' Мбит/с':'','red')+row('','pulse','Качество YouTube','Оценка из 100',o.score??'—')+join((o.extra||[]).map((s,i)=>row('','globe','Сервис № '+(i+1),serviceName[s]))))+
- gap+(o.active?note('Используется сейчас','Для удаления сначала замените ключ.'):primary('apply:'+o.id,'Применить ключ','check')+act('delete:'+o.id,'Удалить ключ','trash')))
+ sheet(esc(nameOf(o)),pair(chip(pro[selection]),small('№ '+o.index+' · '+stamp(o.ts)))+sec('Доступность')+
+  (results(o).length?card(join(results(o).map(v=>row('',serviceIcon(v),esc(v.label),serviceName[v.state]+(v.ts&&v.ts!==o.ts?' · '+stamp(v.ts):''),v.value||'')))+
+  ((data.core||[]).includes('youtube')&&o.score!=null?row('','pulse','Качество YouTube','Оценка из 100',o.score):'')):p('Нет назначенных проверок для этого протокола.'))+
+ gap+(o.active?note('Используется сейчас','Для замены выберите другой ключ из списка.'):!info.write?note('Только просмотр',labels.readonly):primary('apply:'+o.id,'Применить ключ','check')+act('delete:'+o.id,'Удалить ключ','trash','risk')))
 }
 function checks(){return title('Проверки','Правила для пула ключей')+card(row('',serviceIcon({icon:'telegram'}),'Telegram')+row('',serviceIcon({icon:'youtube'}),'YouTube'))+sec('Дополнительные',tx('checkAdd','Добавить'))+
- (data.rows.length?card(join(data.rows.map((v,i)=>row('checkDelete:'+i,'globe','Проверка № '+(i+1),'','Убрать')))):p('Нет дополнительных проверок.'))+
+ (data.rows.length?card(join(data.rows.map((v,i)=>row('checkDelete:'+i,serviceIcon(v),esc(v.label),'','Убрать','danger')))):p('Нет дополнительных проверок.'))+
  gap+act('checksList','Добавить адреса в '+pro[selection],'route')}
 function conflictBadge(){
  const known=(data.files??0)+(data.runtime??0);
@@ -248,7 +285,7 @@ function conflictBadge(){
 function lists(){return title('Списки')+card((advanced()?row('go:routes','route','Карта сервисов','Назначения и готовые профили')+
  row('go:cross','swap','Пересечения адресов','Файлы и активные IP',chip(conflictBadge())):'')+row('go:move','folder','Перенос списка','С очисткой источника'))+sec('Редактор')+
  card(join(pro.map((s,i)=>row('edit:'+i,'list',s,files[i]))))+gap+act('go:diag','Диагностика маршрутов','pulse')}
-function routes(){return title('Карта сервисов',info.write?'Откройте сервис для смены маршрута.':'Откройте сервис, чтобы посмотреть назначения.')+(advanced()&&info.write?primary('profile','Выбрать профиль','swap')+gap:'')+card(join(data.items.map(routeRow)))}
+function routes(){return title('Карта сервисов','Назначения по спискам адресов. Откройте сервис, чтобы увидеть все совпадения.',ib('reload','sync','Обновить'))+(advanced()&&info.write?primary('profile','Выбрать профиль','swap')+gap:'')+card(join(data.items.map(routeRow)))}
 function editor(){
  if(data.local)return title(pro[file])+note('Редактор доступен локально','Файл содержит дополнительные данные или превышает 32 КиБ. Откройте его в домашней панели.');
  sticky.innerHTML=act('back','Назад')+primary('save','Сравнить','eye');
@@ -270,7 +307,7 @@ function cross(){
 }
 function diag(){return title('Диагностика',data.profiles.length+' из 8 профилей',ib('newDiag','plus','Создать профиль'))+
  (data.readonly?note('Не удалось прочитать профили.'):data.running?note('Идёт проверка маршрутов','Списки остаются прежними.',act('cancelDiag','Остановить','stop')):p('Сравнение доступности HTTPS по выбранным маршрутам.'))+
- join(data.profiles.map((o,i)=>pad(pair('<h2>Профиль № '+o.index+'</h2>',chip(o.direct?'С прямым путём':'Только прокси'))+p(o.protocols.map(display).join(' · '))+
+ join(data.profiles.map((o,i)=>pad(pair('<h2>'+esc(o.label||'Профиль № '+o.index)+'</h2>',chip(o.direct?'С прямым путём':'Только прокси'))+p(o.protocols.map(display).join(' · '))+
  (o.stale?p('Предыдущие измерения устарели.'):join(o.windows.map(w=>row('','signal',display(w.proto),w.ms!=null?'Медиана '+Math.round(w.ms)+' мс':'Нет данных',w.p95!=null?'p95 '+Math.round(w.p95)+' мс':''))))+
  two(primary('run:'+i,'Сравнить','play'),act('dropDiag:'+i,'Удалить','trash')))))+gap+act('newDiag','Создать профиль','plus')}
 function newDiag(){
@@ -281,6 +318,17 @@ function newDiag(){
  p('При прямом соединении назначение будет видно провайдеру. Не используйте приватные ссылки.')+primary('saveDiag','Сохранить профиль'))
 }
 const eventMap={key_switch:'Смена ключа',web_command_start:'Запуск команды',web_command_finish:'Завершение команды',pool_apply:'Применение ключа',proxy_mode:'Смена режима',route_change:'Смена маршрута',subscription_refresh:'Подписка',update:'Обновление',rollback_update:'Откат',service_route:'Маршрут сервиса',service_profile:'Профиль',list_update:'Список',pool_probe:'Проверка',manual_install:'Установка ключа',event:'Системное событие'};
+Object.assign(eventMap,{key_switch_auto:'Автосмена ключа',service_route_apply:'Назначен маршрут',service_profile_apply:'Применён профиль',route_list_move:'Перенесён список',route_intersections_resolve:'Устранены пересечения',script_action_start:'Запущен сценарий',script_action_finish:'Сценарий завершён',call_learning_pause:'Обучение приостановлено',call_learning_resume:'Обучение возобновлено'});
+const origins={mini:'Mini App',web:'Веб',telegram:'Telegram',auto:'Авто',system:'Система'};
+function logRow(v){
+ const name=eventMap[v.event]||eventMap.event;
+ const action=v.command==='remove'?'Удалить компоненты':cmdLabels[commands.indexOf(v.command)];
+ const reason=v.recovery?'Восстановление после сбоя':v.event==='key_switch_auto'?'Автоматическое переключение':({'manual active key refresh':'Повторное применение','manual install':'Ручная установка','manual pool apply':'Выбор из пула'})[v.reason];
+ const meta=[v.proto&&display(v.proto),origins[v.source],v.level==='error'?'Ошибка':['warning','warn'].includes(v.level)?'Предупреждение':''].filter(Boolean);
+ const detail=[action,v.service,profiles[profileIds.indexOf(v.profile)],v.key,reason].filter(Boolean).join(' · ');
+ return '<article class="event">'+pair('<b>'+name+'</b>',small(stamp(v.ts)))+
+  (detail?'<div>'+esc(detail)+'</div>':'')+small(meta.join(' · '))+'</article>'
+}
 function journal(){
  const type=['Все','Ключи','Маршруты','Остальные'],origin=['Все','Mini App','Веб','Telegram','Авто','Система'];
  const rows=data.events.filter(v=>{
@@ -289,28 +337,44 @@ function journal(){
  });
  return title('Журнал','Последние 50 событий',ib('reload','sync','Обновить'))+card(row('go:health','cpu','Ресурсы роутера')+row('go:calls','signal','Обучение маршрутам звонков'))+
  '<div class="filter">'+field('Категория',sel('kind',type,logFilter))+field('Источник',sel('source',origin,logOrigin))+'</div>'+
- (rows.length?card(join(rows.map(v=>row('','time',eventMap[v.event],(v.proto?display(v.proto)+' · ':'')+origin[['','mini','web','telegram','auto','system'].indexOf(v.source)],stamp(v.ts))))):p('Нет событий по выбранным условиям.'))
+ (rows.length?card(join(rows.map(logRow))):p('Нет событий по выбранным условиям.'))
 }
-function calls(){return title('Звонки')+card(row('','signal','Обучение',data.enabled?'Включено':'Отключено')+row('','sync','Автоматическое обучение',data.auto?'Включено':'Отключено')+row('','route','Кандидатов','',String(data.candidates))+row('','check','Добавлено','',String(data.added)))+p('Адреса абонентов и сетевые журналы скрыты.')}
+function calls(){
+ const available=advanced()&&data.enabled&&data.auto;
+ return title('Звонки','Автоматическое обучение маршрутам Telegram',ib('reload','sync','Обновить'))+
+  card(row('','signal','Автообучение',available?data.paused?'На паузе':data.watching?'Анализирует звонки':'Включено':'Отключено в настройках программы')+
+   row('','route','Маршруты звонков',data.routes.map(display).join(', ')||'Нет свежих данных')+row('','search','Кандидатов','',String(data.candidates))+row('','check','Добавлено','',String(data.added)))+
+  (available?gap+act('toggleCalls',data.paused?'Возобновить обучение':'Приостановить обучение',data.paused?'play':'pause')+p('Изменение сохранится после перезапуска. Уже добавленные адреса останутся без изменений.'):p('Требуются сложный режим и включённое автообучение в конфигурации программы.'))+
+  (advanced()?sec('Сервисы')+card(row('go:routes','route','Карта сервисов','Настроить назначение Telegram')):'')
+}
 const pages={home,keys,lists,editor,log:journal,more,health,bot,commands:service,theme:themeUI,mode,access,calls,diag,cross,routes,checks,move};
 
 
-let pending=null,routeSnapshot=null;
+let pending=null,routeSnapshot=null,summary=null,awaiting=false;
+function dismiss(){
+ if(awaiting&&!working&&actionId){
+  const id=actionId;actionId='';awaiting=false;pending=null;
+  api('dismiss',{id}).catch(()=>{})
+ }
+ close()
+}
 function propose(op,args,titleText,detail,revision=data.revision){
- if(!info.write||stale||working)return sheet('Действие недоступно',p(stale?labels.changed:working?labels.busy:labels.readonly)+act('close','Закрыть'));
+ if(!info.write||stale||working||!revision)return sheet('Действие недоступно',p(stale||!revision?labels.changed:working?labels.busy:labels.readonly)+act('close','Закрыть'));
  pending={op,args,revision};
- ask(esc(titleText),esc(detail),'Продолжить',prepare)
+ const risk=['pool_delete','pool_clear','pool_subscription_remove','custom_check_delete','remove_socialnet','route_diagnostics/remove','route_list_move','set_app_mode'].includes(op)||op==='command'&&['reboot','dns_off'].includes(args.command);
+ summary={op,title:esc(titleText),detail:esc(detail),risk};
+ ask(summary.title,summary.detail,'Продолжить',prepare,risk)
 }
 async function prepare(){
  if(working||!alive)return;
  working=true;
  try{
   const intent=await api('intents',pending);actionId=intent.id;
-  sheet('Подтверждение',note('Срок действия · '+intent.seconds+' с',intent.level==='H'?
-    'Откройте Mini App в домашней веб-панели, проверьте параметры и разрешите действие один раз. Затем подтвердите здесь.':
-    'Операция затронет работающую программу. Проверьте выбор перед применением.')+
-    p(esc(pending.op)+' · '+esc(pending.args.command||pending.args.list_name||display(pending.args.type)))+
-    primary('execute','Подтвердить один раз','check')+act('close','Отменить'))
+  awaiting=true;
+  sheet('Подтверждение','<h3>'+summary.title+'</h3>'+p(summary.detail)+note('Срок действия · '+intent.seconds+' с',intent.level==='H'?
+    'В домашней панели откройте «Быстрый старт → Mini App», проверьте параметры и разрешите действие один раз. Затем подтвердите здесь.':
+    'Проверьте выбор перед применением.')+
+    act('execute','Подтвердить один раз','check',summary.risk?'risk':'primary')+act('close','Отменить'))
  }catch(e){if(alive)sheet('Действие не принято',p(message(e))+act('close','Закрыть'))}
  finally{working=false}
 }
@@ -321,10 +385,11 @@ function outcome(v){
   toast('Выполняется…');return
  }
  working=false;
- if(v.state==='confirm'){toast('Операция не подтверждена.');return}
+ if(v.state==='confirm'){awaiting=true;sheet('Операция не подтверждена',p(summary.title)+p(summary.detail)+act('execute','Подтвердить один раз','check',summary.risk?'risk':'primary')+act('close','Отменить'));return}
  actionId='';pending=null;
  if(['accepted','done','partial'].includes(v.state)){
-  dirty=false;go('home','root');
+  const stay=['service_route_apply','service_profile_apply','call_learning','custom_check_delete','custom_check_add','pool_delete','pool_clear','pool_subscription_remove','pool_subscription_refresh','route_diagnostics/save','route_diagnostics/remove','route_diagnostics/run','route_diagnostics/cancel'].includes(summary.op);
+  dirty=false;if(stay)refresh(true,view.scrollTop);else go('home','root');
   toast(v.state==='done'?'Изменения применены':v.state==='accepted'?'Запрос принят. Проверьте состояние операции.':labels.partial)
  }else sheet('Проверьте результат',p(labels[v.state]||labels.unknown)+act('close','Закрыть'))
 }
@@ -336,21 +401,22 @@ async function inspect(){
 async function execute(){
  if(working||!actionId)return;
  working=true;
- try{const state=await api('actions',{id:actionId});close();outcome(state)}
+ try{const state=await api('actions',{id:actionId});awaiting=false;close();outcome(state)}
  catch(e){
   working=false;if(!alive)return;
-  if(e.message==='network'){close();return inspect()}
+  if(e.message==='network'){awaiting=false;close();return inspect()}
   error(message(e))
  }
 }
 async function click(a){
  const [k,x]=a.split(':'),i=Number(x),type=proto(),list_name=currFile(),j=selection;
+ if(requiresWrite(k)&&!info.write)return sheet('Только просмотр',p(labels.readonly)+act('close','Закрыть'));
  switch(k){
  case 'go':go(x);break;
  case 'nav':go(x,'root');break;
  case 'back':go('','back');break;
  case 'reload':discard(()=>{dirty=false;close();refresh(true)});break;
- case 'close':close();break;
+ case 'close':dismiss();break;
  case 'yes':{let f=confirmAction;confirmAction=null;close();await f?.();break}
  case 'execute':return execute();
  case 'inspect':close();return inspect();
@@ -358,11 +424,12 @@ async function click(a){
   ask(k==='logout'?'Завершить сеанс?':'Завершить остальные сеансы?','Для повторного входа понадобится открыть бота.','Подтвердить',async()=>{
    await api(k,{});if(k==='logout'){try{localStorage.removeItem(themeKey)}catch{}paint(newTheme());lock(labels.session)}else refresh(true)
   });break;
- case 'mode':if(modeKeys[i]===info.mode)return;propose('set_app_mode',{app_mode:modeKeys[i]},modes[i],i===2?'После перезапуска доступ из Telegram и Mini App прекратится. Возврат через локальную панель.':'Изменение вызовет перезапуск программы.');break;
- case 'cmd':propose('command',{command:commands[i]},cmdLabels[i],['Возможен краткий перерыв связи.','Проверьте место, резервную копию и путь восстановления. Связь временно прервётся.','Программа вернётся к предыдущей копии. Проверьте новые данные перед подтверждением.','Потребуется перезагрузка роутера.','Потребуется перезагрузка роутера.','Связь с роутером будет потеряна до завершения запуска.'][i]);break;
+ case 'mode':if(modeKeys[i]===info.mode)return toast('Этот режим уже включён');propose('set_app_mode',{app_mode:modeKeys[i]},modes[i],i===2?'После перезапуска доступ из Telegram и Mini App прекратится. Возврат через локальную панель.':'Изменение вызовет перезапуск программы.');break;
+ case 'toggleCalls':propose('call_learning',{paused:data.paused?'0':'1'},data.paused?'Возобновить автообучение?':'Приостановить автообучение?',data.paused?'Роутер продолжит анализ активности звонков.':'Добавление новых адресов звонков приостановится. Текущие маршруты сохранятся.');break;
+ case 'cmd':if((i===3&&data.dns)||(i===4&&!data.dns))return toast('Этот режим DNS уже установлен');propose('command',{command:commands[i]},cmdLabels[i],warnings[i]);break;
  case 'remove':sheet('Удаление компонентов',note('Только локально','В домашней панели сохраните резервную копию и откройте «Сервисные команды → Удалить компоненты».')+act('close','Закрыть'));break;
  case 'proxy':sheet('Прокси бота',card(join([...pro,'Без прокси'].map((t,n)=>row('proxySet:'+n,'route',t,n<6&& !info.active?.[protocols[n]]?'Ключ не установлен':'')))));break;
- case 'proxySet':propose('set_proxy',{proxy_type:protocols[i]||'none'},'Маршрут бота',display(info.proxy)+' → '+(pro[i]||'Без прокси')+'. Возможен перерыв связи.');break;
+ case 'proxySet':if((protocols[i]||'none')===info.proxy)return error('Этот маршрут уже выбран');if(i<6&&!info.active?.[protocols[i]])return error('Сначала установите ключ для '+pro[i]);propose('set_proxy',{proxy_type:protocols[i]||'none'},'Маршрут бота',display(info.proxy)+' → '+(pro[i]||'Без прокси')+'. Возможен перерыв связи.');break;
  case 'start':propose('start',{},'Запустить бота?',display(info.proxy)+'. Опрос Telegram проверяется отдельно.');break;
  case 'fast':selection=Math.max(0,protocols.indexOf(info.proxy));tab=advanced()?1:0;offset=0;search='';go('keys');break;
  case 'proto':selection=i;offset=sort=filter=0;search='';refresh(true);break;
@@ -386,7 +453,7 @@ async function click(a){
  case 'stopProbe':{const o=await api('operations');if(o.checking)propose('pool_probe_cancel',{},'Остановить проверку?','Предыдущие результаты сохранятся.',o.revision);else refresh(true);break}
  case 'checkAdd':sheet('Новая проверка',field('Шаблон',sel('preset',['Свой адрес',...data.presets.map(c=>c.label)]))+'<div id="manual">'+field('Название',input('label'))+field('Публичный HTTPS-адрес',input('url','',512))+'</div>'+p('Только открытые адреса без параметров и данных входа.')+primary('checkSave','Добавить'));break;
  case 'checkSave':{const t=data.presets[+val('preset')-1];propose('custom_check_add',{preset:t?.id||'',url:t?'':val('url'),label:t?'':val('label')},'Добавить проверку?',t?.label||val('label'));break}
- case 'checkDelete':propose('custom_check_delete',{id:data.rows[i].id},'Удалить проверку № '+(i+1)+'?','Это повлияет на оценку пригодности ключей.');break;
+ case 'checkDelete':propose('custom_check_delete',{id:data.rows[i].id},'Удалить проверку «'+data.rows[i].label+'»?','Это повлияет на оценку пригодности ключей.');break;
  case 'checksList':propose('custom_checks_to_list',{type},'Добавить адреса проверок?',pro[j]);break;
  case 'edit':file=i;go('editor');break;
  case 'save':{
@@ -407,10 +474,19 @@ async function click(a){
   const snapshot=screen==='home'?await api('routes'):data;
   if(!alive||current!==epoch||modal.open)return;
   const o=snapshot.items.find(v=>v.id===x);if(!o)return;
-  routeSnapshot={label:o.label,revision:snapshot.revision};
-  sheet(esc(o.label),p('Полностью · '+(o.complete_protocols?.map(display).join(', ')||(o.complete_protocols?'не назначен':'нет данных')))+p('Частично · '+(o.partial_protocols?.map(display).join(', ')||'—'))+
-   (advanced()&&info.write?field('Перенести в',sel('target',pro,Math.max(0,protocols.indexOf(o.complete_protocols?.[0]))))+check('also','Добавить проверку сервиса')+primary('assign:'+x,'Проверить изменения'):p(advanced()?'Изменения отключены в домашней панели.':'Изменения доступны в сложном режиме.')));break}
- case 'assign':propose('service_route_apply',{service_key:x,target_protocol:protocols[+val('target')],add_check:checked('also')?'1':'0'},'Сменить маршрут?',routeSnapshot.label+' → '+pro[+val('target')],routeSnapshot.revision);break;
+  const target=o.complete_protocols?.length===1?protocols.indexOf(o.complete_protocols[0]):-1;
+  routeSnapshot={...o,revision:snapshot.revision};
+  const options=pro.map((t,n)=>t+(o.total?' · '+(o.matches[protocols[n]]||0)+' из '+o.total:''));
+  sheet(esc(o.label),p(esc(routeSummary(o)))+
+   (advanced()&&info.write?field('Назначить маршрут',sel('target',['Выберите протокол',...options],target+1))+
+    (o.preset?check('also','Добавить проверку сервиса')+p('Добавление проверки потребует разрешения в домашней панели.'):'')+
+    primary('assign:'+x,'Проверить изменения'):p(advanced()?labels.readonly:'Изменения доступны в сложном режиме.')));break}
+ case 'assign':{
+  const n=Number(val('target'))-1,o=routeSnapshot;
+  if(!protocols[n]||o?.id!==x)return error('Выберите протокол назначения');
+  const add=!!$('#also')?.checked;
+  if(!add&&o.complete_protocols?.length===1&&o.complete_protocols[0]===protocols[n]&&!o.partial_protocols.length)return error('Этот маршрут уже назначен.');
+  propose('service_route_apply',{service_key:x,target_protocol:protocols[n],add_check:add?'1':'0'},'Сменить маршрут?',o.label+' → '+pro[n]+'. Сейчас '+routeSummary(o)+'. Адреса сервиса будут перенесены в выбранный список.'+(add?' Будет добавлена проверка.':''),o.revision);break}
  case 'profile':sheet('Готовые профили',card(join(profiles.map((s,n)=>row('preset:'+n,'route',s)))));break;
  case 'preset':propose('service_profile_apply',{profile_id:profileIds[i]},'Изменить все маршруты?',profiles[i]);break;
  case 'newDiag':newDiag();break;
@@ -444,7 +520,7 @@ document.addEventListener('input',e=>{
  let {id,value}=e.target;
  switch(id){
  case 'query':
-  search=value;offset=0;clearTimeout(debounce);
+  search=value;offset=0;clearTimeout(debounce);reading?.abort();
   debounce=setTimeout(()=>{if(screen==='keys'&&tab===1)refresh(false)},600);break;
  case 'editor':dirty=value!==data.content;break;
  case 'shade':case 'trans':themeDraft[id]=+value;dirty=true;paint(themeDraft);break;
@@ -465,7 +541,7 @@ document.addEventListener('change',e=>{
  case 'device':$('#client').hidden=!+value;break
  }});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open&&alive&&(trail.length||screen!=='home'))click('back')});
-modal.addEventListener('cancel',e=>{e.preventDefault();close()});
+modal.addEventListener('cancel',e=>{e.preventDefault();dismiss()});
 document.addEventListener('visibilitychange',()=>{
  if(!alive)return;
  if(document.hidden){clearTimeout(refreshTimer);clearTimeout(watchTimer);reading?.abort();return}

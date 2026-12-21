@@ -602,3 +602,170 @@ def test_separate_static_shared_and_live_overlaps(ipset, expected, monkeypatch):
             )
         )
     assert calls == [["ipset", "save"]]
+
+
+def test_route_projection_and_owner_confirmation():
+    b, a, api = fixture()
+    states = {
+        "telegram": dict(
+            complete_protocols=[],
+            partial_protocols=["vless"],
+            routes={"vless": {"matched": 2}},
+            total=5,
+        )
+    }
+    b._service_route_summary = lambda: states
+    api.intersections = lambda sig: {}
+    view = api.snapshot("routes", {})
+    assert view["items"][0]["matches"]["vless"] == 2
+    assert view["items"][0]["complete_protocols"] == []
+
+    def move(service, target):
+        assert service == "telegram" and target == "vless2"
+        states[service].update(complete_protocols=[target], partial_protocols=[])
+        return dict(changed=True)
+
+    b._web_action_context = lambda: dict(
+        apply_service_route=move, custom_checks_enabled=True
+    )
+    req = dict(
+        op="service_route_apply",
+        args=dict(service_key="telegram", target_protocol="vless2", add_check="0"),
+        revision=view["revision"],
+    )
+    assert api.check(req)[0] == "W"
+    api.cfg["write"] = False
+    with pytest.raises(Refusal):
+        api.perform(req)
+    api.cfg["write"] = True
+    assert api.perform(req) == "done"
+    assert api.routes(False)["items"][0]["complete_protocols"] == ["vless2"]
+    with pytest.raises(Refusal):
+        api.perform(req)
+    req["args"]["service_key"] = ""
+    with pytest.raises(Refusal):
+        api.check(req)
+
+
+def test_partial_failure_does_not_claim_route_applied():
+    b, a, api = fixture()
+    api.intersections = lambda sig: {}
+    b._web_action_context = lambda: dict(
+        apply_service_route=lambda *args: dict(changed=True), custom_checks_enabled=True
+    )
+    with pytest.raises(Refusal) as exc:
+        api.perform(
+            dict(
+                op="service_route_apply",
+                args=dict(
+                    service_key="telegram", target_protocol="vless2", add_check="0"
+                ),
+                revision=api.routes(True)["revision"],
+            )
+        )
+    assert exc.value.code == "unknown"
+
+
+def test_pool_labels_and_event_projection():
+    b, a, api = fixture()
+    b.keys[1] = "demo://hidden.example#%D0%9E%D1%81%D0%BB%D0%BE"
+    b._load_custom_checks = lambda: [{"id": "test", "label": "Сервис A"}]
+    b._service_route_summary = lambda: {
+        "telegram": {"complete_protocols": ["vless2"]},
+        "youtube": {"complete_protocols": ["vless"]},
+    }
+    b._event_history_snapshot = lambda limit: [
+        dict(
+            action="key_switch_auto",
+            protocol="vless",
+            source="telegram_auto_failover",
+            service="telegram",
+            key_hash=b._hash_key(b.keys[1])[:12],
+            details={"reason": b.token},
+            message=b.keys[1],
+        ),
+        dict(action="web_command_start", service="update", message=b.token),
+        dict(
+            action="key_switch",
+            source="web_pool_apply",
+            details={"reason": "manual install"},
+        ),
+    ]
+    pool = api.snapshot("pools", {"q": "оСлО"})
+    assert pool["count"] == 1 and pool["rows"][0]["name"] == "Осло"
+    assert pool["core"] == ["youtube"] and pool["checks"][0]["label"] == "Сервис A"
+    history = api.snapshot("journal", {})["events"]
+    assert history[0]["service"] == "Telegram" and history[0]["source"] == "auto"
+    assert history[0]["key"] == "Осло" and not history[0]["reason"]
+    assert history[1]["command"] == "update"
+    assert history[2]["source"] == "web" and history[2]["reason"] == "manual install"
+    payload = json.dumps([pool, history])
+    for key in (b.token, "hidden.example", b.keys[1], b._hash_key(b.keys[1])[:12]):
+        assert key not in payload
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "https://private.example",
+        "10.0.0.3",
+        "proxy.example",
+        "id@host",
+        "uuid=abc",
+        "123456789",
+        "a" * 40,
+        "demo\u202e",
+        "a%3Ab",
+        "user:password",
+        "bad<script>",
+    ],
+)
+def test_private_label_omitted(name):
+    from bk_mini.bridge import safe_name, key_name
+
+    assert not safe_name(name)
+    assert not key_name(None, "abc://user@no-label.example")
+
+
+def test_learning_is_guarded_and_persistent(tmp_path):
+    import ast
+    import os
+    import tempfile
+
+    b, a, api = fixture()
+    path = tmp_path / "call_learning_paused.json"
+    tree = ast.parse((ROOT / "app/bot.py").read_text("utf-8"))
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name
+        in {"_write_json_file", "_write_json_file_private", "_pause_call_learning"}
+    ]
+    ns = dict(
+        os=os,
+        tempfile=tempfile,
+        json=json,
+        TELEGRAM_CALL_LEARNING_ENABLED=True,
+        TELEGRAM_CALL_LEARNING_AUTO_ENABLED=True,
+        _call_learning_preference=str(path),
+        _call_learning_control=threading.Lock(),
+        _call_learning_paused=threading.Event(),
+    )
+    exec(compile(tree, "bot.py", "exec"), ns)
+    b._pause_call_learning = ns["_pause_call_learning"]
+    b._telegram_call_learning_snapshot = lambda: dict(
+        enabled=True, auto_enabled=True, paused=ns["_call_learning_paused"].is_set()
+    )
+    for pause in (True, False):
+        req = dict(
+            op="call_learning",
+            args=dict(paused=str(int(pause))),
+            revision=api.snapshot("calls", {})["revision"],
+        )
+        assert api.check(req)[0] == "H"
+        assert api.perform(req) == "done"
+        assert json.loads(path.read_text()) == {"paused": pause}
+        assert api.snapshot("calls", {})["paused"] == pause
+        with pytest.raises(Refusal):
+            api.check(req)
