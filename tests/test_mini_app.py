@@ -303,7 +303,7 @@ def test_mismatch_and_access():
     assert not b.writes
 
 
-def test_local_consent():
+def test_owner_confirms_without_lan():
     b, a, api = fixture()
     sid, _ = a.exchange(evidence(b.token))
     req = dict(
@@ -311,12 +311,43 @@ def test_local_consent():
         revision=api.snapshot("commands", {})["revision"],
         args={"command": "reboot"},
     )
-    k = api.prepare(sid, req)["id"]
+    confirmation = api.prepare(sid, req)
+    k = confirmation["id"]
+    assert "confirmation" not in a.state(sid, k)
+    submitted = []
+
+    def record(item):
+        submitted.append(item["args"]["command"])
+        return "accepted"
+
     with pytest.raises(Refusal):
-        a.execute(sid, k, api.perform)
+        a.execute(sid, k, record)
+    with pytest.raises(Refusal):
+        a.execute(sid, k, record, confirmation="invented")
+    assert not submitted
+    a.execute(sid, k, record, confirmation=confirmation["confirmation"])
+    for _ in range(100):
+        if a.state(sid, k)["state"] == "accepted":
+            break
+        time.sleep(0.01)
+    assert (
+        a.execute(sid, k, record, confirmation=confirmation["confirmation"])["state"]
+        == "accepted"
+    )
+    assert submitted == ["reboot"]
     req["args"]["command"] = "remove"
+    remove = api.prepare(sid, req)
     with pytest.raises(Refusal):
-        api.check(req)
+        a.execute(
+            sid,
+            remove["id"],
+            record,
+            confirmation=confirmation["confirmation"],
+            word="УДАЛИТЬ",
+        )
+    with pytest.raises(Refusal):
+        a.execute(sid, remove["id"], record, confirmation=remove["confirmation"])
+    assert submitted == ["reboot"]
     a.revoke()
     with pytest.raises(Refusal):
         a.state(sid, k)
@@ -769,3 +800,152 @@ def test_learning_is_guarded_and_persistent(tmp_path):
         assert api.snapshot("calls", {})["paused"] == pause
         with pytest.raises(Refusal):
             api.check(req)
+
+
+def test_address_pages_keep_comments_and_opaque_rows():
+    b, a, api = fixture()
+    file = "vless.txt"
+    private = "private:password@masked"
+    b.files[file] = (
+        "# note\n"
+        + private
+        + "\n"
+        + "".join(f"site-{i}.example\n" for i in range(2400))
+    )
+    first = api.snapshot("list", dict(list_name=file))
+    second = api.snapshot("list", dict(list_name=file, page="1"))
+    assert first["pages"] > 1 and first["hidden"] == 2
+    assert private not in str(first) and "# note" not in str(first)
+    assert "site-0.example" not in second["content"]
+    args = dict(
+        list_name=file, page="1", content="*.safe.example\n192.0.2.0/24\n2001:db8::1"
+    )
+    request = dict(op="save_unblock_list", args=args, revision=second["revision"])
+    level, form = api.check(request)
+    assert level == "H" and "page" not in form
+    lines = form["content"][0].splitlines()
+    assert set(first["content"].splitlines()).issubset(lines)
+    assert private in lines and "# note" in lines and "2001:db8::1" in lines
+    assert not set(second["content"].splitlines()).intersection(lines)
+    b.files[file] += "concurrent.example\n"
+    with pytest.raises(Refusal) as err:
+        api.check(request)
+    assert err.value.code == "changed"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.org/",
+        "https://127.0.0.1/s",
+        "https://user@example.org/x",
+        "https://localhost/",
+        "https://example.org/#secret",
+        "vless://a\nhttps://example.org/",
+    ],
+)
+def test_reject_unsafe_import(url):
+    b, a, api = fixture()
+    req = dict(
+        op="pool_import",
+        args=dict(
+            type="vless", import_payload=url, subscription_name="", send_router_hwid="0"
+        ),
+        revision=api.snapshot("pools", {})["revision"],
+    )
+    with pytest.raises(Refusal):
+        api.check(req)
+
+
+def test_private_input_confirmation_cannot_be_replaced():
+    b, a, api = fixture()
+    sid, _ = a.exchange(evidence(b.token))
+    val = "vless://synthetic@demo.example"
+    req = dict(
+        op="install",
+        args=dict(type="vless", key=val),
+        revision=api.snapshot("overview", {})["revision"],
+    )
+    intent = api.prepare(sid, req)
+    assert val not in str(intent) and val not in str(a.pending)
+    with pytest.raises(Refusal):
+        a.execute(
+            sid,
+            intent["id"],
+            api.perform,
+            entry=val + "2",
+            confirmation=intent["confirmation"],
+        )
+    api.cfg["write"] = False
+    a.execute(
+        sid, intent["id"], api.perform, entry=val, confirmation=intent["confirmation"]
+    )
+    for _ in range(100):
+        if a.state(sid, intent["id"])["state"] != "running":
+            break
+        time.sleep(0.01)
+    assert a.state(sid, intent["id"])["state"] == "readonly" and not b.writes
+
+
+def test_menu_is_private_idempotent_and_removable(monkeypatch):
+    from bk_mini.server import Runtime
+
+    types = SimpleNamespace(
+        MenuButtonWebApp=lambda **kw: SimpleNamespace(type="web_app", **kw),
+        WebAppInfo=SimpleNamespace,
+        MenuButtonDefault=lambda: SimpleNamespace(type="default"),
+    )
+    monkeypatch.setitem(sys.modules, "telebot", SimpleNamespace(types=types))
+    runtime = Runtime.__new__(Runtime)
+    runtime.config = dict(origin="https://mini.example")
+    updates = []
+
+    def get(*, chat_id):
+        assert chat_id == 42
+        return updates[-1] if updates else types.MenuButtonDefault()
+
+    def put(*, chat_id, menu_button):
+        assert chat_id == 42
+        updates.append(menu_button)
+        return True
+
+    runtime.b = SimpleNamespace(
+        bot=SimpleNamespace(get_chat_menu_button=get, set_chat_menu_button=put)
+    )
+    runtime.sync_menu(42, True)
+    runtime.sync_menu(42, True)
+    assert len(updates) == 1 and updates[0].web_app.url == "https://mini.example/"
+    runtime.sync_menu(42, False)
+    assert updates[-1].type == "default"
+    with pytest.raises(Refusal):
+        runtime.sync_menu(0, True)
+    updates.append(
+        types.MenuButtonWebApp(
+            text="Other", web_app=types.WebAppInfo(url="https://different.example")
+        )
+    )
+    runtime.sync_menu(42, False)
+    assert len(updates) == 3
+
+
+def test_finished_actions_do_not_exhaust_intent_slots():
+    b, a, api = fixture()
+    sid, _ = a.exchange(evidence(b.token))
+    request = dict(
+        op="start", revision=api.snapshot("overview", {})["revision"], args={}
+    )
+    held = api.prepare(sid, request)["id"]
+    completed = []
+    for _ in range(24):
+        ident = api.prepare(sid, request)["id"]
+        a.execute(sid, ident, lambda _: "done")
+        for j in range(200):
+            if a.state(sid, ident)["state"] == "done":
+                break
+            time.sleep(0.005)
+        assert a.state(sid, ident)["state"] == "done"
+        completed.append(ident)
+    assert len(a.pending) == 12 and a.state(sid, held)["state"] == "confirm"
+    with pytest.raises(Refusal):
+        a.execute(sid, completed[0], lambda _: pytest.fail("replay"))
+    a.revoke()

@@ -14,7 +14,9 @@ def main(output=None):
     from types import SimpleNamespace
 
     fixture.bot_polling = True
-    fixture.APP_VERSION_LABEL = "1.1101 · стенд"
+    from app_version import APP_VERSION_COUNTER
+
+    fixture.APP_VERSION_LABEL = APP_VERSION_COUNTER + " · стенд"
     fixture.keys[2] = "demo://hidden.example#Север%20%E2%9A%A1"
     fixture.keys[3] = "demo://hidden.example#Амстердам"
     fixture.keys[4] = "demo://hidden.example#Стокгольм"
@@ -80,8 +82,22 @@ def main(output=None):
     )
     fixture.current["vless2"] = "test"
 
-    # Run the real form dispatcher with in-memory substitutes after cancelling each
-    # interactive intent. Never hand a test command to an OS or a network service.
+    # Exercise every intent through the browser, including confirmation and the
+    # operation worker. Only the device side effects are replaced with fixtures.
+    fixture.files["vless.txt"] = (
+        "# private note\ndemo.example\n*.docs.example\n192.0.2.0/24"
+    )
+    captured = []
+
+    def apply_test(p, key, **kw):
+        fixture.current[p] = key
+        fixture.writes += 1
+        return "ok"
+
+    def save_test(name, content):
+        fixture.files[name] = content
+        return "ok"
+
     def fake(*args, **kwargs):
         return {}
 
@@ -106,7 +122,14 @@ def main(output=None):
         append_custom_checks_to_unblock_list=fake,
         normalize_unblock_route_name=str,
         unblock_route_for_key_type=str,
-        save_unblock_list=fake,
+        save_unblock_list=save_test,
+        apply_manual_key=apply_test,
+        import_pool_subscription=lambda *args, **kw: captured.append(
+            ("sub", kw["use_router_hwid"])
+        )
+        or dict(selected_added=1),
+        import_keys_to_pools=lambda *args: captured.append(("keys", True))
+        or dict(added_total=1),
         append_socialnet_list=fake,
         remove_socialnet_list=fake,
         apply_service_profile=fake,
@@ -120,14 +143,21 @@ def main(output=None):
         ),
         route_diagnostics_action=lambda action, data: dict(success=True, extra={}),
     )
-    intents = {}
     dispatched = set()
+    perform = runtime.api.perform
+
+    def counted(request):
+        state = perform(request)
+        if state in ("done", "accepted"):
+            dispatched.add(request["op"])
+        return state
+
+    runtime.api.perform = counted
     original = runtime.api.prepare
     prepared = set()
 
     def traced(sid, request):
         result = original(sid, request)
-        intents[result["id"]] = request
         prepared.add(request["op"])
         return result
 
@@ -138,9 +168,11 @@ def main(output=None):
     fixture._service_route_summary = lambda: {
         v["id"]: dict(
             complete_protocols=[routes.get(v["id"], "vless")]
-            if routes.get(v["id"], "vless")
+            if routes.get(v["id"], "vless") and v["id"] != "telegram"
             else [],
-            partial_protocols=["vless"] if v["id"] in ("youtube", "grok") else [],
+            partial_protocols=["vless"]
+            if v["id"] in ("youtube", "grok", "telegram")
+            else [],
             total=20,
             routes={
                 p: {
@@ -193,7 +225,16 @@ def main(output=None):
         r = conn.getresponse()
         paths.append((url.path, r.status))
         data = r.read()
-        if any(v.encode() in data for v in [fixture.token, *fixture.keys]):
+        if any(
+            v.encode() in data
+            for v in [
+                fixture.token,
+                *fixture.keys,
+                "private note",
+                "synthetic-input",
+                "demo-secret-part",
+            ]
+        ):
             errors.append("leak")
         route.fulfill(status=r.status, headers=dict(r.getheaders()), body=data)
         conn.close()
@@ -278,13 +319,20 @@ def main(output=None):
                     assert "risk" in page.locator(
                         "#modal [data-a=execute]"
                     ).get_attribute("class")
+                assert "домашней панели" not in page.locator("#modal").inner_text()
+                if button == "remove":
+                    hit("execute")
+                    contains("заглавными буквами")
+                    page.fill("#confirmWord", "УДАЛИТЬ")
                 with page.expect_response(
-                    lambda r: r.url.endswith("/dismiss") and r.status == 200
+                    lambda r: r.url.endswith("/actions") and r.status == 200
                 ):
-                    hit("close")
-                request = intents.pop(next(reversed(intents)))
-                assert runtime.api.perform(request) in ("done", "accepted")
-                dispatched.add(request["op"])
+                    hit("execute")
+                page.wait_for_function(
+                    """()=>/Изменения применены|Запрос принят|Список сохранён/.test(document.querySelector('#notice').textContent)""",
+                    timeout=12000,
+                )
+                assert not page.locator("#modal[open]").count()
 
             for service in route_service_items():
                 hit("route:" + service["id"])
@@ -338,6 +386,13 @@ def main(output=None):
             hit("nav:keys")
             hit("tab:1")
             contains("Стокгольм")
+            assert (
+                page.locator(".keyItem")
+                .first.get_by_text("Telegram ✓", exact=True)
+                .count()
+                == 1
+            )
+            assert "частично" not in page.locator(".keyItem").first.inner_text().lower()
             verify_layout()
             if output:
                 page.screenshot(path=output / "keys.png")
@@ -359,7 +414,9 @@ def main(output=None):
             contains("Стокгольм")
             review("clear", True)
             review("probe")
+            hit("nav:keys")
             review("all")
+            hit("nav:keys")
             hit("go:checks")
             review("checkDelete:0", True)
             review("checksList")
@@ -372,9 +429,23 @@ def main(output=None):
             review("unsubscribe:0", True)
             hit("tab:0")
             hit("local")
-            hit("close")
+            page.fill("#entry", "vless://synthetic-input@demo.example")
+            review("enterKey", True)
+            assert "synthetic-input" in fixture.current["vless"]
             hit("import")
-            hit("close")
+            hit("inputKeys")
+            page.fill("#entry", "vless://synthetic-input@second.example")
+            review("enterPool")
+            hit("tab:2")
+            hit("import")
+            page.fill("#entry", "https://example.org/demo-secret-part?source=test")
+            page.fill("#subName", "Тестовый источник")
+            review("enterSub")
+            assert captured == [("keys", True), ("sub", False)]
+            assert page.evaluate(
+                "!JSON.stringify(localStorage).includes('synthetic-input')"
+            )
+            hit("tab:0")
             for ix in range(6):
                 hit("proto:" + str(ix))
                 page.locator(
@@ -412,9 +483,9 @@ def main(output=None):
                 page.screenshot(path=output / "commands.png")
             for ix in (0, 1, 2, 4, 5):
                 review("cmd:" + str(ix), ix in (4, 5))
-            hit("remove")
-            contains("Только локально")
-            hit("close")
+                hit("nav:more")
+                hit("go:commands")
+            review("remove", True)
             fixture._dns_override_enabled = lambda: False
             hit("nav:more")
             hit("go:commands")
@@ -432,6 +503,18 @@ def main(output=None):
             runtime.api.intersections = intersect
             hit("nav:lists")
             hit("edit:0")
+            fixture.files["vless-2.txt"] = "".join(
+                f"demo-{i}.example\n" for i in range(2400)
+            )
+            hit("nav:lists")
+            hit("edit:1")
+            hit("listNext")
+            page.locator("[data-a=listPrev]").wait_for()
+            hit("listPrev")
+            page.locator("[data-a=listNext]").wait_for()
+            assert "demo-0.example" in page.input_value("#editor")
+            hit("nav:lists")
+            hit("edit:0")
             hit("addSet")
             review("append:telegram")
             hit("dropSet")
@@ -440,6 +523,18 @@ def main(output=None):
             contains("В сети")
             hit("go:theme")
             contains("Выбрать своё фото")
+            hit("example")
+            hit("removePhoto")
+            hit("jumpInk")
+            page.select_option("#role", "2")
+            page.fill("#hex", "#bbedff")
+            hit("resetRole")
+            hit("resetPalette")
+            hit("jumpBg")
+            hit("resetSliders")
+            hit("resetTheme")
+            hit("cancelTheme")
+            hit("go:theme")
             for width, height in [
                 (320, 690),
                 (360, 740),
@@ -478,9 +573,12 @@ def main(output=None):
             hit("yes")
             hit("execute")
             contains("В сети")
-            assert fixture.writes == 1 and fixture.current["vless"] == fixture.keys[1]
+            assert fixture.writes == 2 and fixture.current["vless"] == fixture.keys[1]
             hit("nav:lists")
             hit("edit:0")
+            assert "# private" not in page.input_value("#editor")
+            if output:
+                page.screenshot(path=output / "editor.png")
             page.fill("#editor", "draft.example")
             hit("nav:log")
             contains("без сохранения")
@@ -488,19 +586,21 @@ def main(output=None):
             assert page.input_value("#editor") == "draft.example"
             hit("save")
             hit("yes")
-            contains("разрешите действие")
-            hit("execute")
-            contains("Требуется подтверждение")
-            hit("close")
+            contains("Подтверждение действует")
+            if output:
+                page.screenshot(path=output / "confirm.png")
+            with page.expect_response(
+                lambda r: r.url.endswith("/dismiss") and r.status == 200
+            ):
+                hit("close")
+            assert "draft.example" not in fixture.files["vless.txt"]
+            review("save")
             assert (
-                runtime.api.perform(
-                    next(v for v in intents.values() if v["op"] == "save_unblock_list")
-                )
-                == "done"
+                "draft.example" in fixture.files["vless.txt"]
+                and "# private note" in fixture.files["vless.txt"]
             )
-            dispatched.add("save_unblock_list")
+            assert page.input_value("#editor") == "draft.example"
             hit("nav:log")
-            hit("yes")
             contains("Журнал")
             hit("nav:more")
             hit("go:diag")
@@ -541,11 +641,7 @@ def main(output=None):
             from bk_mini.bridge import ACTIONS
 
             assert prepared == set(ACTIONS), set(ACTIONS) - prepared
-            assert dispatched | {
-                "service_route_apply",
-                "pool_apply",
-                "save_unblock_list",
-            } == set(ACTIONS), set(ACTIONS) - dispatched
+            assert dispatched == set(ACTIONS), set(ACTIONS) - dispatched
             runtime.api.cfg["write"] = False
             hit("nav:home")
             contains("В сети")

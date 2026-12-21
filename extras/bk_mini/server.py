@@ -234,7 +234,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, api.prepare(sid, data))
         if op == "actions":
             require(runtime.available() and cfg["write"], 403, "readonly")
-            return self.reply(200, auth.execute(sid, data.get("id"), api.perform))
+            require(set(data) <= {"id", "confirmation", "entry", "word"})
+            return self.reply(
+                200,
+                auth.execute(
+                    sid,
+                    data.get("id"),
+                    api.perform,
+                    confirmation=data.get("confirmation", ""),
+                    entry=data.get("entry"),
+                    word=data.get("word", ""),
+                ),
+            )
         raise Refusal(404, "missing")
 
 
@@ -247,6 +258,9 @@ class Runtime:
         self.read_lock = threading.Lock()
         self.pairing = {}
         self.httpd = None
+        self.menu_lock = threading.Lock()
+        self.menu_worker = None
+        self.menu_queue = set()
 
     def available(self):
         return self.config["enabled"] and self.api.enabled() and self.path.exists()
@@ -263,7 +277,70 @@ class Runtime:
                 name="mini-loopback",
                 kwargs={"poll_interval": 2},
             ).start()
+            self.queue_menu(self.access.owner)
         return self
+
+    def queue_menu(self, uid):
+        if not uid:
+            return
+        with self.menu_lock:
+            self.menu_queue.add(uid)
+            if not self.menu_worker:
+                self.menu_worker = threading.Thread(
+                    target=self._menus, daemon=True, name="mini-menu"
+                )
+                self.menu_worker.start()
+
+    def _menus(self):
+        # Telegram may be unavailable during startup. Never block HTTP or polling.
+        while True:
+            with self.menu_lock:
+                if not self.menu_queue:
+                    self.menu_worker = None
+                    return
+                uid = self.menu_queue.pop()
+            for delay in (0, 4, 15):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    with self.access.lock:
+                        enable = (
+                            self.available()
+                            and self.access.owner == uid
+                            and self.httpd is not None
+                        )
+                    self.sync_menu(uid, enable)
+                    break
+                except Exception:
+                    continue
+
+    def sync_menu(self, uid, enabled):
+        from telebot import types
+
+        require(type(uid) is int and uid > 0)
+        url = self.config["origin"] + "/"
+        client = self.b.bot
+        current = client.get_chat_menu_button(chat_id=uid)
+        ours = (
+            current.type == "web_app"
+            and getattr(current.web_app, "url", None) == url
+            and current.text == "Mini App"
+        )
+        if enabled:
+            if ours or current.type not in ("default", "commands"):
+                return
+            button = types.MenuButtonWebApp(
+                text="Mini App", web_app=types.WebAppInfo(url=url)
+            )
+        else:
+            if not ours:
+                return
+            button = types.MenuButtonDefault()
+        require(
+            client.set_chat_menu_button(chat_id=uid, menu_button=button),
+            503,
+            "unavailable",
+        )
 
     def update(self, **changes):
         data = dict(self.config, **changes)
@@ -279,10 +356,15 @@ class Runtime:
             os.replace(tmp, self.path)
         finally:
             tmp.unlink(missing_ok=True)
+        old = self.access.owner
+        previous = self.config["enabled"]
         self.config.update(data)
         self.access.owner = data["owner"]
         self.access.revoke()
         self.pairing.clear()
+        if old != self.access.owner or previous != self.config["enabled"]:
+            for uid in {old, self.access.owner}:
+                self.queue_menu(uid)
 
     def telegram(self, message, explicit=False):
         if not self.available() or not self.httpd or message.chat.type != "private":
@@ -306,6 +388,8 @@ class Runtime:
                 protect_content=True,
             )
         elif uid == self.access.owner:
+            if explicit:
+                self.queue_menu(uid)
             from telebot import types
 
             markup = types.InlineKeyboardMarkup()
@@ -375,11 +459,6 @@ class Runtime:
                     self.update(enabled=True, write=False)
                     self.access.disabled = False
                     self.start()
-                elif op == "approve":
-                    item = self.access.pending.get(form.get("id", [""])[0])
-                    if item and item["state"] == "confirm" and item["policy"] == "H":
-                        item["approved"] = True
-                        result = "Разрешено однократно. Подтвердите в Mini App до истечения срока."
             token = html.escape(handler._get_or_create_csrf_token(), quote=True)
 
             def button(key, text, fields=""):
@@ -400,7 +479,7 @@ class Runtime:
                 "<title>Доступ к Mini App</title><style>body{max-width:540px;margin:24px auto;padding:12px;"
                 "background:#101c27;color:#eefafa;font:17px/1.5 system-ui}button,input{padding:12px;"
                 "font:inherit;border:0;border-radius:12px;margin:4px}button{background:#77dec7}a{color:#77dec7}"
-                'button[value=approve],button[value=disable],button[value=forget]{color:white;background:#b52e47}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><a href="/">← Панель</a><h1>Mini App</h1>'
+                'button[value=disable],button[value=forget]{color:white;background:#b52e47}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><a href="/">← Панель</a><h1>Mini App</h1>'
                 + "<p>"
                 + result
                 + "</p>"
@@ -429,28 +508,7 @@ class Runtime:
                     content += button("revoke", "Завершить все сеансы") + button(
                         "forget", "Отвязать владельца"
                     )
-                    for key, item in self.access.pending.items():
-                        if (
-                            item["state"] == "confirm"
-                            and item["policy"] == "H"
-                            and not item["approved"]
-                        ):
-                            content += (
-                                "<h3>Проверьте действие и параметры</h3><pre>"
-                                + html.escape(
-                                    json.dumps(
-                                        item["request"]["args"],
-                                        ensure_ascii=False,
-                                        indent=1,
-                                    )
-                                )
-                                + "</pre>"
-                            )
-                            content += button(
-                                "approve",
-                                "Разрешить один раз · " + html.escape(item["label"]),
-                                '<input type="hidden" name="id" value="' + key + '">',
-                            )
+                    content += "<p>Действия владелец подтверждает в Mini App. Здесь можно отозвать право управления.</p>"
                 content += button("disable", "Отключить Mini App")
             else:
                 content += button("enable", "Включить для просмотра")

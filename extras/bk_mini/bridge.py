@@ -46,6 +46,7 @@ COMMANDS = (
     "dns_on",
     "dns_off",
     "reboot",
+    "remove",
 )
 READS = (
     "overview",
@@ -62,8 +63,14 @@ READS = (
     "commands",
     "access",
 )
-# operation -> required form fields, snapshot to guard, authority
+# W: confirm in Mini App. H: also require the single-use confirmation returned by the intent.
 ACTIONS = {
+    "install": ("type key", "overview", "H"),
+    "pool_import": (
+        "type import_payload subscription_name send_router_hwid",
+        "pools",
+        "H",
+    ),
     "call_learning": ("paused", "calls", "H"),
     "set_proxy": ("proxy_type", "overview", "W"),
     "start": ("", "overview", "W"),
@@ -169,14 +176,95 @@ def address(s):
         return False
 
 
+def editable_address(text):
+    if not text or len(text) > 255:
+        return False
+    if ":" in text or "/" in text:
+        from ipaddress import ip_network
+
+        try:
+            ip_network(text, strict=False)
+            return "%" not in text
+        except ValueError:
+            return False
+    return (
+        bool(re.fullmatch(r"(?:\*\.)?[\w-]{1,63}(?:\.[\w-]{1,63})+\.?", text))
+        and len(text) <= 253
+    )
+
+
 def list_safe(body):
-    # Lists may include manually pasted URLs, authentication fields or comments.
-    # If we cannot safely display the exact text, do not send a partial editable file.
     return len(body.encode()) <= 32768 and all(
-        not line.strip()
-        or re.fullmatch(r"[\w.*:/-]{1,255}", line.strip())
-        and "://" not in line
-        for line in body.splitlines()
+        not line.strip() or editable_address(line.strip()) for line in body.splitlines()
+    )
+
+
+def page_of_addresses(body, page):
+    # Only ordinary addresses leave the device. Preserve comments and non-address
+    # rows server-side, including on large lists where only one page is changed.
+    require(isinstance(page, str) and re.fullmatch(r"[0-9]{1,6}", page))
+    pages = [[]]
+    protected = []
+    used = 0
+    for line in body.splitlines():
+        row = line.strip()
+        if not row:
+            continue
+        if not editable_address(row):
+            protected.append(row)
+            continue
+        size = len(row.encode()) + 1
+        if used + size > 24576:
+            used = 0
+            pages.append([])
+        used += size
+        pages[-1].append(row)
+    index = int(page)
+    require(index < len(pages), 409, "changed")
+    visible = pages[index]
+    keep = [*protected]
+    for n, rows in enumerate(pages):
+        if n != index:
+            keep.extend(rows)
+    return dict(
+        content="\n".join(visible),
+        page=index,
+        pages=len(pages),
+        hidden=len(protected),
+        count=len(visible),
+    ), keep
+
+
+def validate_input(op, args):
+    value = args["key" if op == "install" else "import_payload"]
+    require(value.strip() and len(value.encode()) <= 32768 and "\0" not in value)
+    from protocol_catalog import PROTOCOL_URI_SCHEMES as schemes
+
+    lines = [s.strip() for s in value.splitlines() if s.strip()]
+    if op == "install":
+        require(
+            len(lines) == 1
+            and lines[0].partition("://")[0].lower() in schemes[args["type"]]
+        )
+    elif len(lines) == 1 and lines[0].startswith("https://"):
+        parsed = urlsplit(lines[0])
+        require(
+            address("https://" + parsed.netloc + "/")
+            and not parsed.fragment
+            and not re.search(r"[\s\\\x00-\x1f]", lines[0])
+            and len(lines[0]) <= 2048
+        )
+        require(not args["subscription_name"] or safe_name(args["subscription_name"]))
+        return
+    else:
+        require(args["send_router_hwid"] == "0" and not args["subscription_name"])
+    require(
+        all(
+            re.fullmatch(
+                r"(?:vless|vmess|ss|hy2|hysteria2|trojan)://[^\s#]+(?:#.*)?", s, re.I
+            )
+            for s in lines
+        )
     )
 
 
@@ -339,12 +427,10 @@ class Bridge:
             file = info.get("list_name")
             require(file in FILES)
             body = b._web_unblock_list_payload(file)["content"]
-            safe = list_safe(body)
+            page = str(info.get("page", "0"))
+            projection, _ = page_of_addresses(body, page)
             return dict(
-                file=file,
-                content=body if safe else "",
-                local=not safe,
-                revision=opaque(mode, file, body),
+                file=file, **projection, revision=opaque(mode, file, body, page)
             )
         require(mode == "advanced", 403, "mode")
         if name == "subscriptions":
@@ -354,6 +440,7 @@ class Bridge:
             rows = [
                 dict(
                     id=opaque(proto, v["id"]),
+                    name=safe_name(v.get("name")),
                     count=number(v.get("key_count")),
                     hwid=bool(v.get("hwid_enabled")),
                     last=number(v.get("last_success_at")),
@@ -783,7 +870,10 @@ class Bridge:
         fields, view, policy = ACTIONS[op]
         mode = self.mode()
         require(mode == "advanced" or not op.startswith(ADVANCED), 403, "mode")
-        require(set(args) == set(fields.split()))
+        required = set(fields.split())
+        if view == "list" and "page" in args:
+            required.add("page")
+        require(set(args) == required)
         for key, value in args.items():
             if key == "protocols":
                 require(
@@ -795,7 +885,8 @@ class Bridge:
             else:
                 require(
                     isinstance(value, str)
-                    and len(value) <= (32768 if key == "content" else 512)
+                    and len(value)
+                    <= (32768 if key in ("content", "key", "import_payload") else 512)
                 )
             if key in ("type", "target_protocol"):
                 require(value in PROTOS or (not value and op == "pool_probe"))
@@ -809,7 +900,7 @@ class Bridge:
                 require(value in ("advanced", "simple", "web_only"))
             if key == "content":
                 require(list_safe(value))
-            if key in ("add_check", "direct_allowed", "paused"):
+            if key in ("add_check", "direct_allowed", "paused", "send_router_hwid"):
                 require(value in ("0", "1"))
             if key == "url":
                 require(
@@ -824,6 +915,8 @@ class Bridge:
                     or value == "all"
                     and op in ("append_socialnet", "remove_socialnet")
                 )
+        if op in ("pool_import", "install"):
+            validate_input(op, args)
         if op == "call_learning":
             c = self.b._telegram_call_learning_snapshot()
             require(
@@ -866,7 +959,10 @@ class Bridge:
         if op not in ("pool_probe_cancel", "route_diagnostics/cancel"):
             self.check_memory()
         p = args.get("type") or "vless"
-        snap = self.snapshot(view, dict(type=p, list_name=args.get("list_name")))
+        page = args.get("page", "0")
+        snap = self.snapshot(
+            view, dict(type=p, list_name=args.get("list_name"), page=page)
+        )
         require(
             snap.get("revision") and snap["revision"] == request["revision"],
             409,
@@ -874,8 +970,19 @@ class Bridge:
         )
         if op == "route_intersections_resolve":
             require((snap.get("files") or 0) > 0, 409, "changed")
-        require(not snap.get("local") and not snap.get("readonly"), 403, "local")
+        require(not snap.get("readonly"), 409, "unavailable")
         form = {k: (v if isinstance(v, list) else [v]) for k, v in args.items()}
+        form.pop("page", None)
+        if op == "save_unblock_list":
+            file = args["list_name"]
+            original = self.b._web_unblock_list_payload(file)["content"]
+            require(
+                self.digest(mode, file, original, page) == request["revision"],
+                409,
+                "changed",
+            )
+            _, keep = page_of_addresses(original, page)
+            form["content"] = ["\n".join([*keep, args["content"]])]
         if "key_id" in args:
             active = self.b._load_current_keys()
             pool = self.b._load_key_pools().get(p, [])
@@ -917,6 +1024,8 @@ class Bridge:
     def prepare(self, sid, request):
         level, _ = self.check(request)
         label = {
+            "install": "Установить ключ",
+            "pool_import": "Импорт в пул",
             "call_learning": "Автообучение звонков",
             "command": "Сервисная команда",
             "pool_delete": "Удалить ключ",
@@ -958,7 +1067,9 @@ class Bridge:
                 )
                 return "done"
             ctx = b._web_action_context()
-            if operation == "pool_apply" and callable(ctx.get("apply_manual_key")):
+            if operation in ("pool_apply", "install") and callable(
+                ctx.get("apply_manual_key")
+            ):
                 apply = ctx["apply_manual_key"]
                 ctx["apply_manual_key"] = lambda *a, **kw: apply(
                     *a, **dict(kw, source="mini")
@@ -986,6 +1097,23 @@ class Bridge:
             if operation == "pool_probe_cancel":
                 require(
                     result.get("extra", {}).get("pool_probe_cancelled"), 409, "changed"
+                )
+            if operation == "save_unblock_list":
+                from unblock_lists import normalize_unblock_list
+
+                actual = b._web_unblock_list_payload(form["list_name"][0])["content"]
+                require(
+                    normalize_unblock_list(actual)
+                    == normalize_unblock_list(form["content"][0]),
+                    409,
+                    "unknown",
+                )
+            if operation == "install":
+                require(
+                    (b._load_current_keys().get(form["type"][0]) or "").strip()
+                    == form["key"][0].strip(),
+                    409,
+                    "unknown",
                 )
             if operation == "pool_apply":
                 p = request["args"]["type"]

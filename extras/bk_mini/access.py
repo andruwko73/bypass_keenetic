@@ -142,18 +142,48 @@ class Access:
         with self.lock:
             self.prune()
             require(sid in self.sessions, 401, "session")
-            require(len(self.pending) < 12, 429, "slow")
+            if len(self.pending) >= 12:
+                # Keep pending confirmations and running jobs. An evicted result
+                # becomes expired, and can never be executed a second time.
+                finished = next(
+                    (
+                        key
+                        for key, item in self.pending.items()
+                        if item["state"] not in ("running", "confirm")
+                    ),
+                    None,
+                )
+                require(finished is not None, 429, "slow")
+                del self.pending[finished]
             key = nonce()
+            # Never keep pasted credentials or editable lists while waiting for confirmation.
+            field = {
+                "install": "key",
+                "pool_import": "import_payload",
+                "save_unblock_list": "content",
+            }.get(request.get("op"))
+            if field:
+                args = dict(request["args"])
+                args[field] = self.opaque(field, args[field])
+                request = dict(request, args=args)
+            challenge = nonce() if policy == "H" else ""
             self.pending[key] = dict(
                 sid=sid,
                 request=request,
                 policy=policy,
                 label=description,
                 state="confirm",
-                approved=False,
+                challenge=challenge,
+                field=field,
                 expires=self.tick() + 90,
             )
-            return dict(id=key, level=policy, label=description, seconds=90)
+            return dict(
+                id=key,
+                level=policy,
+                label=description,
+                seconds=90,
+                confirmation=challenge,
+            )
 
     def get(self, sid, key):
         self.prune()
@@ -164,14 +194,40 @@ class Access:
     def state(self, sid, key):
         with self.lock:
             item = self.get(sid, key)
-            return dict(id=key, state=item["state"], approved=item["approved"])
+            return dict(id=key, state=item["state"])
 
-    def execute(self, sid, key, action):
+    def execute(self, sid, key, action, *, confirmation="", entry=None, word=""):
         with self.lock:
             item = self.get(sid, key)
             if item["state"] != "confirm":
                 return self.state(sid, key)
-            require(item["policy"] != "H" or item["approved"], 403, "local")
+            if item["policy"] == "H":
+                require(
+                    isinstance(confirmation, str)
+                    and confirmation.isascii()
+                    and hmac.compare_digest(confirmation, item["challenge"]),
+                    403,
+                    "confirmation",
+                )
+            request = item["request"]
+            if (
+                request.get("op") == "command"
+                and request["args"].get("command") == "remove"
+            ):
+                require(word == "УДАЛИТЬ", 403, "confirmation")
+            field = item["field"]
+            if field:
+                require(
+                    isinstance(entry, str)
+                    and hmac.compare_digest(
+                        self.opaque(field, entry), request["args"][field]
+                    ),
+                    409,
+                    "changed",
+                )
+                request = dict(request, args={**request["args"], field: entry})
+            else:
+                require(entry is None)
             require(not self.busy, 409, "busy")
             self.busy = True
             item.update(state="running", expires=self.tick() + 600)
@@ -182,7 +238,7 @@ class Access:
                 try:
                     with self.lock:
                         self.get(sid, key)
-                    outcome = action(item["request"])
+                    outcome = action(request)
                 except Refusal as e:
                     outcome = e.code
                 except Exception:
@@ -190,14 +246,17 @@ class Access:
                 finally:
                     with self.lock:
                         item.update(
-                            state=outcome, request={}, expires=self.tick() + 300
+                            state=outcome,
+                            request={},
+                            challenge="",
+                            expires=self.tick() + 300,
                         )
                         self.busy = False
 
             threading.Thread(target=worker, daemon=True, name="mini-action").start()
         except Exception:
             with self.lock:
-                item["state"] = "failed"
+                item.update(state="failed", request={})
                 self.busy = False
             raise Refusal(503, "failed") from None
         return self.state(sid, key)
