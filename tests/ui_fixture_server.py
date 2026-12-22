@@ -136,6 +136,7 @@ ROUTE_STATES = {
         "total": 185,
         "complete_protocols": ["vless2"],
         "partial_protocols": ["vless"],
+        "specific_protocols": ["vless2"],
         "routes": {
             "vless2": {"matched": 185, "total": 185},
             "vless": {"matched": 1, "total": 185},
@@ -146,6 +147,7 @@ ROUTE_STATES = {
         "total": 79,
         "complete_protocols": ["vless"],
         "partial_protocols": ["vless2"],
+        "specific_protocols": ["vless"],
         "routes": {
             "vless": {"matched": 79, "total": 79},
             "vless2": {"matched": 1, "total": 79},

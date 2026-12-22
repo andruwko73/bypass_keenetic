@@ -258,6 +258,28 @@ def test_public_projection(view):
         assert len(result["rows"]) == 25
 
 
+def test_full_pool_bounded_batches_keep_order_and_private_keys():
+    b, _, api = fixture()
+    b.keys.extend(secrets.token_hex(18) for _ in range(260))
+    query = {"batch": "1", "type": "vless", "sort": "original"}
+    ids = []
+    sequences = set()
+    while len(ids) < len(b.keys) - 1:
+        page = api.snapshot("pools", dict(query, offset=str(len(ids))))
+        sequences.add(page["sequence"])
+        assert page["current"]["index"] == 1
+        assert 0 < len(page["rows"]) <= 128
+        raw = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+        assert len(raw.encode()) <= 65536
+        assert not any(key in raw for key in b.keys)
+        ids.extend(row["index"] for row in page["rows"])
+    assert ids == list(range(2, len(b.keys) + 1))
+    assert len(sequences) == 1
+    b.keys.reverse()
+    assert api.snapshot("pools", query)["sequence"] not in sequences
+    assert api.snapshot("pools", dict(query, q="no match"))["rows"] == []
+
+
 def apply_request(api):
     pool = api.snapshot("pools", {})
     return dict(
@@ -633,6 +655,73 @@ def test_separate_static_shared_and_live_overlaps(ipset, expected, monkeypatch):
             )
         )
     assert calls == [["ipset", "save"]]
+
+
+def test_route_map_uses_only_service_specific_entries():
+    import service_routes as sr
+
+    bot, _, api = fixture()
+    items = [v for v in sr.route_service_items() if v["id"] in (
+        "telegram", "youtube", "chatgpt_services"
+    )]
+    bot._route_tools_runtime = lambda: SimpleNamespace(service_items=lambda: items)
+    tg = set(sr.service_route_entries("telegram"))
+    yt = set(sr.service_route_entries("youtube"))
+    chat = set(sr.service_route_entries("chatgpt_services"))
+    assert {"acdn.tinkoff.ru", "tinkoff.ru"}.isdisjoint(tg)
+    common = "accounts.google.com"
+    assert common in yt & chat
+    first, second = chat | tg, yt.copy()
+    routes = {sr.PROTOCOL_ROUTES["vless"]: first, sr.PROTOCOL_ROUTES["vless2"]: second}
+    bot._service_route_summary = lambda: sr.service_route_summary(items, route_entries=routes)
+
+    def view():
+        api.route_cache = None
+        return {v["id"]: v for v in api.routes(False)["items"]}
+
+    result = view()
+    assert result["telegram"]["complete_protocols"] == ["vless"]
+    assert result["youtube"]["specific_protocols"] == ["vless2"]
+    assert result["chatgpt_services"]["specific_protocols"] == ["vless"]
+    assert result["youtube"]["matches"]["vless"] == 1
+    assert "youtube" not in api.pool("vless", {})["partial"]
+    def web_label(key):
+        return key_pool_web._service_route_display_label(bot._service_route_summary()[key])
+
+    assert "Vless 1" not in web_label("youtube")
+    address = next(iter(tg - sr._shared_service_entry_set()))
+    first.remove(address)
+    incomplete = view()["telegram"]
+    assert incomplete["complete_protocols"] == []
+    assert incomplete["specific_protocols"] == ["vless"]
+    assert incomplete["matches"]["vless"] == len(tg) - 1
+    assert "частично" not in web_label("telegram").lower()
+    second.add(address)
+    assert view()["telegram"]["specific_protocols"] == ["vless", "vless2"]
+    assert "частично" in web_label("telegram").lower()
+    first.add(address)
+    duplicated = view()["telegram"]
+    assert duplicated["complete_protocols"] == ["vless"]
+    assert duplicated["specific_protocols"] == ["vless", "vless2"]
+    second.clear()
+    assert view()["youtube"]["specific_protocols"] == []
+    assert view()["youtube"]["matches"]["vless"] == 1
+    assert "только общие адреса" in web_label("youtube")
+    first.clear()
+    assert view()["telegram"]["specific_protocols"] == []
+
+
+def test_telegram_move_leaves_independent_bank_entries_untouched(tmp_path):
+    import service_routes as sr
+
+    bank = {"tinkoff.ru", "acdn.tinkoff.ru"}
+    first = tmp_path / "vless.txt"
+    first.write_text("tinkoff.ru\nacdn.tinkoff.ru\ntelegram.org\n", encoding="utf-8")
+    sr.apply_service_route("telegram", "vless2", unblock_dir=str(tmp_path), update_script=None)
+    second = (tmp_path / "vless-2.txt").read_text(encoding="utf-8").splitlines()
+    assert bank <= set(first.read_text(encoding="utf-8").splitlines())
+    assert "telegram.org" in second
+    assert bank.isdisjoint(second)
 
 
 def test_route_projection_and_owner_confirmation():

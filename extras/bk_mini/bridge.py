@@ -1,5 +1,6 @@
 """Narrow projection over the existing bot. No template HTML or free-form logs."""
 
+import json
 import math
 import os
 import re
@@ -607,7 +608,9 @@ class Bridge:
         partial = [
             k
             for k in ("telegram", "youtube")
-            if k not in core and proto in states.get(k, {}).get("partial_protocols", [])
+            if k not in core
+            and proto in states.get(k, {}).get("partial_protocols", [])
+            and proto in states[k].get("specific_protocols", PROTOS)
         ]
         checks = web.protocol_custom_checks(b._load_custom_checks(), states, proto)
         visible = set(core).union(partial)
@@ -682,16 +685,32 @@ class Bridge:
         filtered.sort(key=rank)
         offset = int(info.get("offset", 0))
         require(0 <= offset <= 100000)
-        return dict(
+        batch = info.get("batch") == "1"
+        limit = 128 if batch else 25
+        result = dict(
             core=core,
             partial=partial,
             checks=self.check_labels(checks),
             current=details(next((r for r in rows if r["active"]), None)),
-            rows=[details(r) for r in filtered[offset : offset + 25]],
+            rows=[details(r) for r in filtered[offset : offset + limit]],
             count=len(filtered),
             counts=[len(pools.get(p, [])) for p in PROTOS],
             revision=revision,
         )
+        if batch:
+            # Do not join pages with different ordering or different check columns.
+            result["sequence"] = self.digest(
+                "pool-order", revision, [r["index"] for r in filtered],
+                core, partial, result["checks"],
+            )
+            # Keep each response within Handler.reply's 64 KiB budget, including
+            # multibyte key names and optional service checks.
+            rows = result["rows"]
+            while len(rows) > 1 and len(
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+            ) > 65536:
+                del rows[len(rows) // 2 :]
+        return result
 
     def catalog(self):
         return [
@@ -726,6 +745,10 @@ class Bridge:
         for item in self.catalog():
             key = item["id"]
             r = raw.get(key, {})
+            if "specific_protocols" in r:
+                item["specific_protocols"] = [
+                    p for p in r["specific_protocols"] if p in PROTOS
+                ]
             counts = {
                 p: number((r.get("routes") or {}).get(p, {}).get("matched"))
                 for p in PROTOS

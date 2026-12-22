@@ -3,6 +3,7 @@
 import http.client
 from urllib.parse import urlencode, urlsplit
 import os
+import secrets
 from playwright.sync_api import sync_playwright
 from test_mini_app import stand, evidence
 
@@ -15,6 +16,7 @@ def main(output=None):
     from types import SimpleNamespace
 
     fixture.bot_polling = True
+    fixture.keys.extend(secrets.token_hex(18) for _ in range(146))
     from app_version import APP_VERSION_COUNTER
 
     fixture.APP_VERSION_LABEL = APP_VERSION_COUNTER + " · стенд"
@@ -26,8 +28,10 @@ def main(output=None):
     fixture._load_key_probe_cache = lambda: {
         fixture._hash_key(k): dict(
             ts=1797652145,
-            tg_ok=True,
-            yt_ok=i % 2 == 0,
+            tg_ok=None if i == 6 else i != 1,
+            yt_ok=None if i == 6 else i % 2 == 0,
+            yt_stability="unstable" if i == 5 else "",
+            yt_score=91,
             custom={"meta": i % 2 == 0},
         )
         for i, k in enumerate(fixture.keys)
@@ -166,27 +170,29 @@ def main(output=None):
     fixture._route_tools_runtime = lambda: SimpleNamespace(
         service_items=route_service_items
     )
-    fixture._service_route_summary = lambda: {
-        v["id"]: dict(
-            complete_protocols=[routes.get(v["id"], "vless")]
-            if routes.get(v["id"], "vless") and v["id"] != "telegram"
-            else [],
-            partial_protocols=["vless"]
-            if v["id"] in ("youtube", "grok", "telegram")
-            else [],
+    def route_state(key):
+        target = routes.get(key, "vless")
+        own = [target] if target else []
+        counts = {target: 20} if target else {}
+        if key == "telegram":
+            counts[target] = 18
+        elif key == "youtube":
+            counts["vless"] = 1
+        elif key == "chatgpt_services":
+            counts["vless2"] = 1
+        elif key == "grok" and not target:
+            counts = {"vless": 12, "vless2": 8}
+            own = list(counts)
+        return dict(
+            complete_protocols=[p for p, n in counts.items() if n == 20],
+            partial_protocols=[p for p, n in counts.items() if n < 20],
+            specific_protocols=own,
             total=20,
-            routes={
-                p: {
-                    "matched": 20
-                    if p == routes.get(v["id"], "vless")
-                    else 1
-                    if p == "vless"
-                    else 0
-                }
-                for p in ("vless", "vless2", "trojan", "vmess")
-            },
+            routes={p: {"matched": n} for p, n in counts.items()},
         )
-        for v in route_service_items()
+
+    fixture._service_route_summary = lambda: {
+        v["id"]: route_state(v["id"]) for v in route_service_items()
     }
     runtime.api.intersections = lambda signature: dict(
         files=0,
@@ -243,7 +249,7 @@ def main(output=None):
     try:
         with sync_playwright() as pw:
             br = pw.chromium.launch(channel=os.environ.get("MINI_BROWSER", "msedge") or None)
-            page = br.new_page(viewport={"width": 390, "height": 844})
+            page = br.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
             page.set_default_timeout(6000)
             page.on("pageerror", lambda e: errors.append(str(e)[:150]))
             page.route("**/*", gateway)
@@ -276,6 +282,20 @@ def main(output=None):
 
             contains("Работает")
             verify_icons(3)
+
+            def verify_map():
+                for key, target in (("telegram", "Vless 1"), ("youtube", "Vless 2"),
+                                    ("chatgpt_services", "Vless 1")):
+                    row = page.locator(f'[data-a="route:{key}"]')
+                    row.get_by_text(target, exact=True).wait_for()
+                    assert "Частично" not in row.inner_text()
+                    assert " из " not in row.inner_text()
+
+            verify_map()
+            hit("route:telegram")
+            contains("18 из 20")
+            assert "Частично" not in page.locator("#modal").inner_text()
+            hit("close")
             if output:
                 page.screenshot(path=output / "home.png")
             hit("route:chatgpt_services")
@@ -284,6 +304,8 @@ def main(output=None):
             hit("go:routes")
             contains("Chrome Remote Desktop")
             verify_icons(13)
+            verify_map()
+            page.locator('[data-a="route:grok"]').get_by_text("Частично", exact=True).wait_for()
             assert page.locator(".service-icon").evaluate_all(
                 "els=>els.every(e=>getComputedStyle(e).backgroundColor==='rgb(9, 21, 33)')"
             )
@@ -340,11 +362,14 @@ def main(output=None):
                 page.locator("#target").wait_for()
                 hit("close")
             hit("route:grok")
+            contains("Адреса сервиса в нескольких списках")
             assert page.input_value("#target") == "0"
             hit("assign:grok")
             contains("Выберите протокол назначения")
             hit("close")
             hit("route:youtube")
+            contains("Только общие адреса")
+            assert "Частично" not in page.locator("#modal").inner_text()
             assert page.input_value("#target") == "2"
             if output:
                 page.screenshot(path=output / "select.png")
@@ -387,12 +412,55 @@ def main(output=None):
             hit("nav:keys")
             hit("tab:1")
             contains("Стокгольм")
-            assert (
-                page.locator(".keyItem")
-                .first.get_by_text("Telegram ✓", exact=True)
-                .count()
-                == 1
-            )
+            cards = page.locator(".keyItem")
+            assert cards.count() == len(fixture.keys) == 175
+            assert cards.first.get_by_role("img", name="Telegram · Работает").count() == 1
+            assert "Telegram" not in cards.first.inner_text()
+            def verify_base_icons():
+                assert cards.evaluate_all(
+                    """rows=>rows.length>0&&rows.every(r=>
+                    [...r.querySelectorAll('.probe img')].slice(0,2)
+                    .map(img=>img.getAttribute('src')).join(',')==='/icons/telegram.png,/icons/youtube.png')"""
+                )
+
+            verify_base_icons()
+            assert cards.first.get_by_role("img", name="YouTube · Работает").count() == 1
+            assert cards.first.locator(".probe").count() == 3
+            assert cards.nth(1).locator(".probe").count() == 2
+            assert cards.nth(1).locator(".probeMark.fail").count() == 2
+            assert cards.nth(5).locator(".probeMark.warn").count() == 1
+            assert cards.nth(6).locator(".probeMark.unknown").count() == 2
+            page.select_option("#filter", "2")
+            assert page.get_by_text("Амстердам", exact=True).count() == 1
+            page.select_option("#filter", "3")
+            assert cards.count() == 2  # Pinned current key and one untested key.
+            page.select_option("#filter", "0")
+            assert cards.count() == 175
+            original_snapshot = fixture._key_pools_read_snapshot
+            fixture._key_pools_read_snapshot = lambda active: {
+                proto: fixture.keys[:4] for proto in ("vless2", "vmess", "trojan")
+            }
+            for pos in (1, 2, 3):
+                hit(f"proto:{pos}")
+                contains("Амстердам")
+                verify_base_icons()
+            fixture._key_pools_read_snapshot = original_snapshot
+            hit("proto:0")
+            contains("Ключ № 175")
+            assert not page.locator('[data-a="next"],[data-a="prev"]').count()
+            cards.last.click()
+            contains("Доступность")
+            page.locator("#dialog-title").click()
+            assert page.locator("#modal[open]").count()
+            page.touchscreen.tap(10, 5)
+            page.locator("#modal[open]").wait_for(state="hidden")
+            cards.nth(1).click()
+            contains("Нет ответа")
+            for label in ("Telegram", "YouTube"):
+                assert page.locator("#modal").get_by_text(label, exact=True).count() == 1
+            page.locator("#modal").get_by_text("Качество YouTube", exact=True).wait_for()
+            page.mouse.click(10, 5)
+            page.locator("#modal[open]").wait_for(state="hidden")
             assert "частично" not in page.locator(".keyItem").first.inner_text().lower()
             verify_layout()
             if output:
@@ -566,9 +634,7 @@ def main(output=None):
             hit("nav:keys")
             hit("tab:1")
             contains("Ключ № 2")
-            hit("next")
-            contains("Ключ № 29")
-            hit("prev")
+            contains("Ключ № 175")
             page.get_by_text("Ключ № 2", exact=True).click()
             page.get_by_text("Применить ключ", exact=True).click()
             hit("yes")

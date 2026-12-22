@@ -850,8 +850,6 @@ TELEGRAM_UNBLOCK_ENTRIES = [
     'openmask.icu',
     't-bank-app.ru',
     'id.t-bank-app.ru',
-    'acdn.tinkoff.ru',
-    'tinkoff.ru',
     'tbank.ru',
     'www.tbank.ru',
     '194.221.250.50',

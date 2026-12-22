@@ -94,7 +94,7 @@ function requestPath(){
  case 'keys':
   if(!advanced())return 'overview';
   if(tab===2)return 'subscriptions?'+params+'&offset='+offset;
-  if(tab===1){params.set('q',search);params.set('sort',['original','tg','yt','score','ts'][sort]);params.set('filter',['all','ok','fail','unknown'][filter]);params.set('offset',offset)}
+  if(tab===1){params.set('q',search);params.set('sort',['original','tg','yt','score','ts'][sort]);params.set('batch','1')}
   return 'pools?'+params;
  case 'checks':return 'checks?offset='+offset;
  case 'lists':case 'routes':case 'move':case 'cross':return 'routes';
@@ -127,6 +127,17 @@ async function refresh(fresh=false,y=0){
   }
   let result=path?await api(path,undefined,req.signal):{};
   if(seq!==epoch||!alive||dirty||modal.open)return;
+  if(screen==='keys'&&tab===1&&path.startsWith('pools?')){
+   const indices=new Set(result.rows.map(o=>o.index));
+   while(result.rows.length<result.count){
+    const next=await api(path+'&offset='+result.rows.length,undefined,req.signal);
+    if(seq!==epoch||!alive||dirty||modal.open||req.signal.aborted)return;
+    if(next.revision!==result.revision||next.sequence!==result.sequence||next.count!==result.count||
+       !next.rows.length||next.rows.some(o=>indices.has(o.index)))throw new Error('changed');
+    for(const o of next.rows){indices.add(o.index);result.rows.push(o)}
+   }
+   if(indices.size!==result.count||result.rows.length!==result.count)throw new Error('changed')
+  }
   if(path==='overview'){info=result;operation=info.operation}
   if(!fresh&&path!=='overview'&&(operation.running||operation.checking)){
    operation=await api('operations',undefined,req.signal);
@@ -171,19 +182,27 @@ function serviceIcon(o){
 document.addEventListener('error',e=>{
  if(e.target.matches?.('.service-icon img')){
   const tile=e.target.parentElement;
-  tile.textContent=tile.closest('.line')?.querySelector('b')?.textContent?.slice(0,2).toUpperCase()||'•'
+  tile.textContent=(tile.closest('.probe')?.getAttribute('aria-label')||tile.closest('.line')?.querySelector('b')?.textContent)?.slice(0,2).toUpperCase()||'•'
  }
 },true);
+function routeView(o){
+ const own=o.specific_protocols??o.complete_protocols??[];
+ const split=own.length>1;
+ const target=own.length===1?own[0]:null;
+ const shared=o.specific_protocols?protocols.filter(k=>o.matches?.[k]>0&&!own.includes(k)):[];
+ const label=split?'Частично':target?display(target):shared.length?'Только общие адреса':o.complete_protocols?'Не назначен':'Нет данных';
+ return {own,split,target,shared,label}
+}
 function routeSummary(o){
- const full=(o.complete_protocols||[]).map(display);
- const part=(o.partial_protocols||[]).map(k=>display(k)+(o.matches?.[k]&&o.total?' · '+o.matches[k]+' из '+o.total:''));
- return [full.length?'Полностью · '+full.join(', '):'',part.length?'Частично · '+part.join(', '):''].filter(Boolean).join(' / ')||(o.complete_protocols?'Не назначен':'Нет данных')
+ const {own,split,shared,label}=routeView(o);
+ if(!own.length)return shared.length?'Совпадают только общие адреса. Маршрут не определён.':label;
+ const counts=own.map(k=>display(k)+(o.total?' · '+o.matches[k]+' из '+o.total:'')).join(', ');
+ return (split?'Частично. Адреса сервиса в нескольких списках. ':'')+counts+
+  (shared.length?'. Только общие адреса в других списках ('+shared.map(display).join(', ')+')':'')
 }
 function routeRow(o){
- const full=o.complete_protocols||[],part=o.partial_protocols||[];
- const target=full.length?full.map(display).join(', '):part.length?'Частично':o.complete_protocols?'Не назначен':'Нет данных';
- const details=part.length?part.map(k=>display(k)+(o.total?' · '+o.matches[k]+' из '+o.total:'')).join(', '):'';
- return row('route:'+o.id,serviceIcon(o),esc(o.label),details?(full.length?'Частично · ':'')+details:'',chip(target,full.length?'pos':'warn'))
+ const {own,split,target,label}=routeView(o);
+ return row('route:'+o.id,serviceIcon(o),esc(o.label),split?own.map(display).join(', '):'',chip(label,target?'pos':split?'warn':''))
 }
 function memoryNotice(h,detail=false){
  if(h.failed)return note('Состояние памяти не обновлено','Откройте ресурсы роутера ещё раз.');
@@ -229,21 +248,33 @@ function service(){return title('Сервисные команды','Верси�
 function protocolGrid(a,k,f){return '<div class="proto">'+join(pro.map((t,i)=>btn(a+':'+i,'<span>'+t+'</span><span>'+f(i)+'</span>','choose','aria-pressed="'+(k===i)+'"')))+'</div>'}
 
 function nameOf(o){return o.name||'Ключ № '+o.index}
+// Pool probes describe the key, independently of this service's current route.
+// Match the two base columns and state filters in the web pool table.
+function matchesPoolFilter(o){
+ const states=[o.tg||'unknown',o.yt||'unknown'];
+ if(filter===1)return states.some(v=>v==='ok'||v==='warn');
+ if(filter===2)return states.includes('fail');
+ if(filter===3)return states.every(v=>v==='unknown');
+ return true
+}
 function results(o){
- const part=data.partial||[],core=[...(data.core||['telegram','youtube']),...part];
  return [
- ...(core.includes('telegram')?[{icon:'telegram',label:'Telegram',state:o.tg,ts:o.tg_ts,value:o.ms!=null?o.ms+' мс':''}]:[]),
- ...(core.includes('youtube')?[{icon:'youtube',label:'YouTube',state:o.yt,value:o.mb!=null?o.mb+' Мбит/с':''}]:[]),
+ {base:true,icon:'telegram',label:'Telegram',state:o.tg||'unknown',ts:o.tg_ts,value:o.ms!=null?o.ms+' мс':''},
+ {base:true,icon:'youtube',label:'YouTube',state:o.yt||'unknown',value:o.mb!=null?o.mb+' Мбит/с':''},
  ...(o.extra||[]).map((state,i)=>({...data.checks?.[i],state}))];
 }
 function keyRow(o){
  if(!o)return '';
- const checks=results(o);
- const badges=join(checks.map(v=>'<span class="probe '+v.state+'" title="'+esc(v.label+' · '+serviceName[v.state])+'">'+serviceIcon(v)+'<span>'+esc(v.label)+' '+({ok:'✓',warn:'!',fail:'×',unknown:'—'}[v.state])+'</span></span>'));
+ const badges=join(results(o).filter(v=>v.base||v.state==='ok').map(v=>{
+  const label=esc(v.label+' · '+serviceName[v.state]);
+  const mark={fail:'×',warn:'!',unknown:'?'}[v.state];
+  return '<span class="probe" role="img" aria-label="'+label+'" title="'+label+'">'+serviceIcon(v)+
+   (mark?'<span class="probeMark '+esc(v.state)+'" aria-hidden="true">'+mark+'</span>':'')+'</span>'
+ }));
  const mark=o.active?chip('Активен','pos'):'<span class="chooseKey">'+(info.write?'Выбрать':'Открыть')+ico('arr',15)+'</span>';
  return btn('detail:'+o.id,'<span class="keyTitle"><b>'+esc(nameOf(o))+'</b>'+mark+'</span>'+
  small((o.name?'№ '+o.index+' · ':'')+(o.ts?'Проверен '+stamp(o.ts):'Ещё не проверен'))+
- '<span class="keyChecks">'+(badges||small('Нет назначенных проверок'))+'</span>','line keyItem')
+ '<span class="keyChecks">'+badges+'</span>','line keyItem')
 }
 function keys(){
  const a=advanced(),t=pro[selection],g=protocolGrid('proto',selection,i=>data.counts?.[i]??(info.active?.[protocols[i]]?'✓':'—'));
@@ -256,11 +287,11 @@ function keys(){
   part=sec('Подписки',tx('import','Добавить'))+(join(data.rows.map((o,i)=>pad(pair('<b>'+esc(o.name||'Источник № '+(offset+i+1))+'</b>',chip(o.hwid?'С HWID':'Без HWID'))+
    p('Ключей · '+o.count+' · '+stamp(o.last)+(o.error?' · Ошибка обновления':''))+two(act('renew:'+i,'Обновить','sync'),act('unsubscribe:'+i,'Убрать','trash')))))||note('Нет подписок','Нажмите «Добавить», чтобы подключить источник по HTTPS.'))+pager()
  }else{
+  const rows=data.rows.filter(matchesPoolFilter);
   part=(data.current?card(keyRow(data.current)):p('Активный ключ не выбран.'))+field('Найти ключ',input('query',search,64,'type="search" placeholder="Название или номер"'))+
    '<div class="filter">'+field('Показать',sel('filter',['Все','Работают','Проблемные','Не проверены'],filter))+
    field('Порядок',sel('sort',['Исходный','Telegram','YouTube','Качество YouTube','Свежесть'],sort))+'</div>'+
-   sec('Другие ключи',small('✓ работает · ! нестабильно · × нет ответа'))+(data.rows.length?card(join(data.rows.map(keyRow))):note('Других записей нет'))+
-   pair(offset?tx('prev','← Назад'):'',small('Найдено · '+data.count), '')+(offset+25<data.count?act('next','Ещё ключи','down'):'')+
+   sec('Другие ключи',small('Найдено · '+rows.length))+(rows.length?card(join(rows.map(keyRow))):note('Других записей нет'))+
    gap+two(act('import','Добавить','plus'),act('clear','Очистить','trash','risk'))+sec('Проверка')+
    card(row('go:checks','globe','Сервисы для проверки')+row('probe','play','Проверить '+t)+row('all','sync','Проверить все ключи'))
  }
@@ -271,8 +302,8 @@ function showKey(id){
  const o=[data.current,...data.rows].find(r=>r?.id===id);
  if(!o)return;
  sheet(esc(nameOf(o)),pair(chip(pro[selection]),small('№ '+o.index+' · '+stamp(o.ts)))+sec('Доступность')+
-  (results(o).length?card(join(results(o).map(v=>row('',serviceIcon(v),esc(v.label),serviceName[v.state]+(v.ts&&v.ts!==o.ts?' · '+stamp(v.ts):''),v.value||'')))+
-  ((data.core||[]).includes('youtube')&&o.score!=null?row('','pulse','Качество YouTube','Оценка из 100',o.score):'')):p('Нет назначенных проверок для этого протокола.'))+
+  card(join(results(o).map(v=>row('',serviceIcon(v),esc(v.label),serviceName[v.state]+(v.ts&&v.ts!==o.ts?' · '+stamp(v.ts):''),v.value||'')))+
+  (o.score!=null?row('','pulse','Качество YouTube','Оценка из 100',o.score):''))+
  gap+(o.active?note('Используется сейчас','Для замены выберите другой ключ из списка.'):!info.write?note('Только просмотр',labels.readonly):primary('apply:'+o.id,'Применить ключ','check')+act('delete:'+o.id,'Удалить ключ','trash','risk')))
 }
 function pager(){return data.total>25||offset?pair(offset?tx('prev','← Назад'):'',small('Всего · '+data.total),offset+25<data.total?tx('next','Далее →'):''):''}
@@ -517,9 +548,9 @@ async function click(a){
   const snapshot=screen==='home'?await api('routes'):data;
   if(!alive||current!==epoch||modal.open)return;
   const o=snapshot.items.find(v=>v.id===x);if(!o)return;
-  const target=o.complete_protocols?.length===1?protocols.indexOf(o.complete_protocols[0]):-1;
+  const route=routeView(o),target=protocols.indexOf(route.target);
   routeSnapshot={...o,revision:snapshot.revision};
-  const options=pro.map((t,n)=>t+(o.total?' · '+(o.matches[protocols[n]]||0)+' из '+o.total:''));
+  const options=pro.map((t,n)=>t+(o.total?' · '+(o.matches[protocols[n]]||0)+' из '+o.total:'')+(route.shared.includes(protocols[n])?' (общие)':''));
   sheet(esc(o.label),p(esc(routeSummary(o)))+
    (advanced()&&info.write?field('Назначить маршрут',sel('target',['Выберите протокол',...options],target+1))+
     (o.preset?check('also','Добавить проверку сервиса'):'')+
@@ -528,7 +559,7 @@ async function click(a){
   const n=Number(val('target'))-1,o=routeSnapshot;
   if(!protocols[n]||o?.id!==x)return error('Выберите протокол назначения');
   const add=!!$('#also')?.checked;
-  if(!add&&o.complete_protocols?.length===1&&o.complete_protocols[0]===protocols[n]&&!o.partial_protocols.length)return error('Этот маршрут уже назначен.');
+  if(!add&&routeView(o).target===protocols[n]&&o.complete_protocols?.includes(protocols[n]))return error('Этот маршрут уже назначен.');
   propose('service_route_apply',{service_key:x,target_protocol:protocols[n],add_check:add?'1':'0'},'Сменить маршрут?',o.label+' → '+pro[n]+'. Сейчас '+routeSummary(o)+'. Адреса сервиса будут перенесены в выбранный список.'+(add?' Будет добавлена проверка.':''),o.revision);break}
  case 'profile':sheet('Готовые профили',card(join(profiles.map((s,n)=>row('preset:'+n,'route',s)))));break;
  case 'preset':propose('service_profile_apply',{profile_id:profileIds[i]},'Изменить все маршруты?',profiles[i]);break;
@@ -574,7 +605,7 @@ document.addEventListener('change',e=>{
  const {id,value,files,checked}=e.target;
  switch(id){
  case 'sort':sort=+value;offset=0;refresh(true);break;
- case 'filter':filter=+value;offset=0;refresh(true);break;
+ case 'filter':filter=+value;render();break;
  case 'kind':logFilter=+value;render();break;
  case 'source':logOrigin=+value;render();break;
  case 'role':role=+value;redrawTheme(false);break;
@@ -585,6 +616,22 @@ document.addEventListener('change',e=>{
  }});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open&&alive&&(trail.length||screen!=='home'))click('back')});
 modal.addEventListener('cancel',e=>{e.preventDefault();dismiss()});
+// A native dialog receives backdrop taps itself. Do not dismiss on inner
+// padding, scroll gestures, or a drag which started inside the sheet.
+function onBackdrop(e){
+ if(!modal.open||e.target!==modal)return false;
+ const r=modal.getBoundingClientRect();
+ return e.clientX<r.left||e.clientX>=r.right||e.clientY<r.top||e.clientY>=r.bottom
+}
+let outsideStart=null;
+modal.addEventListener('pointerdown',e=>{outsideStart=e.isPrimary&&e.button===0&&onBackdrop(e)?[e.clientX,e.clientY]:null});
+modal.addEventListener('pointercancel',()=>{outsideStart=null});
+modal.addEventListener('click',e=>{
+ const start=outsideStart;outsideStart=null;
+ if(start&&onBackdrop(e)&&Math.hypot(e.clientX-start[0],e.clientY-start[1])<12){
+  e.stopPropagation();dismiss()
+ }
+});
 document.addEventListener('visibilitychange',()=>{
  if(!alive)return;
  if(document.hidden){clearTimeout(refreshTimer);clearTimeout(watchTimer);reading?.abort();return}

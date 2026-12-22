@@ -15219,7 +15219,7 @@ def test_telegram_routes_include_mini_app_dependencies():
         'walletbot.me', 'toncenter.walletbot.me', 'ston.fi', 't-bank-app.ru',
         'wallet.tg', 'app.tonkeeper.com', 'bridge.tonapi.io', 'ton-connect.github.io',
         'mytonwallet.io', 'tonhub.com', 'connect.tonhubapi.com',
-        'acdn.tinkoff.ru', '194.221.250.50', '23.216.134.15',
+        '194.221.250.50', '23.216.134.15',
         '104.21.72.109', '151.101.129.91', 'internal.api.vk.ru',
         'queuev4.vk.ru', 'tracker-api.vk-analytics.ru',
         '17.249.0.0/16', '17.252.0.0/16', '17.188.128.0/18',
@@ -15228,6 +15228,9 @@ def test_telegram_routes_include_mini_app_dependencies():
         '2a0a:f280:203::/48',
     }
     assert expected <= set(service_catalog.TELEGRAM_UNBLOCK_ENTRIES)
+    bank = {'tinkoff.ru', 'acdn.tinkoff.ru'}
+    assert bank.isdisjoint(service_catalog.TELEGRAM_UNBLOCK_ENTRIES)
+    assert bank.isdisjoint(service_catalog.service_route_entries('telegram'))
     assert expected <= entries
 
 
@@ -19583,6 +19586,7 @@ def test_service_route_ui_helpers():
         'total': 185,
         'complete_protocols': ['vless2'],
         'partial_protocols': ['vless'],
+        'specific_protocols': ['vless2'],
         'routes': {
             'vless2': {'matched': 185, 'total': 185},
             'vless': {'matched': 1, 'total': 185},
@@ -19605,7 +19609,8 @@ def test_service_route_ui_helpers():
     assert 'service-route-menu-item active' in html_text
     assert 'service-route-telegram-icon' in html_text
     assert 'service-route-youtube-icon' in html_text
-    assert 'Vless 2 — полностью 185/185; Vless 1 — частично 1/185' in html_text
+    assert 'Vless 2 — 185/185' in html_text
+    assert 'частично' not in html_text.lower()
     assert 'service-route-choice' not in html_text
     assert '/custom_check_delete' in html_text
     assert '<select' not in html_text

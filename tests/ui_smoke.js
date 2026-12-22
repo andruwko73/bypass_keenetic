@@ -1570,10 +1570,16 @@ async function runViewport(browser, modeConfig, viewportName, viewport, isMobile
     if (!sharedRouteTextFits) {
       throw new Error(`${name}: allowed shared route details overflow`);
     }
-    const serviceRouteText = await page.locator('[data-protocol-panel].active .service-route-tools').innerText();
-    for (const expected of ['185/185', '1/185', '79/79', '1/79']) {
-      if (!serviceRouteText.includes(expected)) {
-        throw new Error(`${name}: service route coverage omits ${expected}`);
+    // accounts.google.com is shared. It must not create a second assignment.
+    for (const [id, protocol, coverage] of [
+      ['youtube', 'vless2', 'Vless 2 — 185/185'],
+      ['chatgpt_services', 'vless', 'Vless 1 — 79/79'],
+    ]) {
+      const card = page.locator(`[data-protocol-panel].active [data-service-route-id="${id}"]`);
+      const label = await card.locator('.service-route-title small').innerText();
+      const selected = await card.locator('.service-route-menu-item.active').evaluateAll(nodes => nodes.map(node => node.value));
+      if (label.split(' · ')[0] !== `Маршрут: ${coverage}` || selected.length !== 1 || selected[0] !== protocol) {
+        throw new Error(`${name}: unexpected ${id} route or selection: ${label} / ${selected.join(',')}`);
       }
     }
     if (await page.locator('[data-protocol-panel] .route-profile-panel').count()) {

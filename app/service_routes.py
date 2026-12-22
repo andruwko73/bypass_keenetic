@@ -182,7 +182,10 @@ def _run_update(update_script):
         subprocess.run([update_script], check=False)
 
 
-def service_route_state(service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=None, service_entries=None):
+def service_route_state(
+    service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=None,
+    service_entries=None, shared_entries=None,
+):
     try:
         entries = set(service_entries) if service_entries is not None else set(_service_state_entries(service_key))
     except ValueError:
@@ -191,10 +194,19 @@ def service_route_state(service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=N
     routes = {}
     complete = []
     partial = []
+    specific = []
+    if shared_entries is None:
+        shared_entries = _shared_service_entry_set()
+    # Coverage includes shared dependencies. Only the entries that would
+    # move with this service are evidence of its actual list assignment.
+    own_entries = _removable_service_entries(entries, shared_entries)
     route_entries = route_entries if route_entries is not None else _read_all_routes(unblock_dir)
     for proto in ROUTE_ORDER:
         route = PROTOCOL_ROUTES[proto]
-        matched = len(entries & (route_entries.get(route) or set()))
+        matches = entries & (route_entries.get(route) or set())
+        matched = len(matches)
+        if not own_entries.isdisjoint(matches):
+            specific.append(proto)
         routes[proto] = {'matched': matched, 'total': total}
         if total and matched == total:
             complete.append(proto)
@@ -206,35 +218,35 @@ def service_route_state(service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=N
         'routes': routes,
         'complete_protocols': complete,
         'partial_protocols': partial,
-        'label': route_state_label(complete, partial),
+        'specific_protocols': specific,
+        'label': route_state_label(complete, partial, specific),
     }
 
 
-def route_state_label(complete, partial):
-    if complete:
-        return ' / '.join(protocol_label(proto) for proto in complete)
-    if partial:
-        return 'частично: ' + ' / '.join(protocol_label(proto) for proto in partial)
+def route_state_label(complete, partial, specific=None):
+    if specific is None:
+        return ' / '.join(protocol_label(proto) for proto in complete or partial) or 'не добавлен'
+    if specific:
+        prefix = 'частично: ' if len(specific) > 1 else ''
+        return prefix + ' / '.join(protocol_label(proto) for proto in specific)
+    if complete or partial:
+        return 'только общие адреса'
     return 'не добавлен'
 
 
 def service_route_summary(service_items, *, unblock_dir=UNBLOCK_DIR, route_entries=None):
     route_entries = route_entries if route_entries is not None else _read_all_routes(unblock_dir)
     summary = {}
-    service_entries_cache = {}
+    shared_entries = _shared_service_entry_set()
     for item in service_items or []:
         service_key = item.get('id') if isinstance(item, dict) else str(item or '')
         if not service_key:
             continue
-        try:
-            service_entries_cache[service_key] = set(_service_state_entries(service_key))
-        except ValueError:
-            service_entries_cache[service_key] = set()
         summary[service_key] = service_route_state(
             service_key,
             unblock_dir=unblock_dir,
             route_entries=route_entries,
-            service_entries=service_entries_cache[service_key],
+            shared_entries=shared_entries,
         )
     return summary
 

@@ -26,27 +26,32 @@ def _route_list_label(route):
     return pool_proto_label(proto)
 
 
+def _service_route_protocols(state):
+    # A compact snapshot from an older core has no ownership breakdown.
+    for field in ('specific_protocols', 'complete_protocols', 'partial_protocols'):
+        values = state.get(field)
+        if isinstance(values, list) and (values or field == 'specific_protocols'):
+            return values
+    return []
+
+
 def _service_route_display_label(state):
     state = state if isinstance(state, dict) else {}
     routes = state.get('routes') if isinstance(state.get('routes'), dict) else {}
     parts = []
-    for field, qualifier in (
-        ('complete_protocols', 'полностью'),
-        ('partial_protocols', 'частично'),
-    ):
-        protocols = state.get(field) if isinstance(state.get(field), list) else []
-        for proto in protocols:
-            route = routes.get(proto) if isinstance(routes.get(proto), dict) else {}
-            try:
-                matched = int(route.get('matched') or 0)
-                total = int(route.get('total') or state.get('total') or 0)
-            except (TypeError, ValueError):
-                matched = 0
-                total = 0
-            coverage = f' {matched}/{total}' if total > 0 else ''
-            parts.append(f'{pool_proto_label(proto)} — {qualifier}{coverage}')
+    protocols = _service_route_protocols(state)
+    for proto in protocols:
+        route = routes.get(proto) if isinstance(routes.get(proto), dict) else {}
+        try:
+            matched = int(route.get('matched') or 0)
+            total = int(route.get('total') or state.get('total') or 0)
+        except (TypeError, ValueError):
+            matched = total = 0
+        coverage = f' — {matched}/{total}' if total > 0 else ''
+        parts.append(f'{pool_proto_label(proto)}{coverage}')
     if parts:
-        return '; '.join(parts)
+        prefix = 'Частично · ' if 'specific_protocols' in state and len(protocols) > 1 else ''
+        return prefix + '; '.join(parts)
     return str(state.get('label') or 'не добавлен')
 
 
@@ -425,12 +430,8 @@ def web_service_route_tools_html(
             )
         else:
             service_icon = custom_check_icon_html(service, service_icon_html)
-        selected_protocol = ''
-        for field in ('complete_protocols', 'partial_protocols'):
-            values = state.get(field) if isinstance(state.get(field), list) else []
-            if values:
-                selected_protocol = values[0]
-                break
+        values = _service_route_protocols(state)
+        selected_protocol = values[0] if len(values) == 1 else ''
         add_check_input = ''
         is_custom_check = bool(service.get('is_custom_check'))
         check_is_active = service_id in active_check_ids
