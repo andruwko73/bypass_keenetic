@@ -1096,7 +1096,9 @@ done
 
 ipset create unblockhy2 hash:net -exist 2>/dev/null
 ipset create unblockhy2udp hash:net -exist 2>/dev/null
-for stale_port in 10840 10841; do
+# Older installers read the digit in localporthysteria2 as the target.
+# Only remove matching REDIRECT rules for our Hysteria2 set.
+for stale_port in 2 10840 10841; do
 	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
 		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" || break
 	done

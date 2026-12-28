@@ -27,18 +27,26 @@ repo_file_url() {
 }
 
 config_get() {
-  key="$1"
-  default_value="$2"
-
+  # Read only the right side of the assignment. Digits in option names
+  # (e.g. localporthysteria2) or comments are not port numbers.
   if [ -f "$BOT_CONFIG_PATH" ]; then
-    value=$(grep "^${key}[[:space:]]*=" "$BOT_CONFIG_PATH" 2>/dev/null | grep -Eo "[0-9]{1,5}" | head -n1)
+    value=$(awk -v key="$1" '
+      $0 ~ ("^" key "[[:space:]]*=") {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        if ($0 ~ /^"[0-9]+"$/ || $0 ~ /^\047[0-9]+\047$/)
+          $0 = substr($0, 2, length($0)-2)
+        if ($0 ~ /^[0-9]+$/ && length($0) <= 5 && $0+0 > 0 && $0+0 <= 65535)
+          printf "%d", $0+0
+        exit
+      }
+    ' "$BOT_CONFIG_PATH" 2>/dev/null)
     if [ -n "$value" ]; then
       printf '%s' "$value"
       return 0
     fi
   fi
-
-  printf '%s' "$default_value"
+  printf '%s' "$2"
 }
 
 detect_ipset_type() {

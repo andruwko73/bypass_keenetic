@@ -109,7 +109,18 @@ bypass_config_port() {
     default_port="$2"
     config_path="${BYPASS_BOT_CONFIG_PATH:-/opt/etc/bot/bot_config.py}"
     [ -f "$config_path" ] || config_path=/opt/etc/bot_config.py
-    value="$(grep "^${key}[[:space:]]*=" "$config_path" 2>/dev/null | grep -Eo '[0-9]{1,5}' | head -n1)"
+    # Rollback runs standalone. Match the installer even for names ending in 2.
+    value=$(awk -v key="$key" '
+      $0 ~ ("^" key "[[:space:]]*=") {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        sub(/[[:space:]]*(#.*)?$/, "")
+        if ($0 ~ /^"[0-9]+"$/ || $0 ~ /^\047[0-9]+\047$/)
+          $0 = substr($0, 2, length($0)-2)
+        if ($0 ~ /^[0-9]+$/ && length($0) <= 5 && $0+0 > 0 && $0+0 <= 65535)
+          printf "%d", $0+0
+        exit
+      }
+    ' "$config_path" 2>/dev/null) || value=""
     printf '%s\n' "${value:-$default_port}"
 }
 

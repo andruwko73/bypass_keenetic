@@ -320,3 +320,105 @@ done
         print(name, 'CPU seconds (control / optimized)',
               *(round(statistics.median(costs[i]), 4) for i in (0, 1)),
               'worker or apply counts', counts)
+
+
+def test_installer_port_digits_are_values_not_parts_of_option_names(tmp_path):
+    script = (APP.parent / 'script.sh').read_text(encoding='utf-8')
+    reader = script[script.index('config_get() {'):script.index('detect_ipset_type()')]
+    (tmp_path / 'config').write_bytes(b"""localporthysteria2 = '10840'  # service 2
+localporthysteria2_transparent = "21841" # UDP
+localporthysteria2_tproxy=11840
+localportvless = '10811'
+bad2 = 'no port 1234'
+range2 = 65536
+empty2 = '' # 54321
+numeric2 = 0
+browser_port = 8080
+""".replace(b'\n', b'\r\n'))
+    values = run(tmp_path, reader + """
+BOT_CONFIG_PATH=config
+for key in localporthysteria2 localporthysteria2_transparent localporthysteria2_tproxy localportvless bad2 range2 empty2 numeric2 browser_port missing2; do
+    config_get "$key" 4242
+    echo
+done
+BOT_CONFIG_PATH=absent
+config_get localporthysteria2 10840
+echo
+""")
+    assert values == ['10840', '21841', '11840', '10811', '4242', '4242', '4242',
+                      '4242', '8080', '4242', '10840']
+
+
+def test_installer_preserves_both_transparent_redirects(tmp_path):
+    script = (APP.parent / 'script.sh').read_text(encoding='utf-8')
+    reader = script[script.index('config_get() {'):script.index('detect_ipset_type()')]
+    setup = '\n'.join(line for line in script.splitlines()
+                      if line.startswith(('localporthysteria2=', 'localporthysteria2_transparent=')))
+    for target in ('/opt/etc/ndm/netfilter.d/100-redirect.sh', '$stage_dir/100-redirect.sh'):
+        edits = '\n'.join(line for line in script.splitlines()
+                          if 'sed -i "s/1084' in line and target in line)
+        assert setup and len(edits.splitlines()) == 2
+        (tmp_path / 'config').write_text("localporthysteria2='20840'\nlocalporthysteria2_transparent='20841'\n")
+        (tmp_path / 'redirect').write_bytes(HOOK.encode())
+        run(tmp_path, reader + 'BOT_CONFIG_PATH=config\n' + setup + '\n' +
+            edits.replace(target, './redirect') + '\n')
+        installed = (tmp_path / 'redirect').read_text(encoding='utf-8')
+        assert installed == HOOK.replace('10840', '20840').replace('10841', '20841')
+        assert installed.count('--to-ports 20841\n') == 2
+
+
+def test_guard_detects_active_socks_port_with_digits(tmp_path):
+    guard = (APP / 'update_runtime_guard.sh').read_text(encoding='utf-8')
+    reader = guard[guard.index('bypass_config_port()'):guard.index('bypass_socks_ready()')]
+    reader = reader.replace('/opt/etc/bot_proxy_mode', './mode')
+    (tmp_path / 'config').write_bytes(b"""localportvless2 = '20813' # VLESS 2
+localporthysteria2 = "20840"
+localportvless=10811
+localportvmess=70000
+localportsh_bot = 0
+localporttrojan_bot = '' # 2
+""".replace(b'\n', b'\r\n'))
+    assert run(tmp_path, reader + """
+BYPASS_BOT_CONFIG_PATH=config
+for mode in vless2 hysteria2 vless vmess shadowsocks trojan; do
+    echo "$mode" >mode
+    bypass_active_socks_port
+done
+: >config
+for mode in vless2 hysteria2; do
+    echo "$mode" >mode
+    bypass_active_socks_port
+done
+""") == ['20813', '20840', '10811', '10810', '10820', '10830', '10813', '10840']
+
+
+def test_cleanup_of_legacy_hysteria2_port_is_scoped(tmp_path):
+    fragment = HOOK[HOOK.index('ipset create unblockhy2 hash:net'):
+                    HOOK.index('remove_vless_priority_redirect_rules()')]
+    shell = """
+ipset() { :; }
+refresh_transparent_udp_quic_reject() { :; }
+iptables() {
+    case "$*" in
+        *"-C PREROUTING"*"--to-ports 2") test ! -e "gone-$7" ;;
+        *"-I PREROUTING"*) echo "$*" ;;
+        *) return 1 ;;
+    esac
+}
+delete_redirect_rule() {
+    echo "$*"
+    touch "gone-$7"
+}
+hysteria2_key_path=test
+"""
+    for mode, port in [('old', '10841'), ('custom', '20841')]:
+        where = tmp_path / mode
+        where.mkdir()
+        actual = run(where, shell + fragment.replace('10841', port))
+        expected = ['-t nat -D PREROUTING -w -p ' + proto +
+                    ' -m set --match-set unblockhy2 dst -j REDIRECT --to-ports 2'
+                    for proto in ['tcp', 'udp']]
+        expected += ['-I PREROUTING -w -t nat -p ' + proto +
+                     ' -m set --match-set unblockhy2 dst -j REDIRECT --to-ports ' + port
+                     for proto in ['tcp', 'udp']]
+        assert actual == expected
