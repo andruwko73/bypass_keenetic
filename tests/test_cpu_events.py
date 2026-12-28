@@ -651,6 +651,8 @@ echo finished
              for name in sets]
     rules.extend(f'-A PREROUTING -p tcp -m tcp --dport {p} -j RETURN' for p in (5230, 5229, 5228, 5223))
     header = '*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp -j RETURN\n'
-    for sample in (rules, rules[::-1], rules + rules[:1], rules[1:]):
+    header += '-A PREROUTING -d 192.0.2.1/32 -p udp -m udp --dport 53 -j RETURN\n'
+    shadow = '-A PREROUTING -d 192.0.2.1/32 ! -p udp -j RETURN'
+    for sample in (rules, rules[::-1], rules + rules[:1], rules[1:], [shadow] + rules):
         (tmp_path / 'snapshot').write_text(header + '\n'.join(sample) + '\nCOMMIT\n')
         assert (run(tmp_path, source) == ['finished']) == (sample == rules)

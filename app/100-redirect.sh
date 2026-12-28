@@ -1335,7 +1335,7 @@ mobile_push_redirect_candidates() (
 		$2 != "PREROUTING" { next }
 		/ --jump | --destination-port | --set / { exit 1 }
         # A strictly UDP-only rule cannot shadow a TCP destination.
-        /^-A PREROUTING -p udp / { next }
+        /^-A PREROUTING (-d [0-9.]+(\/[0-9]+)? )?-p udp / { next }
         {
             position++
             if (position <= 10 && $0 != expected[position]) dirty=1
