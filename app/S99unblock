@@ -935,10 +935,12 @@ run_service_runtime_dedupe() {
     [ -x "$python_bin" ] || python_bin="$(command -v python3 2>/dev/null || true)"
     [ -n "$python_bin" ] || return 1
     [ -f /opt/etc/bot/service_routes.py ] || return 1
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - <<'PY'
-from service_routes import cleanup_runtime_service_route_intersections
+    verified_dump="$RUNTIME_DEDUPE_LOCK_DIR/verified.save"
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" <<'PY'
+import sys
+from service_routes import verified_runtime_cleanup
 
-result = cleanup_runtime_service_route_intersections(strict=True)
+result, verified = verified_runtime_cleanup(sys.argv[2].split())
 deleted = int(result.get('deleted_members') or 0)
 failed = int(result.get('failed_members') or 0)
 if deleted or failed:
@@ -949,11 +951,30 @@ if deleted or failed:
     )
 if failed:
     raise SystemExit(1)
-# DNS can add the conflict again before the next tick. Do not acknowledge
-# the snapshot taken before the deletion.
 if deleted:
-    raise SystemExit(3)
+    if not verified:
+        raise SystemExit(3)
+    import os
+    with os.fdopen(os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+        stream.write(verified)
 PY
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$verified_dump" ]; then
+        # Hash the verified postimage only. A subsequent DNS edit must
+        # mismatch it on the next tick, not be swallowed by a new live read.
+        verified_signature=$(
+            ipset() { cat "$verified_dump"; }
+            runtime_dedupe_signature
+        ) || rc=3
+        if [ -n "$verified_signature" ] &&
+           [ "${verified_signature%;runtime_ipsets=*}" = "${dedupe_input%;runtime_ipsets=*}" ]; then
+            dedupe_input="$verified_signature"
+        else
+            rc=3
+        fi
+    fi
+    rm -f "$verified_dump"
+    return "$rc"
 }
 
 dedupe_lock_pid_is_active() {

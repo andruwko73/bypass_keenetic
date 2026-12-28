@@ -1316,7 +1316,15 @@ mobile_push_redirect_candidates() (
 	# Only use a complete NAT snapshot as a negative filter. Never execute
 	# arguments from iptables-save. The caller still checks every live match.
 	set -o pipefail 2>/dev/null || exit 1
-	iptables-save -t nat 2>/dev/null | awk '
+	iptables-save -t nat 2>/dev/null | awk -v target="${1:-}" '
+        BEGIN {
+            split("unblockhy2 unblocktroj unblockvless2 unblockvless unblockvmess unblocksh", sets, " ")
+            split("5230 5229 5228 5223", ports, " ")
+            for (i=1;i<=6;i++)
+                expected[i]="-A PREROUTING -p tcp -m set --match-set " sets[i] " dst -m tcp --dport 5222 -j REDIRECT --to-ports " target
+            for (i=1;i<=4;i++)
+                expected[i+6]="-A PREROUTING -p tcp -m tcp --dport " ports[i] " -j RETURN"
+        }
 		!NF || /^#/ { next }
 		/^\*nat$/ { if (opened || done) exit 1; opened=1; next }
 		/^COMMIT$/ { if (!opened) exit 1; done=1; opened=0; next }
@@ -1326,6 +1334,14 @@ mobile_push_redirect_candidates() (
 		$1 != "-A" || NF < 3 { exit 1 }
 		$2 != "PREROUTING" { next }
 		/ --jump | --destination-port | --set / { exit 1 }
+        # A strictly UDP-only rule cannot shadow a TCP destination.
+        /^-A PREROUTING -p udp / { next }
+        {
+            position++
+            if (position <= 10 && $0 != expected[position]) dirty=1
+            if (position > 10 && / --dport (522[2389]|5230) / &&
+                / -j (RETURN|REDIRECT)( |$)/) dirty=1
+        }
 		!/ -j REDIRECT( |$)/ { next }
 		{
 			name=""; dest=""; port=""
@@ -1339,7 +1355,10 @@ mobile_push_redirect_candidates() (
 			    port !~ /^[1-9][0-9]*$/ || ++count > 256) exit 1
 			printf "%s:%s:%s ", name, dest, port
 		}
-		END { if (!done || opened || !pre) exit 1 }
+		END {
+            if (!done || opened || !pre) exit 1
+            if (target ~ /^[1-9][0-9]*$/ && position >= 10 && !dirty) printf "ready"
+        }
 	'
 )
 
@@ -1352,7 +1371,8 @@ refresh_mobile_push_priority() {
 	target_port="$(telegram_call_target_port "$telegram_route")"
 	[ -n "$target_port" ] || target_port=10812
 	push_indexed=0
-	if push_index="$(mobile_push_redirect_candidates)"; then
+	if push_index="$(mobile_push_redirect_candidates "$target_port")"; then
+		case "$push_index" in *" ready") return 0 ;; esac
 		push_indexed=1
 	fi
 	for push_port in $(mobile_push_legacy_priority_ports); do

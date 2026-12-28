@@ -29,7 +29,7 @@ def _recent_active_success(
         last_ok = float(state.get('last_ok') or 0)
     except (TypeError, ValueError):
         last_ok = 0.0
-    if last_ok and now - last_ok <= ttl:
+    if last_ok and last_ok > float(state.get('last_fail') or 0) and 0 <= now - last_ok <= ttl:
         return True
     if not callable(load_current_keys) or not callable(hash_key):
         return False
@@ -49,7 +49,7 @@ def _recent_active_success(
         checked_ts = float(active_probe.get('ts') or 0)
     except (TypeError, ValueError):
         checked_ts = 0.0
-    return bool(active_probe.get('tg_ok') is True and checked_ts and now - checked_ts <= ttl)
+    return bool(active_probe.get('tg_ok') is True and checked_ts > float(state.get('last_fail') or 0) and 0 <= now - checked_ts <= ttl)
 
 
 def _active_key_for_mode(load_current_keys, proxy_mode):
@@ -113,6 +113,13 @@ def attempt_auto_failover(
     max_runtime_candidates=3,
     time_provider=time.time,
 ):
+    def decision(event, message):
+        state['event_code'] = event
+        try:
+            log(message)
+        finally:
+            state.pop('event_code', None)
+
     now = time_provider()
     force_recovery = bool(state.get('force_recovery'))
     failure_key_id = str(state.get('failure_key_id') or '')
@@ -133,7 +140,7 @@ def attempt_auto_failover(
     if (
         not force_recovery and
         state['last_attempt'] and
-        now - state['last_attempt'] < switch_cooldown_seconds
+        now - state['last_attempt'] < (min(30, switch_cooldown_seconds) if state.get('empty_attempt') else switch_cooldown_seconds)
     ):
         return False
 
@@ -212,7 +219,7 @@ def attempt_auto_failover(
             last_ok = float(state.get('last_ok') or 0)
         except (TypeError, ValueError):
             last_ok = 0.0
-        if last_ok and now - last_ok <= recent_ttl:
+        if last_ok and last_ok > float(state.get('last_fail') or 0) and 0 <= now - last_ok <= recent_ttl:
             state['last_fail'] = 0.0
             state['consecutive_failures'] = 0
             state['last_failure_message'] = ''
@@ -229,7 +236,8 @@ def attempt_auto_failover(
         if (
             active_probe.get('tg_ok') is True and
             checked_ts and
-            now - checked_ts <= recent_ttl
+            checked_ts > float(state.get('last_fail') or 0) and
+            0 <= now - checked_ts <= recent_ttl
         ):
             state['last_fail'] = 0.0
             state['consecutive_failures'] = 0
@@ -247,7 +255,7 @@ def attempt_auto_failover(
             last_ok = float(state.get('last_ok') or 0)
         except (TypeError, ValueError):
             last_ok = 0.0
-        if last_ok and now - last_ok <= ttl:
+        if last_ok and last_ok > float(state.get('last_fail') or 0) and 0 <= now - last_ok <= ttl:
             state['last_fail'] = 0.0
             state['consecutive_failures'] = 0
             state['last_failure_message'] = ''
@@ -265,7 +273,8 @@ def attempt_auto_failover(
         if (
             active_probe.get('tg_ok') is True and
             checked_ts and
-            now - checked_ts <= ttl
+            checked_ts > float(state.get('last_fail') or 0) and
+            0 <= now - checked_ts <= ttl
         ):
             state['last_fail'] = 0.0
             state['consecutive_failures'] = 0
@@ -300,7 +309,7 @@ def attempt_auto_failover(
             proxy_mode,
             _active_key_for_mode(load_current_keys, proxy_mode),
         )
-        log('Auto-failover: repeated Telegram API check for the active key succeeded; switch skipped.')
+        decision('skip', 'Auto-failover: repeated Telegram API check for the active key succeeded; switch skipped.')
         return False
     failure_message = confirm_message or failure_message
     state['last_failure_message'] = failure_message
@@ -309,7 +318,7 @@ def attempt_auto_failover(
     min_failures = max(1, int(min_consecutive_failures or 1))
     state['consecutive_failures'] = int(state.get('consecutive_failures') or 0) + 1
     if state['consecutive_failures'] < min_failures:
-        log(
+        decision('confirm_fail',
             f'Auto-failover: Telegram API failed confirmation '
             f'{state["consecutive_failures"]}/{min_failures}; '
             'current key is kept until failures repeat.'
@@ -352,7 +361,7 @@ def attempt_auto_failover(
                     state['consecutive_failures'] = 0
                     state['last_failure_message'] = ''
                     _clear_forced_recovery(state)
-                    log('Auto-failover: active proxy endpoint repair restored Telegram API; key switch skipped.')
+                    decision('skip', 'Auto-failover: active proxy endpoint repair restored Telegram API; key switch skipped.')
                     return False
                 failure_message = repair_message or failure_message
 
@@ -397,11 +406,15 @@ def attempt_auto_failover(
             now=now,
         )
 
+        state['available_candidates'] = len(candidates)
+        state['route'] = proxy_mode
         if not candidates:
+            state['last_attempt'] = time_provider()
+            state['empty_attempt'] = True
             if recent_failure_backoff_seconds:
-                log('Auto-failover: нет кандидатов вне окна недавних отказов; повторная проверка отложена.')
+                decision('skip', 'Auto-failover: нет кандидатов вне окна недавних отказов; повторная проверка отложена.')
             else:
-                log('Auto-failover: ключей в пулах нет, переключать не на что.')
+                decision('skip', 'Auto-failover: ключей в пулах нет, переключать не на что.')
             return False
 
         log(
@@ -421,7 +434,7 @@ def attempt_auto_failover(
 
             proto, key_value, tg_ok, yt_ok = candidate
             if callable(candidate_still_valid) and not candidate_still_valid(proto, key_value):
-                log('Auto-failover: маршрут или пул изменился; устаревшее переключение отменено.')
+                decision('skip', 'Auto-failover: маршрут или пул изменился; устаревшее переключение отменено.')
                 return False
             attempted_candidates += 1
             remaining_candidates = [
@@ -435,6 +448,7 @@ def attempt_auto_failover(
             ):
                 log('Auto-failover: transaction checkpoint could not be persisted; switch aborted.')
                 return False
+            state.pop('empty_attempt', None)
             try:
                 result = install_key_for_protocol(proto, key_value, verify=False)
             except Exception as exc:
@@ -530,14 +544,15 @@ def attempt_auto_failover(
                 record_key_probe(proto, key_value, tg_ok=True, yt_ok=yt_ok, verification_kind='runtime')
             except Exception as exc:
                 log(f'Auto-failover: committed; bookkeeping deferred ({type(exc).__name__}).')
-            log(
+            decision('switch',
                 f'Auto-failover: переключено на {proto}; Telegram API подтверждён через рабочий Xray. {result}'
             )
             return True
 
         if not attempted_candidates:
+            state['empty_attempt'] = True
             state['last_attempt'] = time_provider()
-            log('Auto-failover: нет кандидата с подтверждёнными сервисами маршрута; текущий ключ сохранён.')
+            decision('skip', 'Auto-failover: нет кандидата с подтверждёнными сервисами маршрута; текущий ключ сохранён.')
             return False
         if not restore_original_key():
             return False

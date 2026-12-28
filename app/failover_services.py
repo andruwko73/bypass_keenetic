@@ -104,9 +104,14 @@ def required_route_recovery(state, identity, *, check_active, select_candidate,
     evidence = check_active()
     verdict = evidence.get('verdict') if isinstance(evidence, dict) else evidence
     service = evidence.get('service', '') if isinstance(evidence, dict) else 'route'
+    if verdict is True:
+        state['last_ok'] = now
+    if verdict is False:
+        state['last_fail'] = now
     if verdict is not False:
         state['failures'] = 0
         state['failure_service'] = ''
+        state.pop('media_hold', None)
         return False
     if (state.get('failure_service') != service
             or now - state.get('first_failure_at', now) > 300):
@@ -114,10 +119,10 @@ def required_route_recovery(state, identity, *, check_active, select_candidate,
     state['failures'] += 1
     if state['failures'] < 3:
         return False
-    state['retry_at'] = state['cooldown_until'] = now + cooldown
     candidate = select_candidate()
     if not candidate or not still_valid(candidate):
         return False
+    state['retry_at'] = state['cooldown_until'] = now + cooldown
     apply_candidate(candidate)
     state['failures'] = 0
     return True
@@ -132,19 +137,29 @@ class RouteRecoveryGate:
     def __init__(self, cooldown=300):
         self.cooldown = max(300, cooldown)
         self._routes = {}
+        self._reserved = {}
         self._rejected = {}
         self._lock = threading.RLock()
 
     def deferred(self, proto, now, *, reserve=False):
         with self._lock:
-            if now < self._routes.get(proto, 0):
+            if now < self._routes.get(proto, 0) or now < self._reserved.get(proto, (0,))[0]:
                 return True
             if reserve:
-                self._routes[proto] = now + self.cooldown
+                self._reserved[proto] = (now + self.cooldown, threading.get_ident())
             return False
+
+    def release(self, proto, now):
+        """Release only this worker's reservation, never another route's commit."""
+        with self._lock:
+            entry = self._reserved.get(proto)
+            if entry and entry[1] == threading.get_ident():
+                self._reserved.pop(proto)
+                self._routes[proto] = max(self._routes.get(proto, 0), now + 30)
 
     def committed(self, proto, now):
         with self._lock:
+            self._reserved.pop(proto, None)
             self._routes[proto] = now + self.cooldown
 
     def reject(self, proto, key_id, now):
@@ -168,6 +183,33 @@ def load_contracts(checks, *, telegram_proto='', youtube_proto='', unblock_dir='
         except FileNotFoundError:
             routes[proto] = []
     return build_contracts(checks, routes, telegram_proto=telegram_proto, youtube_proto=youtube_proto)
+
+
+def candidate_priority(entry, contract, now):
+    """Rank only fresh evidence for services actually assigned to this route."""
+    def fresh(stamp):
+        try:
+            return 0 <= now - float(stamp or 0) < 3600 and float(stamp or 0) > 0
+        except (ValueError, TypeError):
+            return False
+
+    results = []
+    for name, field in (('telegram', 'tg'), ('youtube', 'yt')):
+        if contract.get(name):
+            stamp = entry.get(field + '_ts') or entry.get('ts')
+            results.append(entry.get(field + '_ok') if fresh(stamp) else None)
+    for check in contract.get('custom', []):
+        cid = check['id']
+        stamp = (entry.get('custom_times') or {}).get(cid)
+        sig = (entry.get('custom_signatures') or {}).get(cid)
+        if not sig and entry.get('custom_sig') == contract.get('legacy_signature'):
+            sig = (contract.get('legacy_checks') or {}).get(cid)
+            stamp = entry.get('custom_ts')
+        results.append((entry.get('custom') or {}).get(cid)
+                       if sig == check_signature(check) and fresh(stamp) else None)
+    if any(v is False for v in results):
+        return 2
+    return 0 if results and all(v is True for v in results) else 1
 
 
 def recent_failure(entry, contract, *, now=None):

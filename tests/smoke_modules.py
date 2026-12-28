@@ -6205,7 +6205,9 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'cleanup_orphan_schedulers' in s99unblock
     assert 'stop_scheduler_pid "$pid"' in s99unblock
     assert 'run_service_runtime_dedupe()' in s99unblock
-    assert 'cleanup_runtime_service_route_intersections' in s99unblock
+    assert 'verified_runtime_cleanup(sys.argv[2].split())' in s99unblock
+    assert 'if not verified:' in s99unblock
+    assert 'dedupe_input="$verified_signature"' in s99unblock
     assert 'run_service_runtime_dedupe' in s99unblock
     assert 'VLESS_PRIORITY_DOMAINS="${VLESS_PRIORITY_DOMAINS:-remotedesktop.google.com' in s99unblock
     assert 'ROUTE_IPSET_SIGNATURE_SETS="${ROUTE_IPSET_SIGNATURE_SETS:-unblocksh unblockshudp unblocksh6' in s99unblock
@@ -6989,7 +6991,8 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert "ignore_status_refresh=(task_name == 'status refresh' or allow_status_refresh)" in source
     assert 'ignore_bot_rss=emergency' in source
     assert 'bypass_backoff=emergency' in source
-    assert "max_cpu_percent=0 if reason == 'hard failure' else None" in source
+    assert "max_cpu_percent=0 if emergency else None" in source
+    assert "emergency = reason in ('hard failure', 'pending failure', 'Telegram polling stopped')" in source
     assert "name='post-apply-key-check'" in post_apply_source
     assert "name='applied-key-probe-waiter'" not in source
     assert "verification_kind = 'runtime' if scope == 'applied' else 'screening'" in source

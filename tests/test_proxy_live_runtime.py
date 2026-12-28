@@ -433,7 +433,7 @@ def test_cold_manual_rejects_runtime_change_during_validation(setup, monkeypatch
     assert not runtime.pending_path.exists()
 
 
-@pytest.mark.parametrize('failure', [None, 'local_start', 'write', 'lost_commit_reply'])
+@pytest.mark.parametrize('failure', [None, 'local_start', 'write', 'lost_commit_reply', 'permanent_probe'])
 def test_explicit_cold_manual_checks_local_start_and_restores_files(setup, monkeypatch, failure):
     runtime, current, identity = setup
     desired = deepcopy(current)
@@ -466,10 +466,10 @@ def test_explicit_cold_manual_checks_local_start_and_restores_files(setup, monke
         monkeypatch.setattr(runtime.bundle, '_clear', clear)
     ticket = runtime.coordinator.request_manual()
     with runtime.coordinator.transaction(ticket, manual=True):
-        if failure in ('local_start', 'write'):
+        if failure in ('local_start', 'write', 'permanent_probe'):
             with pytest.raises(LiveApplyError, match='restored'):
                 runtime.apply_cold_manual('vless', 'cold-key', current=current, desired=desired,
-                                          ticket=ticket, restart=restart)
+                                          ticket=ticket, restart=restart, verify=lambda: failure != 'permanent_probe')
             assert runtime.config_path.read_bytes() == before
             assert runtime.key_paths['vless'].read_text() == 'old-key\n'
             assert runtime.confirms_config(current)
@@ -479,4 +479,4 @@ def test_explicit_cold_manual_checks_local_start_and_restores_files(setup, monke
             assert runtime.key_paths['vless'].read_text() == 'cold-key\n'
             assert runtime.confirms_config(desired)
     assert not runtime.pending_path.exists() and not runtime.bundle.pending()
-    assert restarts == ([] if failure == 'write' else ['cold-key', 'old-key'] if failure == 'local_start' else ['cold-key'])
+    assert restarts == ([] if failure == 'write' else ['cold-key', 'old-key'] if failure in ('local_start', 'permanent_probe') else ['cold-key'])

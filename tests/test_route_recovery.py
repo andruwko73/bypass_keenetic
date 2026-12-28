@@ -229,3 +229,87 @@ def test_six_assigned_routes_finish_confirmation_without_starvation():
     for proto in PROTOCOLS:
         times=[t for p,t in checked if p==proto]
         assert len(times)==3 and times[-1]-times[0]<=300
+
+
+def test_route_assignments_for_every_combination():
+    import itertools
+    check = {'id': 'chatgpt_services', 'url': 'https://chat.example.invalid'}
+    for tg, yt, chat in itertools.product(PROTOCOLS, repeat=3):
+        contracts = policy.build_contracts([check], {chat: ['chat.example.invalid']},
+                                           telegram_proto=tg, youtube_proto=yt)
+        for proto in PROTOCOLS:
+            assert contracts[proto]['telegram'] == (proto == tg)
+            assert contracts[proto]['youtube'] == (proto == yt)
+            assert bool(contracts[proto]['custom']) == (proto == chat)
+
+
+def test_fresh_route_success_precedes_unknown_and_stale_success():
+    check = {'id': 'chatgpt_services', 'url': 'https://chat.example.invalid'}
+    contract = policy.build_contracts([check], {'vless2': ['chat.example.invalid']},
+                                      youtube_proto='vless2')['vless2']
+    good = dict(yt_ok=True, ts=9000, custom={'chatgpt_services': True},
+                custom_times={'chatgpt_services': 9000},
+                custom_signatures={'chatgpt_services': policy.check_signature(contract['custom'][0])})
+    assert policy.candidate_priority(good, contract, 9010) == 0
+    assert policy.candidate_priority(dict(good, custom_signatures={}), contract, 9010) == 1
+    assert policy.candidate_priority(good, contract, 15000) == 1
+    assert policy.candidate_priority(dict(good, yt_ok=False), contract, 9010) == 2
+
+
+def test_no_candidate_is_not_a_commit():
+    gate = policy.RouteRecoveryGate()
+    assert not gate.deferred('vless', 100, reserve=True)
+    gate.release('vless', 120)
+    assert gate.deferred('vless', 121) and not gate.deferred('vless', 151)
+    gate.committed('vless', 160)
+    gate.release('vless', 161)
+    assert gate.deferred('vless', 450)
+
+
+@pytest.mark.parametrize('service', ('telegram', 'youtube', 'route'))
+@pytest.mark.parametrize('case', ('confirmed', 'recovered', 'unknown', 'candidate_failed', 'other_failure'))
+def test_explicit_recovery_only_for_current_verified_failure(service, case):
+    from proxy_apply_result import AutomaticApplyBlocked
+    calls = []
+    contract = {'custom': [{'id': 'chatgpt_services'}], 'youtube': True, 'telegram': True}
+    failure = 'chatgpt_services' if service == 'route' else service
+    def evidence(proto, key, *a, **kw):
+        if key == 'new':
+            return True
+        return {'verdict': {'unknown': None, 'recovered': True}.get(case, False),
+                'service': 'unrelated' if case == 'other_failure' else failure}
+    def apply(proto, key, **kw):
+        assert proto == 'vless2' and key == 'new' and kw['verify']()
+        calls.append(proto)
+    env = dict(proxy_live_backend=SimpleNamespace(require_confirmed=lambda *a: None, apply_cold_manual=apply),
+               _post_apply_current_matches=lambda p, k: k == 'old',
+               proxy_apply_control=SimpleNamespace(active_ticket=lambda: 12, require_current=lambda ticket: None),
+               _logical_proxy_config=lambda *a: {}, _failover_candidate_still_valid=lambda *a: True,
+               _failover_service_contracts={(service, 'vless2'): contract},
+               _load_current_keys=lambda: {'vless2': 'old'}, _hash_key=str, time=SimpleNamespace(time=lambda: 10),
+               _route_recovery_gate=policy.RouteRecoveryGate(), _check_required_route=evidence,
+               _live_key_precheck=lambda *a: case != 'candidate_failed',
+               _update_maintenance_active=lambda: False, _write_runtime_log=lambda *a: None,
+               _restart_cold_key_runtime=lambda *a: True)
+    run = bot_function('_restart_for_verified_recovery', env)
+    if case == 'confirmed':
+        run('vless2', 'new', (service, 'old'))
+        assert calls == ['vless2']
+    else:
+        with pytest.raises(AutomaticApplyBlocked):
+            run('vless2', 'new', (service, 'old'))
+        assert not calls
+
+
+def test_recovery_status_does_not_probe_or_expose_internal_data():
+    import time
+    state = dict(route='vless2', consecutive_failures=2, last_fail=time.time(),
+                 last_failure_message='private diagnostic', empty_attempt=True, last_attempt=time.time())
+    backend = SimpleNamespace(hot_enabled=True)
+    describe = bot_function('_route_recovery_status', dict(
+        time=time, auto_failover_state=state, youtube_failover_states={},
+        _chatgpt_failover_states={}, proxy_live_backend=backend))
+    text = describe()
+    assert 'горячая' in text and 'VLESS 2' in text and 'повтор' in text and 'private' not in text
+    backend.hot_enabled = False
+    assert 'с перезапуском' in describe()

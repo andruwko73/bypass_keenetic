@@ -1590,7 +1590,67 @@ def _set_active_key(proto, key):
         _key_pool_store().save_key_pools(KEY_POOLS_PATH, pools)
 
 
-def _install_key_for_protocol(proto, key_value, verify=True, *, require_health=True, automatic=True):
+def _restart_for_verified_recovery(proto, key, recovery):
+    """Only a confirmed service outage may authorize one common restart."""
+    from proxy_apply_result import AutomaticApplyBlocked
+    backend = proxy_live_backend
+    service, original = recovery
+    if backend is None or not original or not _post_apply_current_matches(proto, original):
+        raise AutomaticApplyBlocked('Исходное состояние Xray не подтверждено.')
+    ticket = proxy_apply_control.active_ticket()
+    proxy_apply_control.require_current(ticket)
+    current = _logical_proxy_config()
+    desired = _logical_proxy_config({proto: key})
+    backend.require_confirmed(current)
+    check = None
+    if service == 'restore':
+        if original == key:
+            return 'Уже используется прежний ключ.'
+        if not original:
+            raise AutomaticApplyBlocked('Возврат отменён после изменения активного ключа.')
+    else:
+        if service not in ('telegram', 'youtube', 'route') or not _failover_candidate_still_valid(proto, key, service):
+            raise AutomaticApplyBlocked('Изменился маршрут или проверенный резерв.')
+        contract = _failover_service_contracts[(service, proto)]
+        if service == 'route':
+            if not any(c['id'] == 'chatgpt_services' for c in contract['custom']):
+                raise AutomaticApplyBlocked('Проверка ChatGPT выключена.')
+        elif not contract.get(service):
+            raise AutomaticApplyBlocked('Сервис назначен другому маршруту.')
+        if key in _load_current_keys().values() or not _route_recovery_gate.eligible(proto, _hash_key(key), time.time()):
+            raise AutomaticApplyBlocked('Ключ занят или недавно отклонён.')
+        # The same network works via the temporary candidate. A WAN outage,
+        # unknown result or recovery of the current key does not authorize a restart.
+        evidence = _check_required_route(proto, original, contract, record=False, detailed=True)
+        if not isinstance(evidence, dict) or evidence.get('verdict') is not False:
+            raise AutomaticApplyBlocked('Повторная проверка не подтвердила отказ.')
+        failed = evidence.get('service')
+        if failed not in (('telegram', 'youtube', 'chatgpt_services') if service == 'route' else (service,)):
+            raise AutomaticApplyBlocked('Причина отказа изменилась.')
+        if not _live_key_precheck(proto, key) or not _failover_candidate_still_valid(proto, key, service):
+            raise AutomaticApplyBlocked('Не подтверждены обязательные сервисы резервного ключа.')
+        if not _post_apply_current_matches(proto, original) or _update_maintenance_active():
+            raise AutomaticApplyBlocked('Условия применения изменились.')
+        def check():
+            # Run an independent permanent probe. The normal scheduler is
+            # still muted during our own common restart.
+            return (_check_required_route(proto, key, contract, record=False) is True
+                    and _failover_candidate_still_valid(proto, key, service))
+    proxy_apply_control.require_current(ticket)
+    _write_runtime_log(f'Automatic recovery: protocol={proto} service={service} mode=restart')
+    try:
+        backend.apply_cold_manual(proto, key, current=current, desired=desired, ticket=ticket,
+                                  restart=_restart_cold_key_runtime, verify=check)
+    except Exception as exc:
+        _write_runtime_log('Automatic restart failed: ' + type(exc).__name__)
+        raise AutomaticApplyBlocked('Применение остановлено. Проверьте состояние Xray и журнал возврата.') from None
+    globals()['proxy_live_prepared_config'] = desired
+    globals()['_key_apply_maintenance_until'] = 0.0
+    _route_recovery_gate.committed(proto, time.time())
+    return 'Ключ применён с контролируемым перезапуском Xray.'
+
+
+def _install_key_for_protocol(proto, key_value, verify=True, *, require_health=True, automatic=True, recovery=None):
     from proxy_apply_result import AutomaticApplyBlocked, requires_common_restart
     started_at = time.time()
     try:
@@ -1598,7 +1658,14 @@ def _install_key_for_protocol(proto, key_value, verify=True, *, require_health=T
         if callable(live_apply):
             live_result = live_apply(proto, key_value, require_health=require_health, automatic=automatic)
             if not requires_common_restart(live_result):
+                if automatic and recovery and '_chatgpt_failover_guard' in globals():
+                    _chatgpt_failover_guard.applied = (proto, _hash_key(key_value), 'hot')
                 return live_result
+        if automatic and recovery is not None:
+            result = _restart_for_verified_recovery(proto, key_value, recovery)
+            if '_chatgpt_failover_guard' in globals():
+                _chatgpt_failover_guard.applied = (proto, _hash_key(key_value), 'restart')
+            return result
         if automatic:
             raise AutomaticApplyBlocked('Автоматическая смена отложена: для этого транспорта нужен общий перезапуск Xray. '
                                         'Текущий маршрут сохранён; ключ можно применить вручную.')
@@ -1612,16 +1679,28 @@ def _install_key_for_protocol(proto, key_value, verify=True, *, require_health=T
         _write_runtime_log(f'Key apply: protocol={proto} verify={int(bool(verify))} duration_ms={duration_ms}')
 
 
-def _automatic_hot_candidates(candidates):
+def _automatic_hot_candidates(candidates, *, allow_restart=True):
     from proxy_apply_result import ApplyRequirement
     backend = globals().get('proxy_live_backend')
     if backend is None:
         return []
+    now = time.time()
+    active = set(_load_current_keys().values()) if '_load_current_keys' in globals() else set()
+    free = [(p, k) for p, k in candidates
+            if k not in active and _route_recovery_gate.eligible(p, _hash_key(k), now)]
+    # Classify only the ranked, bounded batch below, not an entire subscription.
+    if allow_restart:
+        return free
     current = _logical_proxy_config()
-    return [(proto, key) for proto, key in candidates
-            if _route_recovery_gate.eligible(proto, _hash_key(key), time.time())
-            and backend.apply_requirement(proto, current=current, desired=_logical_proxy_config({proto: key}))
-            is not ApplyRequirement.COMMON_CORE_RESTART]
+    hot = []
+    for proto, key in free:
+        try:
+            requirement = backend.apply_requirement(proto, current=current, desired=_logical_proxy_config({proto: key}))
+        except (ValueError, TypeError, KeyError):
+            continue
+        if requirement is not ApplyRequirement.COMMON_CORE_RESTART:
+            hot.append((proto, key))
+    return hot
 
 
 def _active_key_endpoint_healthy(proto, key):
@@ -1687,6 +1766,41 @@ def _apply_manual_key_safely(
     return result
 
 
+def _route_recovery_status():
+    """Only fixed labels, counters and local times. No network or file reads."""
+    backend = globals().get('proxy_live_backend')
+    mode = ('горячая для совместимых ключей' if getattr(backend, 'hot_enabled', False)
+            else 'с перезапуском Xray' if backend else 'состояние Xray не подтверждено')
+    lines = ['Автосмена: ' + mode]
+    now = time.time()
+    labels = {'vless': 'VLESS 1', 'vless2': 'VLESS 2', 'vmess': 'VMess',
+              'shadowsocks': 'Shadowsocks', 'trojan': 'Trojan', 'hysteria2': 'Hysteria2'}
+    rows = [('Telegram', auto_failover_state.get('route', ''), auto_failover_state)]
+    rows += [('YouTube', p, s) for p, s in youtube_failover_states.copy().items()]
+    rows += [('ChatGPT', p, s) for p, s in _chatgpt_failover_states.copy().items()]
+    for name, proto, state in rows:
+        data = state.copy()
+        count = data.get('consecutive_failures', data.get('failures', 0))
+        events = []
+        for field, label in (('last_ok', 'успех'), ('last_fail', 'сбой')):
+            stamp = data.get(field, 0)
+            if stamp and 0 <= now - stamp < 86400:
+                events.append(label + ' ' + time.strftime('%H:%M:%S', time.localtime(stamp)))
+        if data.get('in_progress'):
+            events.append('проверяем резерв')
+        elif count:
+            events.append('проверяем связь (' + str(int(count)) + ')')
+            retry = max(data.get('retry_at') or 0, data.get('retry_not_before') or 0)
+            if data.get('empty_attempt'):
+                retry = max(retry, (data.get('last_attempt') or 0) + 30)
+                events.append('резерв не подтверждён')
+            if retry > now:
+                events.append('повтор после ' + time.strftime('%H:%M:%S', time.localtime(retry)))
+        if events and proto in labels:
+            lines.append(name + ' · ' + labels[proto] + ' · ' + ', '.join(events))
+    return ' · '.join(lines)
+
+
 def _auto_failover_event_details(extra=None):
     now = time.time()
     try:
@@ -1707,7 +1821,10 @@ def _auto_failover_event_details(extra=None):
         'failure_threshold': AUTO_FAILOVER_CONSECUTIVE_FAILURES,
         'last_ok_age_s': int(now - last_ok) if last_ok else '',
         'last_fail_age_s': int(now - last_fail) if last_fail else '',
-        'cooldown_left_s': int(max(0, AUTO_FAILOVER_SWITCH_COOLDOWN_SECONDS - (now - last_attempt))) if last_attempt else 0,
+        'available_candidates': auto_failover_state.get('available_candidates', 0),
+        'cooldown_left_s': int(max(0, (min(30, AUTO_FAILOVER_SWITCH_COOLDOWN_SECONDS)
+            if auto_failover_state.get('empty_attempt') else AUTO_FAILOVER_SWITCH_COOLDOWN_SECONDS)
+            - (now - last_attempt))) if last_attempt else 0,
     }
     if isinstance(extra, dict):
         details.update(extra)
@@ -1717,21 +1834,15 @@ def _auto_failover_event_details(extra=None):
 def _auto_failover_log(message):
     _write_runtime_log(message)
     text = str(message or '')
-    lower_text = text.lower()
-    level = 'warn' if any(marker in lower_text for marker in ('failed confirmation', 'failed', 'error')) else 'info'
-    action = 'auto_failover'
-    if 'failed confirmation' in lower_text:
-        action = 'auto_failover_confirm_fail'
-    elif 'switch skipped' in lower_text or 'пропущ' in lower_text:
-        action = 'auto_failover_skip'
-    elif 'switched' in lower_text or 'переключ' in lower_text:
-        action = 'auto_failover_switch'
+    code = auto_failover_state.get('event_code')
+    action = {'confirm_fail': 'auto_failover_confirm_fail', 'skip': 'auto_failover_skip',
+              'switch': 'auto_failover_switch'}.get(code, 'auto_failover')
     _record_event(
         action,
         text,
-        level=level,
+        level='warn' if code == 'confirm_fail' else 'info',
         source='watchdog',
-        protocol=proxy_mode,
+        protocol=auto_failover_state.get('route') or proxy_mode,
         service='telegram',
         details=_auto_failover_event_details(),
     )
@@ -1905,8 +2016,13 @@ def _failover_service_log(message, service, proto=''):
 
 def _current_failover_service_contracts():
     from failover_services import load_contracts
-    return load_contracts(_load_custom_checks(), telegram_proto=_telegram_route_protocol(),
-                          youtube_proto=_youtube_route_protocol())
+    contracts = load_contracts(_load_custom_checks(), telegram_proto=_telegram_route_protocol(),
+                               youtube_proto=_youtube_route_protocol())
+    if _app_mode_telegram_enabled() and proxy_mode in contracts and not contracts[proxy_mode]['telegram']:
+        contracts[proxy_mode]['telegram'] = True
+        for contract in contracts.values():
+            contract['revision'] += '.' + proxy_mode
+    return contracts
 
 
 def _check_required_route(proto, key, contract, *, record=True, detailed=False, measure=None):
@@ -2014,7 +2130,8 @@ def _attempt_chatgpt_route_failover():
                 if proto in YOUTUBE_STREAM_GUARD_PROTOCOLS and _youtube_stream_guard_active(
                         proto, reason='ChatGPT / Codex auto-failover', log=True,
                         hold_seconds=YOUTUBE_STREAM_GUARD_FAILOVER_HOLD_SECONDS,
-                        require_downlink=True):
+                        require_downlink=True) and not state.get('media_hold'):
+                    state['media_hold'] = True
                     return None
                 candidates = _key_pool_store().failover_candidates(
                     _load_key_pools(), proto, key, protocols=(proto,),
@@ -2026,7 +2143,7 @@ def _attempt_chatgpt_route_failover():
             def apply(candidate):
                 _chatgpt_failover_guard.expected = (proto, candidate[1], contract['revision'])
                 try:
-                    _install_key_for_protocol(proto, candidate[1], automatic=True, require_health=True)
+                    _install_key_for_protocol(proto, candidate[1], automatic=True, require_health=True, recovery=('route', key))
                 finally:
                     _chatgpt_failover_guard.expected = None
                 # The committed route owns its cooldown even if bookkeeping fails.
@@ -2053,13 +2170,17 @@ def _attempt_chatgpt_route_failover():
         return False
     finally:
         if held:
+            if 'proto' in locals() and hasattr(_route_recovery_gate, 'release'):
+                _route_recovery_gate.release(proto, time.time())
             pool_apply_lock.release()
 
 
 def _run_chatgpt_failover_cycle():
     if not _app_mode_pool_enabled() or int(_mem_available_kb_light() or 0) < 65536:
         return False
+    pending = any(item.get('failures', 0) >= 2 for item in _chatgpt_failover_states.values())
     if not _background_task_allowed('ChatGPT / Codex auto-failover',
+                                    max_cpu_percent=0 if pending else None,
                                     ignore_bot_rss=True, max_program_rss_kb=0):
         return False
     ran = False
@@ -2132,17 +2253,13 @@ def _attempt_auto_failover():
             return False
 
         if proxy_mode != telegram_route_proto:
-            _auto_failover_log(
-                f'Auto-failover: restoring Telegram route protocol {telegram_route_proto} '
-                f'instead of current mode {proxy_mode}.'
-            )
-            ok, error = update_proxy(telegram_route_proto)
-            if not ok:
-                _auto_failover_log(
-                    f'Auto-failover: cannot restore Telegram route protocol {telegram_route_proto}: {error}'
-                )
+            # Polling only observes the bot's proxy, not a separately routed client.
+            if proxy_mode not in POOL_PROTOCOL_ORDER or _automatic_route_recovery_deferred(proxy_mode):
                 return False
+            telegram_route_proto = proxy_mode
 
+        auto_failover_state['route'] = telegram_route_proto
+        original_key = _load_current_keys().get(telegram_route_proto)
         service_deadline = time.time() + 120
         recovery_reserved = False
         def select_service_candidate(candidates, service='telegram'):
@@ -2156,13 +2273,30 @@ def _attempt_auto_failover():
             recovery_reserved = True
             candidates = _automatic_hot_candidates(candidates)
             if not candidates:
-                auto_failover_state['deferred_reason'] = 'Для смены транспорта нужен общий перезапуск Xray; примените ключ вручную.'
+                auto_failover_state['deferred_reason'] = 'Нет доступного способа применения или свободных резервных ключей.'
                 return None
             remaining = service_deadline - time.time() - 20
             if remaining < 1:
                 return None
-            return _find_pool_failover_candidate(candidates, service=service,
+            found = _find_pool_failover_candidate(candidates, service=service,
                                                   timeout_seconds=min(60, remaining))
+            contract = _failover_service_contracts.get((service, telegram_route_proto), {})
+            remaining = service_deadline - time.time() - 20
+            if (found or remaining < 10 or not contract.get('telegram') or
+                    not (contract.get('custom') or contract.get('youtube')) or
+                    not auto_failover_state.get('hard_failure')):
+                return found
+            # Scope the last resort to this incident and this key only.
+            limited = dict(contract, custom=[], youtube=False)
+            found = _find_pool_failover_candidate_in_process(
+                candidates[:4], service='telegram', service_contracts={telegram_route_proto: limited},
+                timeout_seconds=min(30, remaining))
+            if found and found[2] is True:
+                _chatgpt_failover_guard.telegram_only = (telegram_route_proto, found[1], contract['revision'])
+                _failover_service_contracts[(service, telegram_route_proto)] = limited
+                _auto_failover_log('Auto-failover: резерв проверен только для Telegram. Остальные сервисы требуют проверки.')
+                return found
+            return None
         switched = _auto_failover_runtime().attempt_auto_failover(
             state=auto_failover_state,
             pool_probe_locked=lambda: bool(pool_probe_lock.locked()),
@@ -2173,9 +2307,11 @@ def _attempt_auto_failover():
             load_key_pools=_load_key_pools,
             failover_candidates=_key_pool_store().failover_candidates,
             find_pool_failover_candidate=select_service_candidate,
-            install_key_for_protocol=_install_key_for_protocol,
+            install_key_for_protocol=lambda proto, key, verify=False: _install_key_for_protocol(
+                proto, key, verify=verify, recovery=('telegram', original_key)),
             restore_key_for_protocol=lambda proto, key, verify=False: _install_key_for_protocol(
-                proto, key, verify=verify, require_health=False, automatic=True),
+                proto, key, verify=verify, require_health=False, automatic=True,
+                recovery=('restore', _load_current_keys().get(proto))),
             update_proxy=update_proxy,
             set_active_key=_set_active_key,
             record_key_probe=_record_key_probe,
@@ -2209,6 +2345,8 @@ def _attempt_auto_failover():
         return switched
     finally:
         if apply_acquired:
+            _chatgpt_failover_guard.telegram_only = None
+            _route_recovery_gate.release(telegram_route_proto, time.time())
             pool_apply_lock.release()
         if pause_generation:
             started, _queued = _resume_cancelled_pool_probe(
@@ -2598,7 +2736,8 @@ def _restore_youtube_key_after_failed_failover(proto, original_key, expected_cur
             return bool(original_key and current_key == original_key)
         _update_youtube_failover_transaction('restore_started')
         try:
-            _install_key_for_protocol(proto, original_key, verify=False, require_health=False, automatic=True)
+            _install_key_for_protocol(proto, original_key, verify=False, require_health=False,
+                                      automatic=True, recovery=('restore', current_key))
             restored_key = (_load_current_keys().get(proto) or '').strip()
             if restored_key != original_key:
                 raise RuntimeError('исходный ключ не подтверждён после восстановления')
@@ -2812,8 +2951,6 @@ def _recover_current_youtube_route_after_hard_failure(route_proto, active_key, m
             else:
                 _write_runtime_log(f'YouTube recovery: endpoint repair did not restore current key: {confirm_message}')
 
-    if not recovered and hard_proxy_failure and not deadline:
-        recovered = _restart_core_proxy_and_recheck_youtube(route_proto, active_key, message)
 
     if recovered:
         state = _youtube_failover_state(route_proto)
@@ -3048,7 +3185,8 @@ def _recover_interrupted_telegram_failover_transaction():
         current_key = str(_load_current_keys().get(proto) or '').strip()
         if current_key != original_key:
             _update_telegram_failover_transaction('restore_started')
-            _install_key_for_protocol(proto, original_key, verify=False, require_health=False, automatic=True)
+            _install_key_for_protocol(proto, original_key, verify=False, require_health=False,
+                                      automatic=True, recovery=('restore', current_key))
             update_result = update_proxy(proto)
             if isinstance(update_result, tuple) and update_result and update_result[0] is False:
                 raise RuntimeError(str(update_result[1] or 'failed to restore Telegram route'))
@@ -3110,8 +3248,6 @@ def _switch_youtube_to_verified_candidate(
         state['deferred_reason'] = 'измерение качества отложено из-за доступной памяти'
         return False
 
-    if _automatic_route_recovery_deferred(route_proto, reserve=True):
-        return False
     pools = _load_key_pools()
     probe_cache = _load_key_probe_cache()
     candidates = _key_pool_store().failover_candidates(
@@ -3135,11 +3271,11 @@ def _switch_youtube_to_verified_candidate(
     ]
     capability_filter = globals().get('_automatic_hot_candidates')
     if candidates and callable(capability_filter):
-        candidates = capability_filter(candidates)
+        candidates = capability_filter(candidates, allow_restart=trigger == 'failed')
         if not candidates:
-            state['deferred_reason'] = 'Для смены текущего или нового транспорта нужен общий перезапуск Xray; примените ключ вручную.'
+            state['deferred_reason'] = 'Сейчас нет доступных резервных ключей для этого режима.'
             state['phase'] = 'waiting_retry'
-            state['retry_not_before'] = time.time() + YOUTUBE_ROUTE_FAILOVER_SWITCH_COOLDOWN_SECONDS
+            state['retry_not_before'] = time.time() + 30
             return False
     candidates = _youtube_failover_policy().prioritize_candidates(
         candidates,
@@ -3155,6 +3291,8 @@ def _switch_youtube_to_verified_candidate(
         _write_runtime_log(f'YouTube failover: no {_pool_proto_label(route_proto)} pool candidates are available.')
         return False
 
+    if _automatic_route_recovery_deferred(route_proto, reserve=True):
+        return False
     state['in_progress'] = True
     state['last_trigger'] = trigger
     state['deferred_reason'] = ''
@@ -3294,7 +3432,9 @@ def _switch_youtube_to_verified_candidate(
                     )
                     return False
                 try:
-                    result = _install_key_for_protocol(route_proto, key_value, verify=False)
+                    result = _install_key_for_protocol(
+                        route_proto, key_value, verify=False,
+                        recovery=('youtube', original_key) if trigger == 'failed' else None)
                 except Exception as exc:
                     install_error = exc
             finally:
@@ -3523,6 +3663,7 @@ def _switch_youtube_to_verified_candidate(
         )
         return False
     finally:
+        _route_recovery_gate.release(route_proto, time.time())
         state['in_progress'] = False
         try:
             _memory_cleanup('youtube failover finished', force=True, clear_status=True)
@@ -3648,7 +3789,7 @@ def _run_auto_failover_cycle():
             ignore_bot_rss=emergency,
             max_program_rss_kb=0 if emergency else None,
             bypass_backoff=emergency,
-            max_cpu_percent=0 if reason == 'hard failure' else None,
+            max_cpu_percent=0 if emergency else None,
         ):
             ran, result = _run_coordinated_background_task(
                 'Telegram auto-failover',
@@ -4725,6 +4866,12 @@ def _audit_key_switch(source, proto, key_value, reason='', *, confirmation='', a
     if source == 'chatgpt_auto_failover' and trigger:
         service = trigger
     message = f'Автоматически выбран ключ: {display_name}' if auto_source else display_name
+    applied = getattr(globals().get('_chatgpt_failover_guard'), 'applied', None)
+    apply_mode = ''
+    if applied and auto_source and applied[:2] == (proto, _hash_key(key_value)):
+        _chatgpt_failover_guard.applied = None
+        apply_mode = applied[2]
+        message += ' · ' + ('без перезапуска Xray' if apply_mode == 'hot' else 'с перезапуском Xray')
     if reason:
         message = f'{message}. Причина: {reason}'
     _record_event(
@@ -4736,6 +4883,7 @@ def _audit_key_switch(source, proto, key_value, reason='', *, confirmation='', a
         message=message.strip(),
         details={
             'mode': 'automatic' if auto_source else 'manual',
+            'apply_mode': apply_mode,
             'reason': reason,
             'trigger': str(trigger or '')[:32],
             'confirmation': confirmation,
@@ -8370,7 +8518,7 @@ def _handle_getlist_request(message, service_name, route_name=None, reply_markup
 
 
 def _send_key_status_report(message, service_markup):
-    text_lines = ['<b>Статус ключей:</b>']
+    text_lines = ['<b>Статус ключей:</b>', html.escape(_route_recovery_status())]
     emoji = {'ok': '✅', 'warn': '⚠️', 'fail': '❌', 'empty': '➖'}
     try:
         current_keys = _load_current_keys()
@@ -12706,7 +12854,7 @@ def _find_pool_failover_candidate(
     youtube_retry_unstable=True,
     timeout_seconds=None,
 ):
-    from failover_services import MAX_CANDIDATES, recent_failure, service_label
+    from failover_services import MAX_CANDIDATES, recent_failure, service_label, candidate_priority
     contracts = _current_failover_service_contracts()
     _failover_service_contracts.update({(service, proto): value for proto, value in contracts.items()})
     cache = _load_key_probe_cache()
@@ -12724,11 +12872,22 @@ def _find_pool_failover_candidate(
         _failover_service_log(f'Кандидатов со свежим отказом обязательных сервисов: {rejected_count}.', service)
     # The worker reads its own snapshot. Do not retain the full decoded cache
     # across slow connection attempts.
-    del cache
+    now = time.time()
+    eligible.sort(key=lambda item: candidate_priority(cache.get(_hash_key(item[1]), {}), contracts[item[0]], now))
     cursor_key = (service, tuple(sorted({p for p, _key in eligible})))
-    offset = _failover_candidate_cursor.get(cursor_key, 0) % max(1, len(eligible))
+    identity = tuple((p, contracts[p]['revision'], _hash_key(_load_current_keys().get(p) or ''))
+                     for p in cursor_key[1])
+    previous, expiry, offset = _failover_candidate_cursor.get(cursor_key, (None, 0, 0))
+    offset = offset % max(1, len(eligible)) if identity == previous and now < expiry else 0
     candidates = (eligible[offset:] + eligible[:offset])[:MAX_CANDIDATES]
-    _failover_candidate_cursor[cursor_key] = offset + len(candidates)
+    if len(eligible) > 1:
+        _failover_candidate_cursor[cursor_key] = (identity, now + 180, offset + len(candidates))
+    if candidates and globals().get('proxy_live_backend') is not None:
+        hot = set(_automatic_hot_candidates(candidates, allow_restart=False))
+        candidates.sort(key=lambda item: (
+            candidate_priority(cache.get(_hash_key(item[1]), {}), contracts[item[0]], now),
+            item not in hot))
+    del cache
     if not candidates:
         _failover_service_log('Нет ключей, подходящих для обязательных сервисов; текущий ключ сохранён.', service)
         return None
@@ -15077,7 +15236,7 @@ def _web_status_payload_with_polling_guard(payload):
 
 def _build_web_status(current_keys, protocols=None):
     state_label = _telegram_state_label()
-    return web_status_runtime.build_web_status_snapshot(
+    status = web_status_runtime.build_web_status_snapshot(
         state_label=state_label,
         proxy_mode=proxy_mode,
         protocols=protocols,
@@ -15087,6 +15246,10 @@ def _build_web_status(current_keys, protocols=None):
         is_transient=_is_transient_telegram_api_failure,
         fallback_reason=_last_proxy_disable_reason(),
     )
+    describe = globals().get('_route_recovery_status')
+    if callable(describe):
+        status['socks_details'] = ' · '.join(filter(None, [status.get('socks_details'), describe()]))
+    return status
 
 
 def _status_snapshot_signature(current_keys):
@@ -17228,7 +17391,7 @@ def _logical_proxy_config(overrides=None):
 
 def _live_key_required_services(proto):
     services = []
-    if proto == _telegram_route_protocol():
+    if proto == _telegram_route_protocol() or (_app_mode_telegram_enabled() and proto == proxy_mode):
         services.append('telegram')
     if proto == _youtube_route_protocol():
         services.append('youtube')
@@ -17237,6 +17400,8 @@ def _live_key_required_services(proto):
 
 def _live_key_data_check(proto, key):
     contract = _current_failover_service_contracts().get(proto, {})
+    if getattr(_chatgpt_failover_guard, 'telegram_only', None) == (proto, key, contract.get('revision')):
+        return _confirm_telegram_failover_candidate(proto, key)[0] is True
     expected = getattr(_chatgpt_failover_guard, 'expected', None)
     if expected and expected != (proto, key, contract.get('revision')):
         return False
@@ -17261,6 +17426,10 @@ def _live_key_data_check(proto, key):
 
 def _live_key_precheck(proto, key):
     contract = _current_failover_service_contracts().get(proto, {})
+    if getattr(_chatgpt_failover_guard, 'telegram_only', None) == (proto, key, contract.get('revision')):
+        return bool(_find_pool_failover_candidate_in_process(
+            [(proto, key)], service='telegram', timeout_seconds=30,
+            service_contracts={proto: dict(contract, custom=[], youtube=False)}))
     services = (['route'] if any(c['id'] == 'chatgpt_services' for c in contract.get('custom', []))
                 else _live_key_required_services(proto) or ['telegram'])
     for service in services:
@@ -17302,7 +17471,8 @@ def _restart_cold_key_runtime(proto):
     while time.monotonic() < deadline:
         if proxy_live_backend.identity():
             try:
-                proxy_live_backend.api.outbounds()
+                if proxy_live_backend.hot_enabled:
+                    proxy_live_backend.api.outbounds()
                 return True
             except Exception:
                 pass
@@ -17403,15 +17573,20 @@ def _initialize_proxy_live_backend(control):
                                  stderr=subprocess.DEVNULL, timeout=5, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return
-    if b'Xray 26.2.6 ' not in version or b'12ee51e4' not in version:
-        _write_runtime_log('Hot key apply is unavailable for this core build; controlled cold apply retained.')
-        return
+    from xray_live_apply import qualify_local_core
+    ram = private_runtime_directory('/tmp/bypass-proxy-apply')
+    try:
+        hot = qualify_local_core(binary, ram, version, available_kb=_available_memory_kb() or 0)
+    except Exception as exc:
+        _write_runtime_log('Local Xray qualification failed: ' + type(exc).__name__)
+        hot = False
+    _write_runtime_log('Xray local API qualification: ' + ('passed' if hot else 'controlled restart only'))
     from proxy_live_runtime import ProxyLiveRuntime
     from proxy_live_services import encode_key, restart_service, qualify_service_outbound
     service_ports = {'shadowsocks': localportsh, 'trojan': localporttrojan}
     backend = ProxyLiveRuntime(
         coordinator=control, directory=private_runtime_directory('/opt/etc/bot/.proxy-apply'),
-        ram_directory=private_runtime_directory('/tmp/bypass-proxy-apply'),
+        ram_directory=ram, hot_enabled=hot,
         config_path=CORE_PROXY_CONFIG_PATH,
         key_paths={'vless': VLESS_KEY_PATH, 'vless2': VLESS2_KEY_PATH, 'vmess': VMESS_KEY_PATH,
                    'hysteria2': HYSTERIA2_KEY_PATH,

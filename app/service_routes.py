@@ -753,6 +753,50 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=Fa
     return result
 
 
+def verified_runtime_cleanup(names, *, run_command=subprocess.run):
+    """Acknowledge only an exact set difference produced by our own deletes."""
+    wanted = set(names)
+    expected = None
+    changed = False
+
+    def records(text):
+        rows = set()
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) < 3 or fields[0] not in ('create', 'add'):
+                raise ValueError('Incomplete ipset save')
+            if fields[1] in wanted:
+                # Ignore countdowns and counters, just as the scheduler does.
+                item = tuple(fields if fields[0] == 'create' else fields[:3])
+                if item in rows:
+                    raise ValueError('Duplicate ipset record')
+                rows.add(item)
+        return rows
+
+    def tracked(argv, **kwargs):
+        nonlocal expected, changed
+        result = run_command(argv, **kwargs)
+        if result.returncode:
+            changed = True
+        elif argv == ['ipset', 'save'] and expected is None:
+            expected = records(result.stdout)
+        elif argv[:2] == ['ipset', 'del']:
+            item = ('add', *argv[2:])
+            if expected is None or item not in expected:
+                changed = True
+            else:
+                expected.remove(item)
+        return result
+
+    result = cleanup_runtime_service_route_intersections(strict=True, run_command=tracked)
+    if changed or not expected or not result['deleted_members'] or result['failed_members']:
+        return result, None
+    final = run_command(['ipset', 'save'], capture_output=True, text=True, timeout=6)
+    if final.returncode or records(final.stdout) != expected:
+        return result, None
+    return result, final.stdout
+
+
 def cleanup_runtime_service_route_intersections(
     *,
     report=None,

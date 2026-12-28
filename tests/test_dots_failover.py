@@ -149,7 +149,7 @@ def test_independent_bot_recovers_gpt_route_with_telegram_still_working(proto, m
     if bookkeeping_error:
         env['_invalidate_web_status_cache'] = lambda: (_ for _ in ()).throw(OSError('fixture'))
     def install(p, key, **kw):
-        assert kw == {'automatic': True, 'require_health': True}
+        assert kw == {'automatic': True, 'require_health': True, 'recovery': ('route', 'old')}
         assert env['_chatgpt_failover_guard'].expected == (proto, key, contract['revision'])
         applied.append((p, key))
         current[p] = key
@@ -167,8 +167,8 @@ def test_independent_bot_recovers_gpt_route_with_telegram_still_working(proto, m
     assert applied == ([] if media_active else [(proto, 'new')])
     assert getattr(env['_chatgpt_failover_guard'],'expected',None) is None
     clock[0] = 280
-    assert attempt() is False
-    assert applied == ([] if media_active else [(proto, 'new')])
+    assert attempt() is media_active
+    assert applied == [(proto, 'new')]
 
 
 @pytest.mark.parametrize('mode', ['unknown', 'route_deleted', 'route_changed', 'key_deleted'])

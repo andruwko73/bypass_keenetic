@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(not os.environ.get('XRAY_TEST_BINARY'), reason='
 
 class TcpEcho(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(4)
+        self.request.settimeout(30)
         try:
             while data := self.request.recv(4096):
                 self.request.sendall(self.server.label + data)
@@ -287,6 +287,8 @@ def secure_candidates(lab, protocol, mux, security, targets, policy=None, networ
         key_lines = subprocess.run([os.environ['XRAY_TEST_BINARY'], 'x25519'],
                                    capture_output=True, timeout=10, check=True).stdout.decode().splitlines()
         keys = dict(line.split(': ', 1) for line in key_lines if ': ' in line)
+        if 'Password (PublicKey)' in keys:
+            keys['Password'] = keys['Password (PublicKey)']
     credentials = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002']
     candidates = []
     for target, credential in zip(targets, credentials):
@@ -315,8 +317,12 @@ def secure_candidates(lab, protocol, mux, security, targets, policy=None, networ
                 stream = item.setdefault('streamSettings', {'security': 'none'})
                 stream['network'] = 'xhttp'
                 stream['xhttpSettings'] = {'path': '/fixture', 'mode': 'packet-up'}
+        # New server-side Freedom defaults block private destinations. Permit
+        # just the local echo endpoints on this isolated synthetic server.
         start({'log': {'loglevel': 'none'}, 'policy': policy or {}, 'inbounds': [inbound], 'outbounds': [
-            {'protocol': 'freedom', 'settings': {'redirect': f'127.0.0.1:{target}'}}
+            {'protocol': 'freedom', 'settings': {'redirect': f'127.0.0.1:{target}',
+             'finalRules': [{'action': 'allow', 'ip': ['127.0.0.1/32'],
+                           'port': ','.join(str(p) for p in targets)}]}}
         ]})
         if mux:
             outbound['mux'] = {'enabled': True, 'concurrency': 8, 'xudpConcurrency': 8}
@@ -609,3 +615,78 @@ def test_real_manual_offline_first_key_and_last_delete_preserve_other_stream(lab
         assert disabled.recv(64) == b''
     except (ConnectionResetError, TimeoutError):
         pass
+
+
+@pytest.mark.parametrize('security', ['none', 'reality', 'reality-vision'])
+def test_both_vless_outputs_roundtrip(lab, tmp_path, security):
+    """Two independent selectors, sustained TCP/UDP, no production endpoints."""
+    from copy import deepcopy
+    from proxy_apply_coordinator import ApplyCoordinator
+    from proxy_live_runtime import ProxyLiveRuntime
+    port, echo, start, api, connect = lab
+    a, b, api_port = echo(b'A'), echo(b'B'), port()
+    nodes = secure_candidates(lab, 'vless', False, security, (a, b))
+    ports = {'vless': port(), 'vless2': port()}
+    original = {'log': {'loglevel': 'none'}, 'inbounds': [], 'outbounds': [],
+                'routing': {'domainStrategy': 'AsIs', 'rules': []}}
+
+    def add(tag, inbound, outbound, target):
+        original['inbounds'].append(dict(inbound, tag=tag))
+        original['outbounds'].append(dict(outbound, tag=target))
+        original['routing']['rules'].append({'type': 'field', 'inboundTag': [tag], 'outboundTag': target})
+
+    for proto in ports:
+        add(proto, {'listen': '127.0.0.1', 'port': ports[proto], 'protocol': 'dokodemo-door',
+                    'settings': {'address': '127.0.0.1', 'port': a, 'network': 'tcp,udp'}},
+            nodes[0], 'proxy-' + proto)
+    prepared = managed_config(original, api_port=api_port)
+    core = start(prepared)
+    wait_api(core, api, api_port, balancer_tag('proxy-vless'))
+    private, ram = tmp_path / 'private', tmp_path / 'ram'
+    private.mkdir()
+    ram.mkdir()
+    coordinator = ApplyCoordinator(ram)
+    config = tmp_path / 'installed.json'
+    config.write_text(json.dumps(prepared))
+    paths = {p: tmp_path / (p + '.key') for p in ports}
+    for f in paths.values():
+        f.write_text('initial\n')
+    runtime = ProxyLiveRuntime(
+        coordinator=coordinator, directory=private, ram_directory=ram,
+        config_path=config, key_paths=paths, binary=os.environ['XRAY_TEST_BINARY'],
+        api_port=api_port, identity=lambda: str(core.pid) if core.poll() is None else None,
+        allowed_protocols=tuple(ports), detach_qualified=True,
+    )
+    with coordinator.lock:
+        runtime.register_controlled_load(original, previous_identity=None, generation=0)
+    streams = [connect(p, udp) for p in ports.values() for udp in (False, True)]
+    for stream in streams:
+        exchange(stream, b'initial', b'A')
+    current = original
+    for proto in ports:
+        for index, label in ((1, b'B'), (0, b'A')):
+            desired = deepcopy(current)
+            desired['outbounds'][list(ports).index(proto)] = dict(nodes[index], tag='proxy-' + proto)
+
+            def verify():
+                for proto_name, listen in ports.items():
+                    for udp in (False, True):
+                        exchange(connect(listen, udp), b'new', label if proto_name == proto else b'A')
+                return True
+
+            ticket = coordinator.request_manual()
+            with coordinator.transaction(ticket, manual=True):
+                result = runtime.try_apply(proto, 'fixture-' + str(index), current=current,
+                                           desired=desired, ticket=ticket, verify=verify, precheck=lambda: True)
+                assert result == 'hot'
+            assert core.poll() is None
+            assert paths[proto].read_text().strip() == 'fixture-' + str(index)
+            for stream in streams:
+                exchange(stream, b'continuity', b'A')
+            current = desired
+    assert len(runtime.api.outbounds()) == len(prepared['outbounds'])
+
+
+def test_core_qualification(tmp_path):
+    from xray_live_apply import local_switch_supported
+    assert local_switch_supported(os.environ['XRAY_TEST_BINARY'], tmp_path)

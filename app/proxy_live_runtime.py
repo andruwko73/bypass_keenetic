@@ -45,7 +45,8 @@ class ProxyLiveRuntime:
                  metadata_paths=(), metadata_lock=None, metadata_updates=None,
                  resource_guard=None, max_attempts_per_minute=0,
                  key_encoder=None, service_protocols=(), service_apply=None, service_qualifier=None,
-                 key_aliases=None):
+                 key_aliases=None, hot_enabled=True):
+        self.hot_enabled = hot_enabled
         self.coordinator = coordinator
         self.directory, self.ram_directory = Path(directory), Path(ram_directory)
         self.config_path = Path(config_path).absolute()
@@ -112,6 +113,8 @@ class ProxyLiveRuntime:
         return {tag: previous.get(tag, tag + '@initial.') for tag in tags}
 
     def config_for_load(self, logical):
+        if not self.hot_enabled:
+            return deepcopy(logical)
         return managed_config(logical, api_port=self.api_port, targets=self._targets(logical))
 
     def confirms_config(self, logical):
@@ -219,6 +222,8 @@ class ProxyLiveRuntime:
         return reason
 
     def _observe(self, targets):
+        if not self.hot_enabled:
+            return "controlled-load-only"
         return self.api.observation([balancer_tag(tag) for tag in targets])
 
     def register_controlled_load(self, logical, *, previous_identity, generation):
@@ -240,24 +245,24 @@ class ProxyLiveRuntime:
         if not identity or identity == previous_identity:
             raise LiveApplyError('A new controlled core process was not confirmed')
         targets = self._targets(logical)
-        expected = managed_config(logical, api_port=self.api_port, targets=targets)
+        expected = self.config_for_load(logical)
         disk, _ = _regular(self.config_path, 2 * 1024 * 1024)
         try:
             matches = disk is not None and config_fingerprint(json.loads(disk)) == config_fingerprint(expected)
         except (ValueError, TypeError):
             matches = False
-        if not matches or set(self.api.outbounds()) != {item['tag'] for item in expected['outbounds']}:
+        if not matches or (self.hot_enabled and set(self.api.outbounds()) != {item['tag'] for item in expected['outbounds']}):
             raise LiveApplyError('Controlled configuration was not confirmed')
         observed = self._observe(targets)
         if identity != self.identity():
             raise LiveApplyError('Core changed during load confirmation')
         return identity, targets, observed
 
-    def apply_cold_manual(self, protocol, key, *, current, desired, ticket, restart):
+    def apply_cold_manual(self, protocol, key, *, current, desired, ticket, restart, verify=None):
         """Explicit unsupported-hot case, with validated files and local rollback.
 
-        A network probe is never involved. Common-core restart is permitted only
-        when try_apply returned None, never as a reaction to its exception.
+        Manual changes do not require connectivity. Emergency changes must
+        verify the permanent route before the file bundle can be committed.
         """
         self._owned()
         if not self.confirms_config(current):
@@ -291,7 +296,7 @@ class ProxyLiveRuntime:
                         if restart(protocol) is not True:
                             return False
                         self._inspect_controlled_load(desired, previous_identity)
-                        return True
+                        return verify is None or verify() is True
                     self.bundle.commit(after_write=activate)
                 except Exception as cause:
                     try:
@@ -379,7 +384,7 @@ class ProxyLiveRuntime:
     def apply_requirement(self, protocol, *, current, desired):
         """Pure capability check of both outbounds, before candidate probing."""
         change = classify_config_change(current, desired)
-        if protocol not in self.allowed_protocols:
+        if not self.hot_enabled or protocol not in self.allowed_protocols:
             return ApplyRequirement.COMMON_CORE_RESTART
         logical_tag = 'proxy-' + protocol
         old_out = {item['tag']: item for item in current['outbounds']}

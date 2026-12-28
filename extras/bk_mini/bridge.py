@@ -390,6 +390,7 @@ class Bridge:
             proxy = select(b.proxy_mode, PROTOS, "none")
             data = dict(
                 version=b.APP_VERSION_LABEL,
+                recovery=getattr(b, "_route_recovery_status", lambda: "")(),
                 mode=mode,
                 proxy=proxy,
                 ready=bool(b.bot_ready),
@@ -567,6 +568,7 @@ class Bridge:
             entries.append(
                 dict(
                     event=action,
+                    apply_mode=select(detail.get("apply_mode"), ("hot", "restart")),
                     ts=number(e.get("ts") or e.get("timestamp")),
                     source=source,
                     proto=proto,

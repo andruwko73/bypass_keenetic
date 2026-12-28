@@ -2702,8 +2702,18 @@ VERSION
       echo "Предупреждение: каталог пакетов не обновлён; используем сохранённый каталог."
     fi
     echo "Проверяем пакет основного прокси."
-    core_proxy_pkg=$(detect_core_proxy_package)
-    opkg install "$core_proxy_pkg" > /dev/null 2>&1 || true
+    # Keep a working Entware core. Package upgrades are a separate operation.
+    if [ -x /opt/sbin/xray ] && /opt/sbin/xray version >/dev/null 2>&1; then
+      echo "Установленный Xray сохранён."
+    elif [ -x /opt/sbin/v2ray ] && /opt/sbin/v2ray version >/dev/null 2>&1; then
+      echo "Установленный V2Ray сохранён."
+    else
+      core_proxy_pkg=$(detect_core_proxy_package)
+      run_update_prepare_step "Основной прокси" 180 opkg install "$core_proxy_pkg" >/dev/null 2>&1 || {
+        echo "Ошибка установки основного прокси. Проверьте каталог Entware."
+        exit 1
+      }
+    fi
     for legacy_pkg in obfs4 tor-geoip tor; do
       opkg remove "$legacy_pkg" > /dev/null 2>&1 || true
     done

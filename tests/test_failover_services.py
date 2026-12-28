@@ -176,7 +176,7 @@ def bot_function(name, env):
 def test_rotating_bounded_candidates_and_fresh_failure():
     captured=[]
     c=contract('vless')
-    env={'_current_failover_service_contracts':lambda:{'vless':c},'_failover_service_contracts':{},
+    env={'time':__import__('time'), '_load_current_keys':lambda:{'vless':'old'},'_current_failover_service_contracts':lambda:{'vless':c},'_failover_service_contracts':{},
          '_load_key_probe_cache':lambda:{},'_hash_key':lambda k:k,'_failover_service_log':lambda *a:None,
          '_failover_candidate_cursor':{},'POOL_FAILOVER_PROCESS_WORKER_ENABLED':True,'POOL_PROBE_WORKER_MODE':False,
          '_find_pool_failover_candidate_in_process':lambda candidates,**k:captured.append(list(candidates))}

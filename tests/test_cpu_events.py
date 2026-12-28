@@ -527,10 +527,11 @@ def test_host_inside_own_prefix_and_shared_prefix(tmp_path):
 
 def test_deletions_require_recheck_even_if_dns_readds_same_conflict(tmp_path):
     block = SCHED[SCHED.index('run_runtime_dedupe() {'):SCHED.index('run_scheduler_loop() {')]
-    worker = SCHED.split('from service_routes import cleanup_runtime_service_route_intersections', 1)[1]
+    worker = SCHED.split('from service_routes import verified_runtime_cleanup', 1)[1]
     worker = worker.split('\nPY\n', 1)[0]
     with pytest.raises(SystemExit) as changed:
-        exec(worker, {'cleanup_runtime_service_route_intersections': lambda **kw: {'deleted_members': 1}})
+        exec(worker, {'sys': SimpleNamespace(argv=['-', 'unused', 'one two']),
+                      'verified_runtime_cleanup': lambda names: ({'deleted_members': 1}, None)})
     assert changed.value.code == 3
     lines = run(tmp_path, block + """
 DEDUP_INTERVAL_SECONDS=60
@@ -609,3 +610,47 @@ echo "$calls"
                    data.replace('--dport', '--destination-port'),
                    header + rule.replace('10814', '10814-10815') + 'COMMIT\n']:
         assert apply(broken) == (expected, slow_checks)
+
+
+@pytest.mark.parametrize('interference', ['none', 'dns', 'foreign', 'priority', 'failed'])
+def test_scheduler_verifies_exact_postimage(monkeypatch, interference):
+    headers = 'create a hash:net\ncreate b hash:net\ncreate priority hash:net\n'
+    original = headers + 'add a 192.0.2.1\nadd b 192.0.2.1\n'
+    final = headers + 'add b 192.0.2.1\n'
+    final += {'dns': 'add a 192.0.2.1\n', 'foreign': 'add a 192.0.2.2\n',
+              'priority': 'add priority 192.0.2.1\n'}.get(interference, '')
+    replies = iter([original, '', final])
+
+    def command(argv, **kwargs):
+        return SimpleNamespace(stdout=next(replies), returncode=int(interference == 'failed' and argv[1] == 'del'))
+
+    def cleanup(*, strict, run_command):
+        assert strict
+        run_command(['ipset', 'save'])
+        rc = run_command(['ipset', 'del', 'a', '192.0.2.1']).returncode
+        return {'deleted_members': 1 - rc, 'failed_members': rc}
+
+    monkeypatch.setattr(service_routes, 'cleanup_runtime_service_route_intersections', cleanup)
+    _, result = service_routes.verified_runtime_cleanup(['a', 'b', 'priority'], run_command=command)
+    assert result == (final if interference == 'none' else None)
+
+
+def test_matching_push_priority_skips_all_iptables_writes(tmp_path):
+    ports = HOOK[HOOK.index('mobile_push_direct_ports()'):HOOK.index('mobile_push_port_is_direct()')]
+    block = HOOK[HOOK.index('mobile_push_redirect_candidates()'):HOOK.index('remove_vless_tcp_forward_guard()')]
+    source = ports + block.replace('iptables-save -t nat', 'cat snapshot') + '''
+ensure_mobile_push_conntrack_timeout() { :; }
+telegram_route_protocol() { echo vless; }
+telegram_call_target_port() { echo 10812; }
+iptables() { echo called; return 1; }
+refresh_mobile_push_priority
+echo finished
+'''
+    sets = ['unblockhy2', 'unblocktroj', 'unblockvless2', 'unblockvless', 'unblockvmess', 'unblocksh']
+    rules = [f'-A PREROUTING -p tcp -m set --match-set {name} dst -m tcp --dport 5222 -j REDIRECT --to-ports 10812'
+             for name in sets]
+    rules.extend(f'-A PREROUTING -p tcp -m tcp --dport {p} -j RETURN' for p in (5230, 5229, 5228, 5223))
+    header = '*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp -j RETURN\n'
+    for sample in (rules, rules[::-1], rules + rules[:1], rules[1:]):
+        (tmp_path / 'snapshot').write_text(header + '\n'.join(sample) + '\nCOMMIT\n')
+        assert (run(tmp_path, source) == ['finished']) == (sample == rules)

@@ -1,4 +1,4 @@
-"""Restricted Xray 26.2.6 API adapter for coordinated hot key changes.
+"""Restricted Xray API adapter for coordinated hot key changes.
 
 Config/state must be attested by the caller;
 data-plane validation, durable key storage and crash recovery are required.
@@ -364,3 +364,104 @@ def switch_prepared_outbound(api, *, logical_tag, old_target, candidate, generat
             checkpoint('recovery_required', old_target, new_target)
             raise LiveApplyError('Apply incomplete; explicit recovery is required') from None
         raise LiveApplyError('Candidate was not applied; previous route restored') from cause
+
+
+def local_switch_supported(binary, directory, *, timeout=8):
+    """Exercise actual add, override, forwarding and retirement on loopback.
+
+    No production config, credentials, ports or process control are involved.
+    The caller caches only a successful result for this binary in RAM.
+    """
+    from contextlib import ExitStack
+    import socket
+    import time
+
+    def listen():
+        sock = stack.enter_context(socket.socket())
+        sock.bind(('127.0.0.1', 0))
+        sock.listen(2)
+        sock.settimeout(2)
+        return sock
+
+    def outbound(tag, destination):
+        return {'tag': tag, 'protocol': 'freedom',
+                'settings': {'redirect': '127.0.0.1:' + str(destination.getsockname()[1])}}
+
+    def check(destination):
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as client:
+            client.sendall(b'x')
+            with destination.accept()[0] as stream:
+                stream.settimeout(2)
+                if stream.recv(1) != b'x':
+                    raise LiveApplyError('Local forwarding test failed')
+
+    with ExitStack() as stack:
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=directory)))
+        a, b, ingress, control = (listen() for _ in range(4))
+        port, api_port = ingress.getsockname()[1], control.getsockname()[1]
+        logical = {'log': {'loglevel': 'none'},
+                   'inbounds': [{'tag': 'check', 'listen': '127.0.0.1', 'port': port,
+                                 'protocol': 'dokodemo-door',
+                                 'settings': {'address': '127.0.0.1', 'port': a.getsockname()[1]}}],
+                   'outbounds': [outbound('proxy-test', a)],
+                   'routing': {'rules': [{'type': 'field', 'inboundTag': ['check'],
+                                          'outboundTag': 'proxy-test'}]}}
+        path = folder / 'local.json'
+        path.write_text(json.dumps(managed_config(logical, api_port=api_port)), encoding='utf-8')
+        api = XrayApi(binary, port=api_port, directory=folder, timeout=2)
+        ingress.close()
+        control.close()
+        process = subprocess.Popen([binary, 'run', '-c', str(path)], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, env=dict(os.environ, GOMAXPROCS='1'))
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    with socket.create_connection(('127.0.0.1', api_port), timeout=.2):
+                        break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        return False
+                    time.sleep(.05)
+            tag = balancer_tag('proxy-test')
+            first = api.snapshot([tag])
+            if set(first['outbounds']) != {DEFAULT_GUARD, 'proxy-test@initial.'}:
+                return False
+            check(a)
+            api.add(outbound('proxy-test@another.', b))
+            api.select(tag, 'proxy-test@another.')
+            check(b)
+            api.select(tag, 'proxy-test@initial.')
+            check(a)
+            api.remove('proxy-test@another.')
+            return process.poll() is None and set(api.outbounds()) == set(first['outbounds'])
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+
+
+def qualify_local_core(binary, directory, version, *, available_kb):
+    """Only successful probes survive a service restart, never a reboot or package change."""
+    if not version.startswith(b'Xray '):
+        return False
+    stamp = Path(directory) / 'api-qualified'
+    def signature():
+        stat = os.stat(binary)
+        identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        return hashlib.sha256(version + repr(identity).encode()).hexdigest()
+    before = signature()
+    if stamp.is_file() and not stamp.is_symlink() and stamp.read_bytes() == before.encode():
+        return True
+    if available_kb < 110 * 1024 or not local_switch_supported(binary, directory):
+        return False
+    if signature() != before:
+        return False
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+        f.write(before.encode())
+    os.replace(f.name, stamp)
+    return True
