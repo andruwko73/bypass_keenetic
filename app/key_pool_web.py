@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 
 from protocol_catalog import PROTOCOL_DISPLAY_ORDER, PROTOCOL_LABELS, PROTOCOL_ROUTE_NAMES
 
-from probe_cache import custom_probe_result_state, probe_result_state
+from probe_cache import custom_probe_result_state, probe_result_state, probe_diagnostics
 from web_status_builder import (
     pool_status_summary as build_pool_status_summary,
     youtube_probe_state,
@@ -705,6 +705,7 @@ def web_pool_snapshot(
                 'tg_checked_ts': float(probe.get('tg_checked_ts') or probe.get('ts') or 0) if isinstance(probe, dict) else 0,
                 'tg_reason_code': str(probe.get('tg_error_code') or '') if tg_state == 'fail' and isinstance(probe, dict) else '',
                 'custom': web_custom_probe_states(probe, protocol_checks),
+                **probe_diagnostics(probe),
                 'checked_at': probe_checked_at(probe),
                 'checked_ts': int(probe.get('ts') or 0) if isinstance(probe, dict) else 0,
                 'yt_score': web_probe_quality_score(probe),

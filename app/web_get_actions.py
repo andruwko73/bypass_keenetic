@@ -242,7 +242,9 @@ def _pools_payload(ctx, query='', _build_lock_held=False):
     }
     cache_store = _ctx(ctx, 'store_pools_api_cache')
     if cache_enabled and cache_store:
-        cache_store(current_keys, protocols, payload, timestamp=now)
+        serialized = cache_store(current_keys, protocols, payload, timestamp=now)
+        if isinstance(serialized, str):
+            return serialized
     return payload
 
 

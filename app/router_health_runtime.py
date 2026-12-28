@@ -766,6 +766,21 @@ def _memory_pressure_limits(overrides=None):
     return limits
 
 
+def interactive_memory_policy(available_kb, bot_rss_kb, limits=None):
+    """Admit foreground work independently of cache cleanup and background throttling."""
+    limits = _memory_pressure_limits(limits)
+    if any(type(v) is not int or v <= 0 for v in (available_kb, bot_rss_kb)):
+        return 'unknown'
+    hard = limits['watchdog_hard_bot_rss_kb']
+    if available_kb < limits['critical_available_kb'] or (hard and bot_rss_kb >= hard):
+        return 'critical'
+    if available_kb < limits['pause_available_kb']:
+        return 'pause'
+    if available_kb < limits['slow_available_kb']:
+        return 'limited'
+    return 'ready'
+
+
 def classify_memory_pressure(
     *,
     available_kb,
@@ -952,6 +967,8 @@ def build_router_health_payload(
         'youtube_prefetch_rss_kb': youtube_prefetch_rss_kb,
         'background_worker_rss_kb': background_worker_rss_kb,
     }
+    temporary_rss_kb = (pool_worker_rss_kb + temporary_xray_rss_kb +
+                        youtube_prefetch_rss_kb + background_worker_rss_kb)
     program_rss_kb = sum_program_rss_kb(bot_rss_kb, related_processes)
     guard_program_rss_kb = sum_program_rss_kb(
         bot_rss_kb,
@@ -984,6 +1001,8 @@ def build_router_health_payload(
             program_details.append(f'Программа использует {bot_rss_mb} МБ ОЗУ')
         else:
             program_details.append(f'Программа использует {program_rss_mb} МБ ОЗУ')
+    if program_details:
+        program_details[-1] += ' (сумма RSS процессов)'
     if flash_total_mb:
         storage_label = 'Внутренняя память' if flash_kind == 'internal' else 'Flash-носитель'
         program_details.append(f'{storage_label}: занято {flash_used_mb} из {flash_total_mb} МБ ({flash_used_percent}%)')
@@ -1025,6 +1044,7 @@ def build_router_health_payload(
         'proc_total_kb': total_kb,
         'router_total_kb': router_total_kb,
         'used_percent': used_percent,
+        'memory_write_policy': interactive_memory_policy(available_kb, bot_rss_kb, memory_limits),
         'memory_state': memory_pressure['state'],
         'memory_tone': memory_pressure['tone'],
         'memory_state_label': memory_pressure['label'],
@@ -1042,6 +1062,9 @@ def build_router_health_payload(
         'cpu_source': cpu_source,
         'cpu_sample_percent': sampled_cpu_percent,
         'bot_rss_kb': bot_rss_kb or 0,
+        'health_processes_measured': True,
+        'temporary_rss_kb': temporary_rss_kb,
+        'persistent_rss_kb': program_rss_kb - temporary_rss_kb,
         'program_rss_kb': program_rss_kb,
         'guard_program_rss_kb': guard_program_rss_kb,
         'xray_rss_kb': xray_rss_kb,
@@ -1374,7 +1397,12 @@ class RouterHealthRuntime:
                 cpu_percent=self._cpu_snapshot(sample=False), flash_storage=read_flash_storage(),
                 memory_limits=self.memory_limits,
             )
-            # The total for the other processes has not been measured yet.
+            # Never report a stopped process or a bot-only total during cold start.
+            payload['health_processes_measured'] = False
+            for key in tuple(payload):
+                if key.endswith('_rss_kb') and key != 'bot_rss_kb':
+                    payload[key] = None
+            payload['temporary_xray_count'] = None
             payload['note'] = ''
             payload['dns_note'] = ''
         payload.update({

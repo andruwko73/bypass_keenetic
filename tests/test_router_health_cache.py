@@ -78,6 +78,9 @@ def test_slow_command_never_blocks_page_and_only_one_refresh_runs(runtime, monke
             assert pending['health_refreshing'] and pending['health_sampled_at'] is None
         assert len(workers) == 1
         assert cold['health_stale'] and 'обновляется' in cold['note']
+        assert not cold['health_processes_measured']
+        assert cold['program_rss_kb'] is None and cold['xray_rss_kb'] is None
+        assert cold['bot_rss_kb'] == 70000
     finally:
         release.set()
         finish(workers)
@@ -147,3 +150,15 @@ def test_invalidation_rejects_inflight_heavy_cache(runtime):
 
     instance._cached_payload('_dns_cache', 30, 100, loader)
     assert instance._dns_cache['payload'] is None
+
+
+def test_process_totals_keep_main_xray_in_persistent(runtime, monkeypatch):
+    instance, _, _ = runtime
+    monkeypatch.setattr(health, 'related_program_process_snapshot', lambda **_: {
+        'xray_rss_kb': 32000, 'trojan_rss_kb': 5000, 'temporary_xray_rss_kb': 14000,
+        'pool_worker_rss_kb': 30000,
+    })
+    result = instance.snapshot(None, compact=True, sample_cpu=False)
+    assert result['persistent_rss_kb'] == 107000
+    assert result['temporary_rss_kb'] == 44000
+    assert result['program_rss_kb'] == 151000

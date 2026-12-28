@@ -20069,7 +20069,7 @@ def main():
     test_web_http_server_caps_request_threads()
     test_web_http_basic_auth_accepts_and_rejects_credentials()
     test_installer_common_helpers()
-    test_installer_page_is_bot_setup_only()
+    test_installer_page_configures_mode_without_exposing_key_pool()
     test_repo_update_helpers()
     test_repo_update_progress_is_bounded_and_linear()
     test_system_update_activity_probe_without_progress_callback()

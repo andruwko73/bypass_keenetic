@@ -9,7 +9,16 @@ def empty_protocol_status():
     }
 
 
-def unused_protocol_status():
+def unused_protocol_status(manual_count=0):
+    if manual_count is None or manual_count > 0:
+        return {
+            **unused_protocol_status(),
+            'manual_count': manual_count,
+            'label': 'Назначены адреса' if manual_count else 'Список недоступен',
+            'details': (f'Адресов в списке — {manual_count}. Проверки сервисов не назначены.'
+                        if manual_count else 'Не удалось прочитать список адресов.'),
+            'api_ok': None, 'yt_ok': None, 'yt_state': 'unknown',
+        }
     return {
         'tone': 'empty',
         'label': 'Не используется',
@@ -270,11 +279,12 @@ def active_protocol_status(
     yt_pending=False,
     api_required=True,
     yt_state='',
+    manual_count=0,
     required_services=None,
 ):
     required_services = _normalize_required_services(required_services)
     if required_services == () and not custom_checks:
-        return unused_protocol_status()
+        return unused_protocol_status(manual_count)
     telegram_required = (
         'telegram' in required_services
         if required_services is not None else
@@ -467,6 +477,7 @@ def cached_protocol_status(
     custom_states,
     *,
     api_required=True,
+    manual_count=0,
     required_services=None,
     api_state=None,
     probe_yt_state=None,
@@ -476,7 +487,7 @@ def cached_protocol_status(
         return empty_protocol_status()
     required_services = _normalize_required_services(required_services)
     if required_services == () and not custom_checks:
-        return unused_protocol_status()
+        return unused_protocol_status(manual_count)
     api_state = api_state or ('ok' if probe.get('tg_ok') is True else 'fail' if probe.get('tg_ok') is False else 'unknown')
     probe_yt_state = probe_yt_state or youtube_probe_state(probe)
     if api_state == 'stale':

@@ -1049,3 +1049,82 @@ def test_finished_actions_do_not_exhaust_intent_slots():
     with pytest.raises(Refusal):
         a.execute(sid, completed[0], lambda _: pytest.fail("replay"))
     a.revoke()
+
+
+@pytest.mark.parametrize("available,rss,result", [
+    (None, 90000, "unknown"), (170000, 0, "unknown"), (0, 85000, "unknown"),
+    (92159, 90000, "critical"), (92160, 90000, "pause"), (92161, 90000, "pause"),
+    (124999, 90000, "pause"), (125000, 90000, "limited"), (125001, 90000, "limited"),
+    (159999, 90000, "limited"), (160000, 90000, "ready"), (160001, 90000, "ready"),
+    (170000, 87039, "ready"), (170000, 87040, "ready"), (170000, 87041, "ready"),
+    (170000, 112639, "ready"), (170000, 112640, "critical"), (170000, 112641, "critical"),
+])
+def test_interactive_limits(available, rss, result):
+    from router_health_runtime import interactive_memory_policy
+    limits = dict(critical_available_kb=92160, pause_available_kb=125000,
+                  slow_available_kb=160000, watchdog_hard_bot_rss_kb=112640,
+                  watchdog_soft_bot_rss_kb=87040)
+    assert interactive_memory_policy(available, rss, limits) == result
+    b, _, api = fixture()
+    b.router_health = SimpleNamespace(memory_limits=limits)
+    b._available_memory_kb = lambda: available
+    b._process_rss_kb = lambda: rss
+    b._get_pool_probe_progress = lambda: {}
+    for op in ("call_learning", "pool_import"):
+        if result == "ready" or (op == "call_learning" and result == "limited"):
+            api.check_memory(op)
+        else:
+            with pytest.raises(Refusal):
+                api.check_memory(op)
+
+
+def test_memory_rechecked_under_gate():
+    b, _, api = fixture()
+    b.router_health = SimpleNamespace(memory_limits={})
+    b._available_memory_kb = lambda: 175000
+    b._process_rss_kb = lambda: 94000
+    req = apply_request(api)
+    api.check(req)
+    b._available_memory_kb = lambda: 70000
+    with pytest.raises(Refusal) as error:
+        api.perform(req)
+    assert error.value.code == "memory"
+
+
+def test_separate_probe_evidence():
+    from probe_cache import probe_diagnostics, update_key_probe_cache_entry
+    cache = {}
+    update_key_probe_cache_entry(cache, "vless", "fixture", tg_ok=True, yt_ok=True, now=100)
+    update_key_probe_cache_entry(cache, "vless", "fixture", tg_ok=False, tg_error_code="tls_error",
+                                 now=7000, allow_recent_success_downgrade=True)
+    entry = next(iter(cache.values()))
+    entry["timeout_reason"] = "PRIVATE"
+    info = probe_diagnostics(entry, now=7001)
+    assert info["pair_ts"] == info["yt_checked_ts"] == info["last_success_ts"] == 100
+    assert "TLS" in info["probe_note"] and "PRIVATE" not in str(info)
+    assert "YouTube — прошлый результат" in info["probe_note"]
+    compact = probe_diagnostics(entry, now=7001, compact=True)
+    assert compact[1:4] == [100, 100, 100]
+    assert compact[5] == "Ошибка TLS" and compact[8] and "PRIVATE" not in str(compact)
+
+
+def test_manual_assignments_are_not_unused():
+    from web_status_builder import cached_protocol_status
+    def status(n):
+        return cached_protocol_status("fixture", {}, [], {}, required_services=(), manual_count=n)
+    assert status(4)["label"] == "Назначены адреса" and status(4)["api_ok"] is None
+    assert status(0)["label"] == "Не используется"
+    assert status(None)["label"] == "Список недоступен"
+
+
+@pytest.mark.parametrize("message,category", [
+    ("invalid uri", "формата"), ("unsupported feature", "параметр"),
+    ("server_dns", "DNS сервера"), ("target_dns", "DNS цели"),
+    ("connection refused", "TCP"), ("certificate", "TLS"),
+    ("quic", "QUIC"), ("timed out", "время"), ("HTTP 403", "HTTP"),
+    ("unknown", "нет подтверждения"),
+])
+def test_diagnostic_labels_never_echo_private_errors(message, category):
+    from probe_cache import probe_failure_label
+    label = probe_failure_label(message + " private-fixture")
+    assert category in label and "private" not in label

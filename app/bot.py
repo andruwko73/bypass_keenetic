@@ -626,9 +626,9 @@ def _load_light_key_probe_cache():
     for key_id, entry in cache.items():
         if not isinstance(entry, dict) or entry.get('schema') not in _KEY_PROBE_COMPAT_SCHEMA_VERSIONS:
             continue
-        normalized = dict(entry)
-        normalized['schema'] = _KEY_PROBE_CACHE_SCHEMA_VERSION
-        result[key_id] = normalized
+        if entry['schema'] != _KEY_PROBE_CACHE_SCHEMA_VERSION:
+            entry = dict(entry, schema=_KEY_PROBE_CACHE_SCHEMA_VERSION)
+        result[key_id] = entry
     return result
 
 
@@ -2097,6 +2097,10 @@ def _attempt_auto_failover():
         recovery_reserved = False
         def select_service_candidate(candidates, service='telegram'):
             nonlocal recovery_reserved
+            # Polling can recover while the pool pauses and the route lock is acquired.
+            if (service == 'telegram' and _app_mode_telegram_enabled()
+                    and bot_polling and not _auto_failover_has_pending_failure()):
+                return None
             if not recovery_reserved and _automatic_route_recovery_deferred(telegram_route_proto, reserve=True):
                 return None
             recovery_reserved = True
@@ -9607,14 +9611,14 @@ def _get_web_pools_api_cache(current_keys, protocols, now=None):
 
 
 def _store_web_pools_api_cache(current_keys, protocols, payload, timestamp=None):
-    try:
-        serialized_payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
-    except (TypeError, ValueError):
-        return
     rss_kb = int(_process_rss_kb() or 0)
     if rss_kb and MEMORY_CLEANUP_RSS_KB > 0 and rss_kb >= MEMORY_CLEANUP_RSS_KB:
         with web_pools_api_cache_lock:
             web_pools_api_cache.update({'timestamp': 0, 'signature': None, 'payload': None, 'entries': {}})
+        return
+    try:
+        serialized_payload = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    except (TypeError, ValueError):
         return
     signature = _web_pools_api_cache_signature(current_keys, protocols)
     cache_timestamp = time.time() if timestamp is None else timestamp
@@ -9628,6 +9632,7 @@ def _store_web_pools_api_cache(current_keys, protocols, payload, timestamp=None)
         web_pools_api_cache['timestamp'] = cache_timestamp
         web_pools_api_cache['signature'] = signature
         web_pools_api_cache['payload'] = serialized_payload
+    return serialized_payload
 
 
 def _append_status_note(note, extra):
@@ -9947,6 +9952,20 @@ def _core_proxy_runtime_name():
     return 'v2ray'
 
 
+def _manual_route_count(key_name, required_services, custom_checks):
+    # No network or ipset queries in the status path. Missing and unreadable
+    # files are distinct from a verified empty list.
+    if required_services or custom_checks or key_name not in _PROTOCOL_ROUTE_NAMES:
+        return 0
+    try:
+        return len({entry for entry in _read_unblock_list_entries(_PROTOCOL_ROUTE_NAMES[key_name])
+                    if not entry.startswith('#')})
+    except FileNotFoundError:
+        return 0
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def _protocol_status_for_key(
     key_name,
     key_value,
@@ -9997,6 +10016,7 @@ def _protocol_status_for_key(
             protocol_custom_checks,
             custom_states,
             api_required='telegram' in required_services,
+            manual_count=_manual_route_count(key_name, required_services, protocol_custom_checks),
             required_services=required_services,
             api_state=cached_api_state,
             probe_yt_state=cached_youtube_state,
@@ -10105,6 +10125,7 @@ def _protocol_status_for_key(
         custom_states=custom_states,
         custom_checks=protocol_custom_checks,
         api_required='telegram' in required_services,
+        manual_count=_manual_route_count(key_name, required_services, protocol_custom_checks),
         required_services=required_services,
     )
 
@@ -10140,6 +10161,7 @@ def _cached_protocol_status_for_key(
         protocol_custom_checks,
         custom_states,
         api_required='telegram' in required_services,
+        manual_count=_manual_route_count(key_name, required_services, protocol_custom_checks),
         required_services=required_services,
         api_state=cached_api_state,
         probe_yt_state=cached_youtube_state,
@@ -10239,6 +10261,7 @@ def _light_cached_protocol_status_for_key(
         protocol_custom_checks,
         custom_states,
         api_required=api_required,
+        manual_count=_manual_route_count(key_name, required_services, protocol_custom_checks),
         required_services=required_services,
     )
 
@@ -10333,6 +10356,7 @@ def _light_active_protocol_status_for_key(
         custom_states=custom_states,
         custom_checks=protocol_custom_checks,
         api_required=api_required,
+        manual_count=_manual_route_count(key_name, required_services, protocol_custom_checks),
         required_services=required_services,
     )
 
@@ -12648,6 +12672,9 @@ def _find_pool_failover_candidate(
             eligible.append((proto, key))
     if rejected_count > 4:
         _failover_service_log(f'Кандидатов со свежим отказом обязательных сервисов: {rejected_count}.', service)
+    # The worker reads its own snapshot. Do not retain the full decoded cache
+    # across slow connection attempts.
+    del cache
     cursor_key = (service, tuple(sorted({p for p, _key in eligible})))
     offset = _failover_candidate_cursor.get(cursor_key, 0) % max(1, len(eligible))
     candidates = (eligible[offset:] + eligible[:offset])[:MAX_CANDIDATES]
@@ -14699,11 +14726,15 @@ def _web_pool_snapshot_worker_payload(protocols=None, include_summary=False, inc
 
 def _web_pools_light_payload(current_keys, key_pools, protocols=None, include_summary=False, include_custom_checks=False):
     custom_checks = _load_custom_checks() if include_custom_checks else []
+    try:
+        probes = _load_key_probe_cache()
+    except OSError:
+        probes = {}
     payload = {
         'pools': _key_pool_web().web_pool_snapshot(
             current_keys,
             key_pools,
-            {},
+            probes,
             custom_checks,
             include_keys=False,
             hash_key=_hash_key,
@@ -14742,7 +14773,6 @@ def _overlay_live_pool_status(payload):
 def _web_pools_payload(current_keys=None, protocols=None, include_summary=False, include_custom_checks=False):
     if not current_keys:
         current_keys = _load_current_keys()
-    key_pools = _key_pools_read_snapshot(current_keys)
     worker_payload = _web_pool_snapshot_worker_payload(
         protocols=protocols,
         include_summary=include_summary,
@@ -14750,6 +14780,7 @@ def _web_pools_payload(current_keys=None, protocols=None, include_summary=False,
     )
     if worker_payload is not None:
         return _overlay_live_pool_status(worker_payload)
+    key_pools = _key_pools_read_snapshot(current_keys)
     if _background_task_economy_mode():
         log_key = 'Web pool payload light fallback'
         now = time.time()
@@ -15166,7 +15197,8 @@ def _active_mode_status_snapshot_from_base(
                     active_status = _light_cached_protocol_status_for_key(
                         proxy_mode,
                         current_keys.get(proxy_mode, ''),
-                        key_probe_cache=_load_light_key_probe_cache(),
+                        key_probe_cache=(light_key_probe_cache if light_key_probe_cache is not None
+                                         else _load_light_key_probe_cache()),
                         youtube_proto=_light_youtube_route_protocol(),
                         custom_checks=custom_checks,
                         route_states=route_states,

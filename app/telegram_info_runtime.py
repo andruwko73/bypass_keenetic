@@ -61,6 +61,9 @@ def telegram_information_html(version='', router_ip='192.168.1.1', port=8080,
     lines += ['• Обновление и откат из сохранённой копии.', '',
               f'<a href="{github}">Подробности и инструкция на GitHub</a>',
               f'<a href="{panel}">Веб-интерфейс в локальной сети</a>']
+    lines.append('Если Chrome на Android показывает ERR_LOCAL_NETWORK_PERMISSION_MISSING, '
+                 'проверьте домашний Wi-Fi и разрешение Chrome на доступ к локальной сети '
+                 'или устройствам поблизости в настройках телефона.')
     if default_address:
         lines.append('Адрес панели указан по умолчанию; при другой LAN-сети используйте адрес своего роутера.')
     return '\n'.join(lines)

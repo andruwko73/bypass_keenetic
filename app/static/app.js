@@ -1883,6 +1883,7 @@
                 const probeText = {ok: 'работал', warn: 'был нестабилен', fail: 'не работал', unknown: 'не был проверен'}[lastResultState(row.probe_tg)] || 'проверялся';
                 title += '; полная проверка: ' + probeText;
             }
+            if (row && row.probe_note) title += ' · ' + row.probe_note;
             if (isTelegram && row && row.tg_reason_code) {
                 title += '; причина: ' + String(row.tg_reason_code).replace(/_/g, ' ');
             }

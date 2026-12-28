@@ -112,6 +112,8 @@ HEALTH = (
     "cpu_percent",
     "bot_rss_kb",
     "xray_rss_kb",
+    "temporary_rss_kb",
+    "persistent_rss_kb",
     "flash_free_kb",
     "flash_total_kb",
     "flash_used_kb",
@@ -482,10 +484,12 @@ class Bridge:
         state = select(
             h.get("memory_state"), ("normal", "economy", "warning", "danger"), "unknown"
         )
-        # The background RSS limit is advisory for interactive actions.
-        blocked = state in ("warning", "danger") or (
-            state == "unknown" and bool(h.get("memory_guard_active"))
+        policy = select(
+            h.get("memory_write_policy"),
+            ("ready", "limited", "pause", "critical", "unknown"),
+            "ready" if state in ("normal", "economy") else "unknown",
         )
+        blocked = policy in ("pause", "critical", "unknown")
         available, slow = (
             number(h.get("available_kb")),
             number(h.get("memory_slow_available_kb")),
@@ -494,6 +498,8 @@ class Bridge:
             {k: number(h.get(k)) for k in HEALTH},
             memory=state,
             pressure=blocked,
+            policy=policy,
+            measured=h.get("health_processes_measured") is not False,
             background_rss=bool(
                 state == "economy"
                 and available
@@ -509,27 +515,27 @@ class Bridge:
             ),
         )
 
-    def check_memory(self):
-        # A web snapshot can be stale. For writes verify the two blocking
-        # conditions directly via /proc, without probing the network.
-        h = self.health()
-        if h["memory"] == "unknown" or not hasattr(self.b, "router_health"):
-            require(not h["pressure"], 503, "memory")
+    def check_memory(self, op="", args=None):
+        # Called both when preparing the intent and under mutation_gate on execution.
+        if not hasattr(self.b, "router_health"):
+            require(not self.health()["pressure"], 503, "memory")
             return
-        from router_health_runtime import classify_memory_pressure
+        from router_health_runtime import interactive_memory_policy
 
-        available = self.b._available_memory_kb()
-        rss = self.b._process_rss_kb()
-        if not available or not rss:
-            require(not h["pressure"] and not h["stale"], 503, "unavailable")
-            return
-        live = classify_memory_pressure(
-            available_kb=available,
-            bot_rss_kb=rss,
-            guard_program_rss_kb=0,
-            limits=self.b.router_health.memory_limits,
+        policy = interactive_memory_policy(
+            self.b._available_memory_kb(),
+            self.b._process_rss_kb(),
+            self.b.router_health.memory_limits,
         )
-        require(live["state"] not in ("warning", "danger"), 503, "memory")
+        require(policy != "unknown", 503, "unavailable")
+        require(policy not in ("pause", "critical"), 503, "memory")
+        heavy = op in (
+            "pool_import", "pool_probe", "pool_resume", "pool_subscription_refresh",
+            "service_profile_apply", "route_intersections_resolve", "route_diagnostics/run",
+        ) or (op == "command" and (args or {}).get("command") in ("update", "rollback_update"))
+        if heavy:
+            require(policy == "ready", 503, "reserve")
+            require(not self.b._get_pool_probe_progress().get("running"), 409, "busy")
 
     def journal(self, mode):
         b = self.b
@@ -597,6 +603,7 @@ class Bridge:
         ]
 
     def pool(self, proto, info):
+        from probe_cache import probe_diagnostics
         b = self.b
         active = b._load_current_keys()
         pools = b._key_pools_read_snapshot(active)
@@ -640,8 +647,15 @@ class Bridge:
             )
 
         def details(row):
-            if row is not None:
+            if row is not None and "extra" not in row:
                 probe = cache.get(b._hash_key(values[row["index"] - 1])) or {}
+                if probe:
+                    row["evidence"] = probe_diagnostics(probe, compact=True)
+                if (row["active"] and getattr(b, "bot_ready", False)
+                        and getattr(b, "bot_polling", False)
+                        and getattr(b, "_telegram_route_protocol", lambda: None)() == proto):
+                    row["polling"] = True
+                    row.update(tg="ok", tg_ts=int(time.time()))
                 states = web.web_custom_probe_states(probe, checks)
                 row["extra"] = [
                     select(states.get(v.get("id")), ("ok", "warn", "fail"), "unknown")
@@ -688,11 +702,12 @@ class Bridge:
         batch = info.get("batch") == "1"
         limit = 128 if batch else 25
         result = dict(
+            assigned_count=(b._manual_route_count(proto, core, checks) if hasattr(b, "_manual_route_count") else 0),
             core=core,
             partial=partial,
             checks=self.check_labels(checks),
             current=details(next((r for r in rows if r["active"]), None)),
-            rows=[details(r) for r in filtered[offset : offset + limit]],
+            rows=[],
             count=len(filtered),
             counts=[len(pools.get(p, [])) for p in PROTOS],
             revision=revision,
@@ -703,13 +718,19 @@ class Bridge:
                 "pool-order", revision, [r["index"] for r in filtered],
                 core, partial, result["checks"],
             )
-            # Keep each response within Handler.reply's 64 KiB budget, including
-            # multibyte key names and optional service checks.
-            rows = result["rows"]
-            while len(rows) > 1 and len(
-                json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
-            ) > 65536:
-                del rows[len(rows) // 2 :]
+        # Count UTF-8 bytes as rows are added. Avoid repeatedly encoding the
+        # entire pool and holding details for rows that won't be sent.
+        def size(obj):
+            return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode())
+
+        remaining = 65536 - size(result)
+        for candidate in filtered[offset : offset + limit]:
+            item = details(candidate)
+            remaining -= size(item) + bool(result["rows"])
+            if remaining < 0:
+                require(bool(result["rows"]), 413, "limit")
+                break
+            result["rows"].append(item)
         return result
 
     def catalog(self):
@@ -992,7 +1013,7 @@ class Bridge:
                 )
             )
         if op not in ("pool_probe_cancel", "route_diagnostics/cancel"):
-            self.check_memory()
+            self.check_memory(op, args)
         p = args.get("type") or "vless"
         page = args.get("page", "0")
         snap = self.snapshot(

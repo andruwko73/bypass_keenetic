@@ -139,7 +139,9 @@ def pool_probe_text(probe):
         badges.append(f'{YOUTUBE_BUTTON_ICON}\u274c')
     if not badges:
         return '\u043d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u044f\u043b\u0441\u044f'
-    return ' '.join(badges)
+    from probe_cache import probe_diagnostics
+    note = probe_diagnostics(probe)['probe_note']
+    return ' '.join(badges) + (' · ' + note if note else '')
 
 
 def pool_probe_button_text(probe):

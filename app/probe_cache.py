@@ -186,9 +186,8 @@ def _read_key_probe_cache_file(path):
     for key, entry in value.items():
         if not isinstance(entry, dict) or entry.get('schema') not in KEY_PROBE_COMPAT_SCHEMA_VERSIONS:
             continue
-        normalized = dict(entry)
-        normalized['schema'] = KEY_PROBE_CACHE_SCHEMA_VERSION
-        result[key] = normalized
+        entry['schema'] = KEY_PROBE_CACHE_SCHEMA_VERSION
+        result[key] = entry
     return result
 
 
@@ -431,6 +430,88 @@ def _entry_timestamp(entry):
         return float((entry or {}).get('ts', 0))
     except (TypeError, ValueError):
         return 0
+
+
+def probe_failure_label(message):
+    """Classify explicit evidence only. An endpoint timeout cannot identify a bad key."""
+    detail = str(message or '').lower()[:240]
+    for tokens, label in (
+        (('unsupported', 'not supported', 'не поддерживается'), 'Неподдерживаемый параметр'),
+        (('parse error', 'invalid uri', 'invalid config'), 'Ошибка формата'),
+        (('proxy_dns', 'server_dns'), 'DNS сервера'),
+        (('target_dns', 'destination_dns'), 'DNS цели'),
+        (('getaddrinfo', 'name resolution', 'resolve host'), 'Ошибка DNS'),
+        (('certificate', 'sslerror', 'tls_error'), 'Ошибка TLS'),
+        (('quic', 'udp timeout'), 'Ошибка UDP или QUIC'),
+        (('connection refused', 'tcp reset'), 'Ошибка TCP'),
+        (('timeout', 'timed out'), 'Истекло время проверки'),
+        (('http_status', 'http 4', 'http 5'), 'Ответ HTTP'),
+    ):
+        if any(token in detail for token in tokens):
+            return label
+    return 'нет подтверждения'
+
+
+def probe_diagnostics(entry, now=None, *, compact=False):
+    """Only safe classifications and measured times. Never forward exception text."""
+    entry = entry if isinstance(entry, dict) else {}
+    now = time.time() if now is None else now
+
+    def stamp(field):
+        v = entry.get(field)
+        return int(v) if type(v) in (int, float) and 0 < v <= now else 0
+
+    source = entry.get('tg_source')
+    if source not in ('screening', 'live_polling', 'runtime', 'runtime_confirm'):
+        source = 'unknown'
+    code = _stored_telegram_reason_code(entry.get('tg_error_code'))
+    reason = {
+        'connect_timeout': 'Тайм-аут подключения', 'read_timeout': 'Тайм-аут ответа',
+        'timeout': 'Истекло время проверки', 'tls_error': 'Ошибка TLS',
+        'http_status': 'Ответ HTTP', 'api_invalid': 'Некорректный ответ API',
+    }.get(code, 'Причина не определена')
+    tg, yt = stamp('tg_checked_ts'), stamp('yt_checked_ts')
+    pair = stamp('pair_checked_ts')
+    screening = stamp('screened_ts')
+    last = max(stamp('tg_success_ts'), stamp('yt_success_ts'), stamp('runtime_confirmed_ts'))
+    if compact:
+        # Keep the 64 KiB Mini App response small. Format timestamps on the client.
+        failure = reason if entry.get('tg_ok') is False else ''
+        youtube = probe_failure_label(entry.get('yt_last_error')) if entry.get('yt_ok') is False else ''
+        stale = []
+        for ts, field in ((tg, 'tg_ok'), (yt, 'yt_ok')):
+            ok = entry.get(field)
+            stale.append(type(ok) is bool and (not ts or now - ts >= (
+                KEY_PROBE_CACHE_TTL if ok else KEY_PROBE_FAILURE_TTL)))
+        return [source, pair, last, yt, screening, failure, youtube, *stale, bool(entry.get('timeout'))]
+    text = []
+    if source == 'live_polling':
+        text.append('Опрос Telegram')
+    elif source == 'screening':
+        text.append('Проверка пула')
+    elif source != 'unknown':
+        text.append('Проверка маршрута')
+    def when(t):
+        return time.strftime('%d.%m %H:%M', time.localtime(t))
+    if pair:
+        text.append('Оба сервиса ' + when(pair))
+    if screening and screening != pair:
+        text.append('Пул ' + when(screening))
+    if last:
+        text.append('Последний успех ' + when(last))
+    if entry.get('timeout'):
+        text.append('Истекло время проверки')
+    for field, ts, name in (('tg_ok', tg, 'Telegram'), ('yt_ok', yt, 'YouTube')):
+        ok = entry.get(field)
+        if type(ok) is not bool:
+            continue
+        if not ts or now - ts >= (KEY_PROBE_CACHE_TTL if ok else KEY_PROBE_FAILURE_TTL):
+            text.append(name + (' — прошлый результат' if ts else ' — время неизвестно'))
+        if not ok and not entry.get('timeout'):
+            failure = reason if field == 'tg_ok' else probe_failure_label(entry.get('yt_last_error'))
+            text.append(name + ' — ' + failure)
+    return dict(pair_ts=pair, last_success_ts=last, yt_checked_ts=yt,
+                probe_note=' · '.join(text))
 
 
 def key_probe_age_seconds(entry, now=None):
@@ -783,6 +864,15 @@ def update_key_probe_cache_entry(
         changed or not previous_ts or now - previous_ts >= float(min_write_interval or 0)
     )
     if (timeout or has_probe_value) and may_refresh and (not skipped_downgrade or changed):
+        # A Telegram poll must never renew a YouTube result (or the other way round).
+        if yt_ok is not None and allow_quality_update:
+            entry['yt_checked_ts'] = now
+        if tg_ok is True and telegram_update_applied:
+            entry['tg_success_ts'] = now
+        if yt_ok is True and allow_quality_update:
+            entry['yt_success_ts'] = now
+        if tg_ok is not None and telegram_update_applied and yt_ok is not None and allow_quality_update:
+            entry['pair_checked_ts'] = now
         if entry.get('last_probe_kind') != normalized_verification_kind:
             entry['last_probe_kind'] = normalized_verification_kind
             changed = True
