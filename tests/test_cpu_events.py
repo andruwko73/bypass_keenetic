@@ -422,3 +422,190 @@ hysteria2_key_path=test
                      ' -m set --match-set unblockhy2 dst -j REDIRECT --to-ports ' + port
                      for proto in ['tcp', 'udp']]
         assert actual == expected
+
+
+def test_mixed_subnets_ignore_only_unrelated_host_churn(tmp_path):
+    a, b, u = 'unblockvless', 'unblockvless2', 'unblockvlessudp'
+    fixed = {a: ['10.44.0.0/16', '198.51.100.4', '203.0.113.7'],
+             b: ['198.51.100.4', '192.0.2.0/24'], u: ['192.0.2.12']}
+    changed = {**fixed, a: fixed[a][:-1] + ['203.0.113.8']}
+    cases = [fixed, changed, {**fixed, b: list(reversed(fixed[b]))},
+             {**fixed, a: fixed[a] + ['192.0.2.1']},
+             {**fixed, b: fixed[b] + ['10.44.255.255']},
+             {**fixed, b: fixed[b] + ['203.0.113.7']},
+             {**fixed, b: fixed[b][1:]},
+             {**fixed, b: ['198.51.100.4', '192.0.2.0/25']},
+             {**fixed, 'unblockvlesspriority': ['203.0.113.7']},
+             {**fixed, 'unblockvless6': ['2001:db8::1']}]
+    got = signatures(tmp_path, [dump(x) for x in cases])
+    assert 'error' not in got
+    assert got[0] == got[1] == got[2]
+    assert all(x != got[0] for x in got[3:])
+
+
+def test_mixed_schedule_and_deadline(tmp_path):
+    commands = []
+    for n in range(17):
+        entries = {'unblockvless': ['10.77.0.0/16', '192.0.2.3', f'203.0.113.{n}'],
+                   'unblockvless2': ['192.0.2.3']}
+        (tmp_path / f's{n}').write_bytes(dump(entries).encode())
+        commands.append(f'data=s{n} clock={1000+n*60}\ntick')
+    script = sched() + """
+tick() {
+    if runtime_dedupe_due; then
+        echo "$clock"
+        mark_runtime_dedupe_done || exit 2
+    fi
+}
+""" + '\n'.join(commands)
+    assert run(tmp_path, 'BYPASS_RUNTIME_DEDUPE_FAST=0\n' + script) == [
+        str(1000+n*60) for n in range(17)]
+    (tmp_path / 'state').unlink()
+    assert run(tmp_path, script) == ['1000', '1900']
+
+
+def test_batched_route_stat_matches_separate_reads(tmp_path):
+    reader = SCHED[SCHED.index('route_file_signature()'):SCHED.index('ipset_members_signature()')]
+    inputs = ['one list', 'two', 'three', 'four', 'five', 'six']
+    for index, name in enumerate(inputs):
+        (tmp_path / name).write_bytes(b'x' * index)
+    actual = run(tmp_path, reader + """
+set -- 'one list' two three four five six
+individual() {
+    for name in "$@"; do
+        printf ';%s' "$(route_file_signature "$name")"
+    done
+}
+reference=$(individual "$@")
+stat() { echo call >>calls; command stat "$@"; }
+test "$reference" = "$(route_files_signature "$@")" || exit 2
+wc -l <calls
+stat() {
+    if [ "$#" -gt 3 ]; then echo 123:9; return 0; fi
+    command stat "$@"
+}
+test "$reference" = "$(route_files_signature "$@")" || exit 3
+test "$(individual "$@" missing)" = "$(route_files_signature "$@" missing)" || exit 4
+stat() { if [ "$#" -gt 3 ]; then return 1; fi; command stat "$@"; }
+test "$reference" = "$(route_files_signature "$@")" || exit 5
+echo ok
+""")
+    assert [s.strip() for s in actual] == ['1', 'ok']
+
+
+def test_overlap_boundaries_and_transport_isolation(tmp_path):
+    import ipaddress
+    pairs = []
+    for n in (0, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32):
+        network = ipaddress.ip_network(f'10.82.127.65/{n}', strict=False)
+        for addr in {network.network_address, network.broadcast_address}:
+            a = {'unblocktroj': [str(network)], 'unblockvmess': ['240.0.0.1']}
+            b = {**a, 'unblockvmess': ['240.0.0.1', str(addr)]}
+            pairs.extend([dump(a), dump(b)])
+    got = signatures(tmp_path, pairs)
+    assert 'error' not in got
+    assert all(a != b for a, b in zip(got[::2], got[1::2]))
+    covered = {'unblockvless': ['192.0.2.0/24'], 'unblockvmessudp': ['192.0.2.5']}
+    same_transport = {**covered, 'unblockvlessudp': ['192.0.2.0/24']}
+    cases = [dump(covered), dump({**covered, 'unblockvmessudp': ['192.0.2.7']}),
+             dump(same_transport), dump({**same_transport, 'unblockvmessudp': ['192.0.2.7']})]
+    a, b, c, d = signatures(tmp_path, cases)
+    assert a == b and c != d and 'error' not in (a, b, c, d)
+
+
+def test_host_inside_own_prefix_and_shared_prefix(tmp_path):
+    def group(addr, another):
+        return dump({'unblocksh': ['10.0.0.0/8', '10.8.2.0/24', addr],
+                     'unblockvless2': another})
+    got = signatures(tmp_path, [group(host, others)
+        for others in ([], ['10.8.2.0/24'], ['10.8.0.0/16'], ['10.0.0.0/8'],
+                       ['10.8.2.19'], ['10.8.2.0/33'])
+        for host in ['10.8.2.19', '10.8.2.20']])
+    assert 'error' not in got and got[0] == got[1]
+    assert all(x != y for x, y in zip(got[2::2], got[3::2]))
+
+
+def test_deletions_require_recheck_even_if_dns_readds_same_conflict(tmp_path):
+    block = SCHED[SCHED.index('run_runtime_dedupe() {'):SCHED.index('run_scheduler_loop() {')]
+    worker = SCHED.split('from service_routes import cleanup_runtime_service_route_intersections', 1)[1]
+    worker = worker.split('\nPY\n', 1)[0]
+    with pytest.raises(SystemExit) as changed:
+        exec(worker, {'cleanup_runtime_service_route_intersections': lambda **kw: {'deleted_members': 1}})
+    assert changed.value.code == 3
+    lines = run(tmp_path, block + """
+DEDUP_INTERVAL_SECONDS=60
+RUNTIME_DEDUPE_STATE_FILE=state
+acquire_runtime_dedupe_lock() { return 0; }
+cleanup_runtime_dedupe_lock() { :; }
+runtime_dedupe_due() { return 0; }
+apply_vless_priority_domain_ips_if_due() { :; }
+mark_runtime_dedupe_done() { echo done >state; }
+run_service_runtime_dedupe() { return "$rc"; }
+echo pending >state
+rc=3
+run_runtime_dedupe
+test ! -e state || exit 2
+rc=0
+run_runtime_dedupe
+cat state
+""")
+    assert lines == ['done']
+
+
+def test_mobile_push_snapshot_limits_probes_and_preserves_operations(tmp_path):
+    ports = HOOK[HOOK.index('mobile_push_direct_ports()'):HOOK.index('mobile_push_port_is_direct()')]
+    block = HOOK[HOOK.index('mobile_push_redirect_candidates()'):HOOK.index('remove_vless_tcp_forward_guard()')]
+    # Use only simulated kernel state. A duplicate can still be present
+    # between reading the snapshot and checking the actual rule.
+    shell = ports + block.replace('iptables-save -t nat', 'dump_nat -t nat') + """
+ensure_mobile_push_conntrack_timeout() { :; }
+telegram_route_protocol() { echo vless; }
+telegram_call_target_port() { echo 10812; }
+dump_nat() { cat snapshot; return "$status"; }
+delete_redirect_rule() {
+    echo "delete $*"
+    left=$((left-1))
+}
+iptables() {
+    case "$*" in
+        *"-C PREROUTING"*"--match-set "*)
+            calls=$((calls+1))
+            case "$*" in
+                *"--match-set unblockvless2 dst --dport 5223 -j REDIRECT --to-ports 10814")
+                    [ "$left" -gt 0 ]; return ;;
+            esac
+            return 1 ;;
+        *"-C PREROUTING"*) return 1 ;;
+        *"-I PREROUTING"*) echo "insert $*" ;;
+        *) exit 11 ;;
+    esac
+}
+calls=0
+refresh_mobile_push_priority
+echo "$calls"
+"""
+    header = '*nat\n:PREROUTING ACCEPT [0:0]\n'
+    rule = ('-A PREROUTING -p tcp -m set --match-set unblockvless2 dst '
+            '-m tcp --dport 5223 -j REDIRECT --to-ports 10814\n')
+    other = rule.replace('unblockvless2', 'unblockvless').replace('5223', '5222')
+    def apply(data, status=0, left=2):
+        (tmp_path / 'snapshot').write_bytes(data.encode())
+        lines = run(tmp_path, f'status={status} left={left}\n' + shell)
+        return lines[:-1], int(lines[-1])
+    data = header + rule * 2 + other + 'COMMIT\n'
+    expected, slow_checks = apply(data, status=1)
+    assert slow_checks == 182
+    assert sum(x.startswith('delete ') for x in expected) == 2
+    assert sum(x.startswith('insert ') for x in expected) == 10
+    assert apply(data) == (expected, 4)
+    assert apply(data, left=0) == (expected[2:], 2)
+    assert apply(header + 'COMMIT\n', left=0) == (expected[2:], 0)
+    six = header + ''.join(other.replace('unblockvless', name) for name in (
+        'unblockvless', 'unblockvless2', 'unblocksh', 'unblockvmess', 'unblocktroj',
+        'unblockhy2')) + 'COMMIT\n'
+    assert apply(six, left=0) == (expected[2:], 6)
+    assert apply(six, status=1, left=0) == (expected[2:], 180)
+    for broken in [header + other, '*nat\nCOMMIT\n', header + 'malformed\nCOMMIT\n',
+                   data.replace('--dport', '--destination-port'),
+                   header + rule.replace('10814', '10814-10815') + 'COMMIT\n']:
+        assert apply(broken) == (expected, slow_checks)

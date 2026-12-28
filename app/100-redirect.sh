@@ -1312,6 +1312,37 @@ refresh_chrome_remote_desktop_tproxy() {
 refresh_vless_tcp_priority
 refresh_vless_priority_redirects
 
+mobile_push_redirect_candidates() (
+	# Only use a complete NAT snapshot as a negative filter. Never execute
+	# arguments from iptables-save. The caller still checks every live match.
+	set -o pipefail 2>/dev/null || exit 1
+	iptables-save -t nat 2>/dev/null | awk '
+		!NF || /^#/ { next }
+		/^\*nat$/ { if (opened || done) exit 1; opened=1; next }
+		/^COMMIT$/ { if (!opened) exit 1; done=1; opened=0; next }
+		!opened { exit 1 }
+		/^:PREROUTING / { pre=1; next }
+		/^:/ { next }
+		$1 != "-A" || NF < 3 { exit 1 }
+		$2 != "PREROUTING" { next }
+		/ --jump | --destination-port | --set / { exit 1 }
+		!/ -j REDIRECT( |$)/ { next }
+		{
+			name=""; dest=""; port=""
+			for (i=3; i<NF; i++) {
+				if ($i == "--match-set") name=$(i+1)
+				if ($i == "--dport") dest=$(i+1)
+				if ($i == "--to-ports") port=$(i+1)
+			}
+			if (name == "" || dest == "") next
+			if (name !~ /^[A-Za-z0-9_.-]+$/ || dest !~ /^[1-9][0-9]*$/ ||
+			    port !~ /^[1-9][0-9]*$/ || ++count > 256) exit 1
+			printf "%s:%s:%s ", name, dest, port
+		}
+		END { if (!done || opened || !pre) exit 1 }
+	'
+)
+
 refresh_mobile_push_priority() {
 	# Keep Telegram MTProto 5222 on the Telegram route. Android FCM 5228-5230
 	# and iOS APNs 5223 use persistent push connections; let them leave directly
@@ -1320,9 +1351,19 @@ refresh_mobile_push_priority() {
 	telegram_route="$(telegram_route_protocol)"
 	target_port="$(telegram_call_target_port "$telegram_route")"
 	[ -n "$target_port" ] || target_port=10812
+	push_indexed=0
+	if push_index="$(mobile_push_redirect_candidates)"; then
+		push_indexed=1
+	fi
 	for push_port in $(mobile_push_legacy_priority_ports); do
 		for push_set in $(mobile_push_route_sets); do
+			if [ "$push_indexed" = 1 ]; then
+				case " $push_index" in *" $push_set:$push_port:"*) ;; *) continue ;; esac
+			fi
 			for stale_port in $(mobile_push_proxy_target_ports); do
+				if [ "$push_indexed" = 1 ]; then
+					case " $push_index" in *" $push_set:$push_port:$stale_port "*) ;; *) continue ;; esac
+				fi
 				while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set "$push_set" dst --dport "$push_port" -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
 					delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set "$push_set" dst --dport "$push_port" -j REDIRECT --to-ports "$stale_port" || break
 				done

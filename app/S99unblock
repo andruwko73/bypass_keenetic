@@ -311,15 +311,13 @@ status_is_success() {
 
 refresh_current_signature() {
     signature="backend=$(detect_dns_backend);ipv6=${UNBLOCK_IPSET_IPV6_RESOLVE_ENABLED:-auto}"
-    for route_file in \
+    signature="$signature$(route_files_signature \
         "$UNBLOCK_DIR/shadowsocks.txt" \
         "$UNBLOCK_DIR/vmess.txt" \
         "$UNBLOCK_DIR/vless.txt" \
         "$UNBLOCK_DIR/vless-2.txt" \
         "$UNBLOCK_DIR/trojan.txt" \
-        "$UNBLOCK_DIR/hysteria2.txt"; do
-        signature="$signature;$(route_file_signature "$route_file")"
-    done
+        "$UNBLOCK_DIR/hysteria2.txt")"
     printf '%s\n' "$signature"
 }
 
@@ -683,6 +681,35 @@ portable_stream_signature() {
     '
 }
 
+route_files_signature() {
+    # Read all metadata with one stat per check. Fall back to individual
+    # lookups for missing files and older stat implementations.
+    if batch="$(stat -Lc '%s:%Y' "$@" 2>/dev/null)"; then
+        result=""
+        complete=1
+        for path in "$@"; do
+            if [ ! -f "$path" ] || ! IFS= read -r metadata; then
+                complete=0
+                break
+            fi
+            case "$metadata" in
+                ''|:*|*:|*:*:*|*[!0-9:]*) complete=0; break ;;
+                *:*) result="$result;$path:$metadata" ;;
+                *) complete=0; break ;;
+            esac
+        done <<EOF
+$batch
+EOF
+        if [ "$complete" = 1 ]; then
+            printf '%s' "$result"
+            return
+        fi
+    fi
+    for path in "$@"; do
+        printf ';%s' "$(route_file_signature "$path")"
+    done
+}
+
 ipset_members_signature() {
     set_name="$1"
     ipset list "$set_name" 2>/dev/null | awk '
@@ -700,8 +727,8 @@ runtime_ipset_save_signature() (
         dump=$(ipset save 2>/dev/null) || exit 1
         ipset() { printf '%s\n' "$dump"; }
     fi
-    # Keep one sorted fingerprint. A changed address in a proven disjoint
-    # group cannot change any cleanup pair. Complex groups keep every member.
+    # Ignore only isolated IPv4 hosts. Keep all subnets, hosts potentially
+    # covered by another route, and every owner of a shared address.
     # The forced deadline still starts only after a successful full worker.
     ipset save 2>/dev/null | awk -v set_list="$ROUTE_IPSET_SIGNATURE_SETS" \
         -v fast="${BYPASS_RUNTIME_DEDUPE_FAST:-1}" '
@@ -710,6 +737,33 @@ runtime_ipset_save_signature() (
             for (i=1; i<=4; i++)
                 if (octets[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octets[i]+0 > 255) return 0
             return 1
+        }
+        # Conservative buckets by whole octets. A /17 is covered by its
+        # enclosing /16, so near misses can only cause an extra check.
+        function remember_network(group, value, owner, cidr, oct, bits, k) {
+            if (split(value, cidr, "/") != 2 || !hosts_only(cidr[1]) ||
+                cidr[2] !~ /^([89]|[12][0-9]|3[0-2])$/) return 0
+            split(cidr[1], oct, "[.]")
+            bits=cidr[2]+0
+            k=group SUBSEP oct[1]
+            if (bits >= 16) k=k SUBSEP oct[2]
+            if (bits >= 24) k=k SUBSEP oct[3]
+            if (!(k in buckets)) buckets[k]=owner
+            else if (buckets[k] != owner) buckets[k]="*"
+            ranged[group]=1
+            return 1
+        }
+        function foreign_bucket(k, owner) {
+            return ((k in buckets) && buckets[k] != owner)
+        }
+        function possible_match(group, addr, owner, oct, k) {
+            if ((group SUBSEP addr) in shared) return 1
+            if (!(group in ranged)) return 0
+            split(addr, oct, "[.]")
+            k=group SUBSEP oct[1]
+            if (foreign_bucket(k, owner)) return 1
+            k=k SUBSEP oct[2]
+            return (foreign_bucket(k, owner) || foreign_bucket(k SUBSEP oct[3], owner))
         }
         BEGIN {
             split(set_list, names, " ")
@@ -733,15 +787,19 @@ runtime_ipset_save_signature() (
             row=$2 " " $3
             group=kind[$2]
             if (fast != 1 || !group || full[group]) { print row; next }
-            if (count >= 4096 || NF != 3 || !hosts_only($3)) {
+            if (++total > 4096) { fast=0; print row; next }
+            if (NF != 3) {
                 full[group]=1
                 print row
                 next
             }
-            # Only compare owners within a transport. A match, even a
-            # protected one, is decided by the complete Python analyzer.
+            if (!hosts_only($3)) {
+                if (!remember_network(group, $3, $2)) full[group]=1
+                print row
+                next
+            }
             key=group SUBSEP $3
-            if ((key in seen) && seen[key] != $2) full[group]=1
+            if ((key in seen) && seen[key] != $2) shared[key]=1
             seen[key]=$2
             rows[++count]=row
             groups[count]=group
@@ -754,10 +812,14 @@ runtime_ipset_save_signature() (
                 print "set " name
                 if (!created[name]) fast=0
             }
-            for (i=1; i<=count; i++)
-                if (fast != 1 || full[groups[i]]) print rows[i]
+            for (i=1; i<=count; i++) {
+                split(rows[i], fields, " ")
+                if (fast != 1 || full[groups[i]] ||
+                    possible_match(groups[i], fields[2], fields[1]))
+                    print rows[i]
+            }
             for (name in full) if (full[name]) print "full " name
-            print "snapshot-v2 " fast
+            print "snapshot-v3 " fast
         }
     ' | LC_ALL=C sort -u | portable_stream_signature
 )
@@ -775,9 +837,7 @@ route_content_signature() {
 
 priority_refresh_signature() {
     signature="domains=$VLESS_PRIORITY_DOMAINS;contents=$(route_content_signature "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt")"
-    for route_file in "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt"; do
-        signature="$signature;$(route_file_signature "$route_file")"
-    done
+    signature="$signature$(route_files_signature "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt")"
     printf '%s\n' "$signature"
 }
 
@@ -811,15 +871,13 @@ mark_priority_refresh_done() {
 
 runtime_dedupe_signature() {
     signature="status_updated_at=$(status_updated_at)"
-    for route_file in \
+    signature="$signature$(route_files_signature \
         "$UNBLOCK_DIR/shadowsocks.txt" \
         "$UNBLOCK_DIR/vmess.txt" \
         "$UNBLOCK_DIR/vless.txt" \
         "$UNBLOCK_DIR/vless-2.txt" \
         "$UNBLOCK_DIR/trojan.txt" \
-        "$UNBLOCK_DIR/hysteria2.txt"; do
-        signature="$signature;$(route_file_signature "$route_file")"
-    done
+        "$UNBLOCK_DIR/hysteria2.txt")"
     runtime_ipsets=$(runtime_ipset_signature) || return 1
     [ -n "$runtime_ipsets" ] || return 1
     content=$(route_content_signature "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" "$UNBLOCK_DIR/trojan.txt" "$UNBLOCK_DIR/hysteria2.txt")
@@ -891,6 +949,10 @@ if deleted or failed:
     )
 if failed:
     raise SystemExit(1)
+# DNS can add the conflict again before the next tick. Do not acknowledge
+# the snapshot taken before the deletion.
+if deleted:
+    raise SystemExit(3)
 PY
 }
 
@@ -949,6 +1011,8 @@ run_runtime_dedupe() {
         # The scheduler interval bounds retries. Changed input is never skipped.
         if run_service_runtime_dedupe; then
             mark_runtime_dedupe_done || true
+        elif [ "$?" -eq 3 ]; then
+            rm -f "$RUNTIME_DEDUPE_STATE_FILE" || true
         fi
     fi
     apply_vless_priority_domain_ips_if_due
