@@ -229,7 +229,7 @@ def _shared_route_entry(kind, entry, route_entry_pairs, *, entries=None, message
     }
 
 
-def _command_text(args, *, run_command=subprocess.run, timeout=3):
+def _command_text(args, *, run_command=subprocess.run, timeout=3, strict=False):
     try:
         result = run_command(
             args,
@@ -240,6 +240,12 @@ def _command_text(args, *, run_command=subprocess.run, timeout=3):
             check=False,
         )
     except Exception:
+        if strict:
+            raise RuntimeError('ipset snapshot unavailable') from None
+        return ''
+    if getattr(result, 'returncode', 0):
+        if strict:
+            raise RuntimeError('ipset snapshot incomplete')
         return ''
     return result.stdout or ''
 
@@ -260,22 +266,34 @@ def _read_ipset_members(set_name, *, run_command=subprocess.run):
     return members
 
 
-def read_runtime_ipset_members_map(set_names, *, run_command=subprocess.run):
+def read_runtime_ipset_members_map(set_names, *, run_command=subprocess.run, strict=False):
     wanted = {str(name or '').strip() for name in set_names or [] if str(name or '').strip()}
     members_by_set = {name: set() for name in wanted}
     if not wanted:
         return members_by_set
-    text = _command_text(['ipset', 'save'], run_command=run_command)
+    text = _command_text(['ipset', 'save'], run_command=run_command, strict=strict)
     if text:
+        created = set()
         snapshot_format = False
         for raw_line in text.splitlines():
             parts = raw_line.strip().split()
+            if strict and parts:
+                if len(parts) < 3 or parts[0] not in ('create', 'add'):
+                    raise RuntimeError('invalid ipset record')
+                if parts[0] == 'create':
+                    if parts[1] in created:
+                        raise RuntimeError('duplicate ipset header')
+                    created.add(parts[1])
+                elif parts[1] not in created:
+                    raise RuntimeError('missing ipset header')
             if len(parts) >= 2 and parts[0] in ('create', 'add'):
                 snapshot_format = True
             if len(parts) >= 3 and parts[0] == 'add' and parts[1] in wanted:
                 members_by_set[parts[1]].add(parts[2])
         if snapshot_format:
             return members_by_set
+    if strict:
+        raise RuntimeError('missing ipset snapshot')
     return {
         name: _read_ipset_members(name, run_command=run_command)
         for name in wanted
@@ -486,7 +504,7 @@ def _file_network_overlap_issues(entries_by_route, max_issues):
     return issues
 
 
-def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subprocess.run):
+def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subprocess.run, strict=False):
     set_names = {
         set_name
         for sets in ROUTE_IPSET_SETS.values()
@@ -497,7 +515,7 @@ def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subproces
         for sets_by_kind in ROUTE_PRIORITY_IPSET_SETS.values()
         for set_name in sets_by_kind.values()
     )
-    members_by_set = read_runtime_ipset_members_map(set_names, run_command=run_command)
+    members_by_set = read_runtime_ipset_members_map(set_names, run_command=run_command, strict=strict)
     priority_members = {}
     for route, sets_by_kind in ROUTE_PRIORITY_IPSET_SETS.items():
         for kind, set_name in sets_by_kind.items():
@@ -550,13 +568,13 @@ def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subproces
     return issues
 
 
-def analyze_runtime_route_intersections(*, run_command=subprocess.run):
+def analyze_runtime_route_intersections(*, run_command=subprocess.run, strict=False):
     """Maintenance report independent of static/UI report limits.
 
     Service attribution and overlap safety rules are shared with the full report.
     Deletion callers still re-read current members before each cleanup pair.
     """
-    issues = _runtime_ipset_intersections(run_command=run_command)
+    issues = _runtime_ipset_intersections(run_command=run_command, strict=strict)
     if issues:
         service_index = _service_match_index()
         match_cache = {}

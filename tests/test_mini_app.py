@@ -224,6 +224,29 @@ def test_refuse(kind):
         )
 
 
+def test_owner_status_requires_live_local_mini_app():
+    from bk_mini.server import Runtime
+    service = Runtime.__new__(Runtime)
+    service.access = SimpleNamespace(owner=42)
+    service.available = lambda: True
+    service.httpd = SimpleNamespace(fileno=lambda: 19)
+    service.server_thread = SimpleNamespace(is_alive=lambda: True)
+    assert service.running_for_owner()
+    service.access.owner = 0
+    assert not service.running_for_owner()
+    service.access.owner = 42
+    service.available = lambda: False
+    assert not service.running_for_owner()
+    service.available = lambda: True
+    service.server_thread.is_alive = lambda: False
+    assert not service.running_for_owner()
+    service.server_thread.is_alive = lambda: True
+    service.httpd.fileno = lambda: -1
+    assert not service.running_for_owner()
+    service.httpd = None
+    assert not service.running_for_owner()
+
+
 def test_session_limits():
     t = [1000]
     a = Access("unit", 42, clock=lambda: t[0], tick=lambda: t[0])

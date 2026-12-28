@@ -174,6 +174,8 @@ def _topbar_status_item(status, router_health, pool_summary_note, enable_key_poo
     tone, title, text = _attention_items(status, router_health, pool_summary_note, enable_key_pool, enable_telegram)[0]
     if tone == 'ok' and enable_telegram:
         title = 'Telegram-бот работает' if bot_polling else 'Telegram API отвечает'
+        if bot_ready and bot_polling and status.get('mini_running') is True:
+            title = 'Telegram-бот и mini app работают'
         text = 'Память роутера в норме'
     return tone, title, text
 

@@ -15033,6 +15033,9 @@ def _web_render_status_with_polling_guard(status, protocol_statuses, app_runtime
     if not (_app_mode_telegram_enabled(app_runtime_mode) and bot_ready):
         return status, protocol_statuses
     guarded_status = dict(status or {})
+    # Older optional packages do not report readiness. Never infer it from a file.
+    mini_running = getattr(_mini, 'running_for_owner', None)
+    guarded_status['mini_running'] = bool(bot_polling and mini_running and mini_running())
     guarded_status['state_label'] = _telegram_state_label()
 
     guarded_protocols = dict(protocol_statuses or {})

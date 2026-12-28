@@ -704,7 +704,7 @@ def _runtime_cleanup_pairs_for_issue(issue, target_protocol):
     return pairs
 
 
-def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run):
+def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=False, check_routes=None):
     import route_intersections
 
     loser_set = pair.get('loser_set') or ''
@@ -714,7 +714,7 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run):
     winner_priority_set = _runtime_priority_set(pair.get('winner_route'), kind)
     members = route_intersections.read_runtime_ipset_members_map(
         (loser_set, winner_set, loser_priority_set, winner_priority_set),
-        run_command=run_command,
+        run_command=run_command, strict=strict,
     )
     loser_members = members.get(loser_set, set())
     winner_members = members.get(winner_set, set())
@@ -734,6 +734,10 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run):
         ]
     deleted = 0
     failed = 0
+    # Check the targets again after reading the live pair. An edit must
+    # invalidate this plan and leave the scheduler deadline untouched.
+    if delete_members and check_routes is not None and not check_routes():
+        raise RuntimeError('route assignments changed during cleanup')
     for member in delete_members:
         if _runtime_command_ok(['ipset', 'del', loser_set, member], run_command=run_command):
             deleted += 1
@@ -755,12 +759,13 @@ def cleanup_runtime_service_route_intersections(
     service_items=None,
     unblock_dir=UNBLOCK_DIR,
     include_runtime=True,
+    strict=False,
     run_command=subprocess.run,
 ):
     if report is None:
         import route_intersections
         report = (route_intersections.analyze_runtime_route_intersections(
-            run_command=run_command,
+            run_command=run_command, strict=strict,
         ) if include_runtime else {'issues': []})
     service_item_ids = route_entries = None
     pair_keys = set()
@@ -822,8 +827,14 @@ def cleanup_runtime_service_route_intersections(
                 pair_plans.append(pair)
                 planned_services.add(service_key)
 
+    def routes_unchanged():
+        return route_entries == _read_all_routes(unblock_dir)
+
     applied = [
-        _delete_runtime_pair_overlaps(pair, run_command=run_command)
+        _delete_runtime_pair_overlaps(
+            pair, run_command=run_command, strict=strict,
+            check_routes=routes_unchanged if strict else None,
+        )
         for pair in pair_plans
     ]
     return {

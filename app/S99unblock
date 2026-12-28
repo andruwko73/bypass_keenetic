@@ -700,25 +700,66 @@ runtime_ipset_save_signature() (
         dump=$(ipset save 2>/dev/null) || exit 1
         ipset() { printf '%s\n' "$dump"; }
     fi
-    {
-        awk -v set_list="$ROUTE_IPSET_SIGNATURE_SETS" '
-            BEGIN {
-                split(set_list, names, " ")
-                for (idx in names) {
-                    if (names[idx] != "") print "set " names[idx]
-                }
+    # Keep one sorted fingerprint. A changed address in a proven disjoint
+    # group cannot change any cleanup pair. Complex groups keep every member.
+    # The forced deadline still starts only after a successful full worker.
+    ipset save 2>/dev/null | awk -v set_list="$ROUTE_IPSET_SIGNATURE_SETS" \
+        -v fast="${BYPASS_RUNTIME_DEDUPE_FAST:-1}" '
+        function hosts_only(address, octets, i) {
+            if (split(address, octets, "[.]") != 4) return 0
+            for (i=1; i<=4; i++)
+                if (octets[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octets[i]+0 > 255) return 0
+            return 1
+        }
+        BEGIN {
+            split(set_list, names, " ")
+            for (i in names) if (names[i] != "") wanted[names[i]]=1
+            n=split("unblocksh unblockvmess unblockvless unblockvless2 unblocktroj unblockhy2", base, " ")
+            for (i=1; i<=n; i++) {
+                kind[base[i]]="tcp"
+                kind[base[i] "udp"]="udp"
             }
-        '
-        ipset save 2>/dev/null | awk -v set_list="$ROUTE_IPSET_SIGNATURE_SETS" '
-            BEGIN {
-                split(set_list, names, " ")
-                for (idx in names) {
-                    if (names[idx] != "") wanted[names[idx]] = 1
-                }
+            for (name in kind) if (!(name in wanted)) fast=0
+        }
+        $1 == "create" && ($2 in wanted) {
+            if (NF < 3 || created[$2]++) bad=1
+            print $0
+            if ($2 in kind && ($3 != "hash:net" && $3 != "hash:ip" || /family inet6/))
+                full[kind[$2]]=1
+            next
+        }
+        $1 == "add" && ($2 in wanted) {
+            if (NF < 3 || !created[$2]) bad=1
+            row=$2 " " $3
+            group=kind[$2]
+            if (fast != 1 || !group || full[group]) { print row; next }
+            if (count >= 4096 || NF != 3 || !hosts_only($3)) {
+                full[group]=1
+                print row
+                next
             }
-            $1 == "add" && ($2 in wanted) { print $2 " " $3 }
-        '
-    } | sort -u | portable_stream_signature
+            # Only compare owners within a transport. A match, even a
+            # protected one, is decided by the complete Python analyzer.
+            key=group SUBSEP $3
+            if ((key in seen) && seen[key] != $2) full[group]=1
+            seen[key]=$2
+            rows[++count]=row
+            groups[count]=group
+            next
+        }
+        NF && (NF < 3 || ($1 != "create" && $1 != "add")) { bad=1 }
+        END {
+            if (bad || !NR) exit 1
+            for (name in wanted) {
+                print "set " name
+                if (!created[name]) fast=0
+            }
+            for (i=1; i<=count; i++)
+                if (fast != 1 || full[groups[i]]) print rows[i]
+            for (name in full) if (full[name]) print "full " name
+            print "snapshot-v2 " fast
+        }
+    ' | LC_ALL=C sort -u | portable_stream_signature
 )
 
 runtime_ipset_signature() {
@@ -793,15 +834,16 @@ runtime_dedupe_due() {
     last_signature=""
     last_run_at=0
     if [ -r "$RUNTIME_DEDUPE_STATE_FILE" ]; then
-        last_signature="$(sed -n '1p' "$RUNTIME_DEDUPE_STATE_FILE" 2>/dev/null)"
-        last_run_at="$(sed -n '2p' "$RUNTIME_DEDUPE_STATE_FILE" 2>/dev/null | tr -cd '0-9')"
-        [ -n "$last_run_at" ] || last_run_at=0
+        {
+            IFS= read -r last_signature && IFS= read -r last_run_at
+        } < "$RUNTIME_DEDUPE_STATE_FILE" || return 0
     fi
     [ -n "$signature" ] || return 0
     [ "$signature" != "$last_signature" ] && return 0
     case "$now:$last_run_at:$DEDUP_FORCE_INTERVAL_SECONDS" in
         *[!0-9:]*|0:*|*:0) return 0 ;;
     esac
+    case "$last_run_at" in ''|0*|????????????*) return 0 ;; esac
     [ "$now" -lt "$last_run_at" ] || [ $((now - last_run_at)) -ge "$DEDUP_FORCE_INTERVAL_SECONDS" ] 2>/dev/null
 }
 
@@ -838,7 +880,7 @@ run_service_runtime_dedupe() {
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - <<'PY'
 from service_routes import cleanup_runtime_service_route_intersections
 
-result = cleanup_runtime_service_route_intersections()
+result = cleanup_runtime_service_route_intersections(strict=True)
 deleted = int(result.get('deleted_members') or 0)
 failed = int(result.get('failed_members') or 0)
 if deleted or failed:

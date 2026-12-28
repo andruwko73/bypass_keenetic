@@ -258,6 +258,7 @@ class Runtime:
         self.read_lock = threading.Lock()
         self.pairing = {}
         self.httpd = None
+        self.server_thread = None
         self.menu_lock = threading.Lock()
         self.menu_worker = None
         self.menu_queue = set()
@@ -266,18 +267,27 @@ class Runtime:
     def available(self):
         return self.config["enabled"] and self.api.enabled() and self.path.exists()
 
+    def running_for_owner(self):
+        """Report local readiness without contacting Telegram or the public URL."""
+        server, worker = self.httpd, self.server_thread
+        return bool(
+            server is not None and worker is not None and worker.is_alive()
+            and server.fileno() >= 0 and self.access.owner and self.available()
+        )
+
     def start(self):
         if self.available() and not self.httpd:
             self.httpd = Upstream(
                 ("127.0.0.1", self.config["port"]), Handler, max_request_threads=3
             )
             self.httpd.runtime = self
-            threading.Thread(
+            self.server_thread = threading.Thread(
                 target=self.httpd.serve_forever,
                 daemon=True,
                 name="mini-loopback",
                 kwargs={"poll_interval": 2},
-            ).start()
+            )
+            self.server_thread.start()
             try:
                 self.queue_menu(self.access.owner)
             except RuntimeError:
@@ -477,6 +487,7 @@ class Runtime:
                     self.httpd.shutdown()
                     self.httpd.server_close()
                     self.httpd = None
+                    self.server_thread = None
                 elif op == "enable" and not self.httpd:
                     self.update(enabled=True, write=False)
                     self.access.disabled = False

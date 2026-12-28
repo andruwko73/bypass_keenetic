@@ -12170,6 +12170,15 @@ def test_telegram_bot_menu_button_smoke():
         assert guarded_payload['protocols']['vless']['label'] == 'Работает'
         assert guarded_payload['web']['api_status'] == 'Telegram-бот работает через активный ключ.'
         assert guarded_payload['bot_polling'] is True
+        assert guarded_payload['web']['mini_running'] is False
+        previous_mini = bot_module._mini
+        try:
+            bot_module._mini = type('TestMini', (), {'running_for_owner': lambda self: True})()
+            assert bot_module._web_status_payload_with_polling_guard(guarded_payload)['web']['mini_running'] is True
+            bot_module.bot_polling = False
+            assert bot_module._web_status_payload_with_polling_guard(guarded_payload)['web']['mini_running'] is False
+        finally:
+            bot_module._mini = previous_mini
         bot_module.bot_polling = False
 
         current_keys = {'vless': active_uri, 'vless2': inactive_uri}
@@ -18459,6 +18468,13 @@ def test_web_form_template_smoke():
         bot_polling=True,
     )
     assert polling_ok == ('ok', 'Telegram-бот работает', 'Память роутера в норме')
+    mini_status = {'api_status': 'Telegram-бот работает через активный ключ.', 'mini_running': True}
+    assert web_form_template._topbar_status_item(
+        mini_status, {'used_percent': 58}, '', True, bot_ready=True, bot_polling=True,
+    ) == ('ok', 'Telegram-бот и mini app работают', 'Память роутера в норме')
+    assert web_form_template._topbar_status_item(
+        mini_status, {'used_percent': 58}, '', True, bot_ready=True, bot_polling=False,
+    )[0] != 'ok'
     running_page = web_form_template.render_web_form(
         APP_BRANCH_DESCRIPTION='test',
         APP_BRANCH_LABEL='codex/test',

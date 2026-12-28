@@ -24,8 +24,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y busybox-static
           busybox ash -n app/S99telegram_bot
+          busybox ash -n app/S99unblock
+          busybox ash -n app/100-redirect.sh
           python -m pip install pytest pyTelegramBotAPI requests pysocks
-          python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py --junitxml="$RUNNER_TEMP/launcher.xml"
+          python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py tests/test_cpu_events.py --junitxml="$RUNNER_TEMP/launcher.xml"
           python -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/launcher.xml"
 
   smoke:

@@ -59,11 +59,24 @@ finish_redirect() {
     [ "$redirect_lock_acquired" = 1 ] || return 0
     rm -f "$REDIRECT_LOCK_DIR/pid" "$REDIRECT_LOCK_DIR/started_at"
     rmdir "$REDIRECT_LOCK_DIR" 2>/dev/null || return 0
-    if rmdir "$redirect_pending" 2>/dev/null && [ "${BK_REDIRECT_RECHECK:-0}" != 1 ]; then
+    if [ "${BK_REDIRECT_RECHECK:-0}" != 1 ]; then
+        rmdir "$redirect_pending" 2>/dev/null || return 0
         export BK_REDIRECT_RECHECK=1
         # A signal arrived while applying the old state. Re-read after unlock.
         trap - EXIT
         exec /bin/sh "$0"
+    fi
+
+    # A new event arrived *during* the catch-up. Let its final state settle.
+    # Readers compete for one pending marker. A dead reader cannot block
+    # future passes. Never spin in the ndm event handler.
+    if [ -d "$redirect_pending" ]; then
+        (
+            trap - EXIT INT TERM
+            sleep 1
+            rmdir "$redirect_pending" 2>/dev/null || exit 0
+            exec /bin/sh "$0"
+        ) </dev/null >/dev/null 2>&1 &
     fi
 }
 trap finish_redirect EXIT
@@ -164,23 +177,55 @@ fi
 redirect_signature() (
     set -o pipefail 2>/dev/null || exit 1
     {
-        cat "$0" || exit 1
+        set -- "$0"
         for input in "$UDP_POLICY_CONFIG" "$UNBLOCK_DIR"/shadowsocks.txt "$UNBLOCK_DIR"/vmess.txt \
             "$UNBLOCK_DIR"/vless.txt "$UNBLOCK_DIR"/vless-2.txt "$UNBLOCK_DIR"/trojan.txt "$UNBLOCK_DIR"/hysteria2.txt; do
             printf '\n%s\n' "$input"
-            if [ -e "$input" ]; then cat "$input" || exit 1; else echo missing; fi
+            if [ -e "$input" ]; then set -- "$@" "$input"; else echo missing; fi
         done
+        sha256sum "$@" || exit 1
         for key in /opt/etc/xray/vless2.key /opt/etc/v2ray/vless2.key /opt/etc/xray/hysteria2.key /opt/etc/v2ray/hysteria2.key; do
             if [ -s "$key" ]; then echo "$key"; fi
         done
         # Only policy variables. Never hash the whole environment or key contents.
-        env | LC_ALL=C sort | sed -n '/^BYPASS_/p;/^TELEGRAM_CALL_/p;/^CALL_SIGNAL_/p;/^UDP_QUIC_/p;/^CHROME_REMOTE_DESKTOP_/p' || exit 1
+        env | LC_ALL=C sort | sed -n '/^BYPASS_/p;/^TELEGRAM_CALL_/p;/^CALL_SIGNAL_/p;/^CALL_CLIENT_/p;/^UDP_QUIC_/p;/^CHROME_REMOTE_DESKTOP_/p' || exit 1
         ip -4 addr show br0 || exit 1
         ip rule show || exit 1
         ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
         cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
-        iptables-save | awk '/^#/ {next} /^\*/ {tables++} /^:/ {sub(/\[[0-9]+:[0-9]+\]$/, "")} {print} END {if(!tables) exit 1}' || exit 1
-        ipset save | awk '$1 == "add" {print $1,$2,$3;next} {print}' || exit 1
+        iptables-save | awk '
+            /^#/ {next}
+            /^\*/ {if (opened) exit 1; opened=1; tables++}
+            /^:/ {sub(/\[[0-9]+:[0-9]+\]$/, "")}
+            /^COMMIT$/ {if (!opened) exit 1; opened=0}
+            {print}
+            END {if (!tables || opened) exit 1}
+        ' || exit 1
+        # IPv4 route sets are matched by name in kernel rules. Keep their
+        # shape and empty transitions, plus exact data for all other sets
+        # (notably signal, learned and priority sets, including aliases).
+        ipset save | awk -v dynamic="${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" \
+            -v special="$TELEGRAM_CALL_SIGNAL_SET $CALL_SIGNAL_SET_SHADOWSOCKS $CALL_SIGNAL_SET_VMESS $CALL_SIGNAL_SET_VLESS $CALL_SIGNAL_SET_VLESS2 $CALL_SIGNAL_SET_TROJAN $CALL_SIGNAL_SET_HYSTERIA2 $TELEGRAM_CALL_CLIENT_SET $CALL_CLIENT_SET_SHADOWSOCKS $CALL_CLIENT_SET_VMESS $CALL_CLIENT_SET_VLESS $CALL_CLIENT_SET_VLESS2 $CALL_CLIENT_SET_TROJAN $CALL_CLIENT_SET_HYSTERIA2" '
+            BEGIN {
+                n=split(special, names, " ")
+                for (i=1; i<=n; i++) exact[names[i]]=1
+            }
+            $1 == "create" && NF >= 3 {
+                if (created[$2]++) exit 1
+                route[$2]=(dynamic == 1 && !($2 in exact) &&
+                    $2 ~ /^unblock(sh|vmess|vless|vless2|troj|hy2)(udp)?$/ &&
+                    $3 == "hash:net" && $0 !~ /family inet6/)
+                print
+                next
+            }
+            $1 == "add" && NF >= 3 && created[$2] {
+                if (!route[$2]) print $1,$2,$3
+                else if (!used[$2]++) print "nonempty", $2
+                next
+            }
+            NF { exit 1 }
+            END { if (!NR) exit 1 }
+        ' || exit 1
     } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
 )
 
