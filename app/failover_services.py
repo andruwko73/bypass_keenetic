@@ -11,6 +11,21 @@ from transparent_route_policy import compile_route_entries
 
 FAILURE_TTL = 300
 MAX_CANDIDATES = 8
+_active_probe_lock = threading.Lock()
+_active_probe_started = None
+_last_isolated_probe = None
+
+
+def claim_stalled_probe_fallback(clock=time.monotonic):
+    """Allow a single bounded child occasionally if DNS outlives the thread."""
+    global _last_isolated_probe
+    now = clock()
+    started = _active_probe_started
+    if (started is None or now - started < 90 or not _active_probe_lock.locked()
+            or (_last_isolated_probe is not None and now - _last_isolated_probe < 300)):
+        return False
+    _last_isolated_probe = now
+    return True
 
 
 def service_label(service):
@@ -219,6 +234,49 @@ def check_required(proxy_url, contract, *, primary, check_telegram, check_http,
         if not verdict:
             return False, check['id'], values
     return True, '', values
+
+
+def probe_active_route(proxy_url, contract, *, authenticated, check_http,
+                       check_custom, timeouts, timeout):
+    """Share the bot's imported transports for the periodic, read-only check.
+
+    A stalled resolver must neither block the scheduler nor accumulate threads.
+    Only the waiting caller can publish evidence or initiate recovery.
+    """
+    from health_check_runner import _check_telegram
+
+    if not proxy_url or timeout <= 0 or not _active_probe_lock.acquire(blocking=False):
+        return None
+    global _active_probe_started
+    _active_probe_started = time.monotonic()
+    deadline = _active_probe_started + timeout
+    completed = []
+
+    def telegram(url, **limits):
+        return _check_telegram(dict(limits, authenticated=authenticated, proxy_url=url))
+
+    def probe():
+        try:
+            completed.append(check_required(
+                proxy_url, contract, primary='', check_telegram=telegram,
+                check_http=check_http, check_custom=check_custom,
+                timeouts=timeouts, deadline=deadline))
+        except Exception:
+            # Treat transport errors without a verdict as missing evidence.
+            pass
+        finally:
+            _active_probe_lock.release()
+
+    try:
+        worker = threading.Thread(target=probe, name='active-route-check', daemon=True)
+        worker.start()
+    except Exception:
+        _active_probe_lock.release()
+        raise
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive() or not completed or time.monotonic() >= deadline:
+        return None
+    return completed[0]
 
 
 def record_required(record, proto, key, contract, values, *, kind='screening'):

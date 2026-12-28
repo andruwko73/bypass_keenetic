@@ -202,11 +202,23 @@ def _restore_backup_file(source, target, mode=None):
     if not os.path.isfile(source):
         return False
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    shutil.copy2(source, target)
-    if mode is not None:
+    import tempfile
+
+    # Publish only fully written files. Never chmod an existing destination
+    # or follow a legacy symlink before the replacement is ready.
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(target), prefix='.bk-restore-')
+    try:
+        with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(temp, mode)
+        os.replace(temp, target)
+    finally:
         try:
-            os.chmod(target, mode)
-        except OSError:
+            os.unlink(temp)
+        except FileNotFoundError:
             pass
     return True
 
@@ -298,7 +310,7 @@ def rollback_last_update(backup_root='/opt/root'):
     if _restore_backup_file(os.path.join(backup_dir, 'bot.py'), BOT_SOURCE_PATH, 0o755):
         restored.append('main.py')
     for name in os.listdir(backup_dir):
-        if name.endswith('.py') and name != 'bot.py':
+        if name.endswith('.py') and name not in ('bot.py', 'bot_config.py'):
             if _restore_backup_file(os.path.join(backup_dir, name), os.path.join(BOT_DIR, name), 0o644):
                 restored.append(name)
     for name in ('version.md', 'README.md'):
@@ -329,22 +341,22 @@ def rollback_last_update(backup_root='/opt/root'):
         'bot_app_mode': (APP_RUNTIME_MODE_FILE, 0o644),
         'bot_proxy_mode': (PROXY_MODE_FILE, 0o644),
         'bot_autostart': (BOT_AUTOSTART_FILE, 0o644),
-        'bot_config.py': (os.path.join(BOT_DIR, 'bot_config.py'), 0o644),
-        'key_pools.json': (os.path.join(BOT_DIR, 'key_pools.json'), 0o644),
-        'key_pools.json.last-good': (os.path.join(BOT_DIR, 'key_pools.json.last-good'), 0o644),
-        'key_probe_cache.json': (os.path.join(BOT_DIR, 'key_probe_cache.json'), 0o644),
-        'key_probe_cache.json.last-good': (os.path.join(BOT_DIR, 'key_probe_cache.json.last-good'), 0o644),
-        'pool_summary_last.json': (os.path.join(BOT_DIR, 'pool_summary_last.json'), 0o644),
-        'subscriptions.json': (os.path.join(BOT_DIR, 'subscriptions.json'), 0o644),
-        'subscription_nightly_pool_probe.json': (os.path.join(BOT_DIR, 'subscription_nightly_pool_probe.json'), 0o644),
-        'custom_checks.json': (os.path.join(BOT_DIR, 'custom_checks.json'), 0o644),
+        'bot_config.py': (os.path.join(BOT_DIR, 'bot_config.py'), 0o600),
+        'key_pools.json': (os.path.join(BOT_DIR, 'key_pools.json'), 0o600),
+        'key_pools.json.last-good': (os.path.join(BOT_DIR, 'key_pools.json.last-good'), 0o600),
+        'key_probe_cache.json': (os.path.join(BOT_DIR, 'key_probe_cache.json'), 0o600),
+        'key_probe_cache.json.last-good': (os.path.join(BOT_DIR, 'key_probe_cache.json.last-good'), 0o600),
+        'pool_summary_last.json': (os.path.join(BOT_DIR, 'pool_summary_last.json'), 0o600),
+        'subscriptions.json': (os.path.join(BOT_DIR, 'subscriptions.json'), 0o600),
+        'subscription_nightly_pool_probe.json': (os.path.join(BOT_DIR, 'subscription_nightly_pool_probe.json'), 0o600),
+        'custom_checks.json': (os.path.join(BOT_DIR, 'custom_checks.json'), 0o600),
         'vmess.key': (os.path.join(core_dir, 'vmess.key'), 0o600),
         'vless.key': (os.path.join(core_dir, 'vless.key'), 0o600),
         'vless2.key': (os.path.join(core_dir, 'vless2.key'), 0o600),
-        'xray_config.json': ('/opt/etc/xray/config.json', 0o644),
-        'v2ray_config.json': ('/opt/etc/v2ray/config.json', 0o644),
-        'shadowsocks.json': ('/opt/etc/shadowsocks.json', 0o644),
-        'trojan_config.json': ('/opt/etc/trojan/config.json', 0o644),
+        'xray_config.json': ('/opt/etc/xray/config.json', 0o600),
+        'v2ray_config.json': ('/opt/etc/v2ray/config.json', 0o600),
+        'shadowsocks.json': ('/opt/etc/shadowsocks.json', 0o600),
+        'trojan_config.json': ('/opt/etc/trojan/config.json', 0o600),
         'unblock_shadowsocks.txt': ('/opt/etc/unblock/shadowsocks.txt', 0o644),
         'unblock_trojan.txt': ('/opt/etc/unblock/trojan.txt', 0o644),
         'unblock_hysteria2.txt': ('/opt/etc/unblock/hysteria2.txt', 0o644),
@@ -368,8 +380,9 @@ def rollback_last_update(backup_root='/opt/root'):
     for name, (target, mode) in fixed_targets.items():
         if _restore_backup_file(os.path.join(backup_dir, name), target, mode):
             restored.append(name)
-    if os.path.exists(os.path.join(backup_dir, 'bot_config.py')):
-        if _restore_backup_file(os.path.join(backup_dir, 'bot_config.py'), '/opt/etc/bot_config.py', 0o644):
+    if (os.path.isfile('/opt/etc/bot_config.py') and not os.path.islink('/opt/etc/bot_config.py')
+            and os.path.exists(os.path.join(backup_dir, 'bot_config.py'))):
+        if _restore_backup_file(os.path.join(backup_dir, 'bot_config.py'), '/opt/etc/bot_config.py', 0o600):
             restored.append('bot_config.py legacy')
     restored.extend(xray_compat_runtime.sanitize_xray26_compat_files(
         config_paths=(core_config,),

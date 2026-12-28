@@ -2750,6 +2750,12 @@ VERSION
     stage_runtime_module installer_common.py browser_port_is_valid || exit 1
     download_update_file "$(repo_file_url S98telegram_bot_installer)" "$stage_dir/S98telegram_bot_installer" "Installer started" "S98telegram_bot_installer" || exit 1
     download_update_file "$(repo_file_url S99telegram_bot)" "$stage_dir/S99telegram_bot" "Bot started" "S99telegram_bot" || exit 1
+    # Require the low-memory entry point only for new files, never on rollback.
+    if ! grep -q '^[[:space:]]*launcher=.*runpy[.]run_path(' "$stage_dir/S99telegram_bot" ||
+       ! grep -Fq 'python3 -c "$launcher" "$MAIN_SCRIPT"' "$stage_dir/S99telegram_bot"; then
+        echo "Ошибка: служба бота не поддерживает экономный запуск Python. Проверьте комплект файлов." >&2
+        exit 1
+    fi
     stage_static_assets || exit 1
     if [ -f /opt/etc/bk_mini.json ]; then
       write_cli_update_status update true 35 "Mini App" "Проверяем совместимость дополнительного пакета"

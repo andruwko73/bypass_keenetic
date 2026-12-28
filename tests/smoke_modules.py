@@ -901,7 +901,7 @@ def test_router_metrics_runtime_snapshot():
     original = {
         'read_loadavg': router_metrics.read_loadavg,
         'read_system_ticks': router_metrics.read_system_ticks,
-        'process_ticks': router_metrics.process_ticks,
+        'read_proc_text': router_metrics.read_proc_text,
         'process_rss_kb': router_metrics.process_rss_kb,
         'find_pid_by_cmdline': router_metrics.find_pid_by_cmdline,
         'pid_matches_cmdline': router_metrics.pid_matches_cmdline,
@@ -914,7 +914,13 @@ def test_router_metrics_runtime_snapshot():
     try:
         router_metrics.read_loadavg = lambda: (0.1, 0.2, 0.3)
         router_metrics.read_system_ticks = lambda: next(system_ticks)
-        router_metrics.process_ticks = lambda pid: proc_ticks[pid].pop(0)
+        def read_stat(path, **kwargs):
+            pid = int(path.split('/')[2])
+            fields = ['0'] * 20
+            fields[11] = str(proc_ticks[pid].pop(0))
+            fields[19] = '33'
+            return f"{pid} (sample) " + ' '.join(fields)
+        router_metrics.read_proc_text = read_stat
         router_metrics.process_rss_kb = lambda pid: 64000 if pid == 111 else 24000
         router_metrics.find_pid_by_cmdline = lambda marker: pid_scans.append(marker) or 222
         router_metrics.pid_matches_cmdline = lambda pid, marker: pid == 222 and marker == router_metrics.XRAY_CMD_MARKER
@@ -925,7 +931,7 @@ def test_router_metrics_runtime_snapshot():
     finally:
         router_metrics.read_loadavg = original['read_loadavg']
         router_metrics.read_system_ticks = original['read_system_ticks']
-        router_metrics.process_ticks = original['process_ticks']
+        router_metrics.read_proc_text = original['read_proc_text']
         router_metrics.process_rss_kb = original['process_rss_kb']
         router_metrics.find_pid_by_cmdline = original['find_pid_by_cmdline']
         router_metrics.pid_matches_cmdline = original['pid_matches_cmdline']
@@ -6516,7 +6522,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'telegram_call_chains_installed()' in redirect_script
     assert 'REDIRECT_LOCK_STALE_SECONDS' not in redirect_script
     assert 'if [ -z "$lock_pid" ]; then' in redirect_script
-    assert 'REDIRECT_LOCK_DIR="${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-${type:-iptables}-${table:-unknown}.lock}"' in redirect_script
+    assert 'REDIRECT_LOCK_DIR="${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-${type:-iptables}-$redirect_table.lock}"' in redirect_script
     assert 'if telegram_call_ipset_has_entries "$TELEGRAM_CALL_CLIENT_SET" && telegram_call_chains_installed; then' not in redirect_script
     assert 'telegram_call_mangle_tproxy_insert_index()' in redirect_script
     assert 'install_telegram_call_tproxy_prerouting_rule()' in redirect_script
@@ -6767,7 +6773,7 @@ def test_vless_tcp_redirect_keeps_mobile_push_connections_reliable():
     mobile_priority_call = redirect_script.index('\nrefresh_mobile_push_priority\n')
     call_routes_refresh = redirect_script.index('\nrefresh_telegram_call_learning_rules\n')
     assert call_routes_refresh < mobile_priority_call
-    assert mobile_priority_call < redirect_script.index('\nexit 0\n')
+    assert mobile_priority_call < redirect_script.index('\nexit "$redirect_failed"\n')
     direct_ports = redirect_script.split('mobile_push_direct_ports() {', 1)[1].split('\n}', 1)[0]
     assert "printf '%s\\n' 5223 5228 5229 5230" in direct_ports
     signal_route_refresh = redirect_script.split('refresh_telegram_call_learning_rules() {', 1)[1]
@@ -6829,7 +6835,8 @@ def test_runtime_startup_limits_router_flash_and_overhead():
         source + pool_controller_source + pool_runner_source + proxy_apply_source +
         youtube_health_source + youtube_failover_runtime_source
     )
-    assert 'PYTHONDONTWRITEBYTECODE=1 python3 "$MAIN_SCRIPT"' in service
+    assert 'PYTHONDONTWRITEBYTECODE=1 python3 -c "$launcher" "$MAIN_SCRIPT"' in service
+    assert 'runpy.run_path(sys.argv[0], run_name="__main__")' in service
     assert 'cleanup_python_bytecode' in service
     assert 'trim_runtime_logs' in service
     assert 'migrate_youtube_edge_prefetch_config()' in service
@@ -6838,7 +6845,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert 'youtube_edge_prefetch_cache_restore_min_candidates = 8' in prefetch_migration
     assert 'youtube_edge_prefetch_cache_restore_max_age_seconds = 21600' in prefetch_migration
     start_block = service.split('    start)', 1)[1].split('    stop)', 1)[0]
-    assert start_block.index('migrate_youtube_edge_prefetch_config') < start_block.index('python3 "$MAIN_SCRIPT"')
+    assert start_block.index('migrate_youtube_edge_prefetch_config') < start_block.index('python3 -c "$launcher" "$MAIN_SCRIPT"')
     assert 'unset BYPASS_KEENETIC_COMMAND_WORKER' in service
     assert 'SERVICE_LOCK_DIR="/tmp/bypass_telegram_bot_service.lock"' in service
     assert 'def release_service_lock' not in service
@@ -7307,7 +7314,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert "'crontab': ('/opt/etc/crontab', 0o644)" in command_source
     assert "'S99unblock': ('/opt/etc/init.d/S99unblock', 0o755)" in command_source
     assert "'script.sh': ('/opt/root/script.sh', 0o755)" in command_source
-    assert "_restore_backup_file(os.path.join(backup_dir, 'bot_config.py'), '/opt/etc/bot_config.py', 0o644)" in command_source
+    assert "_restore_backup_file(os.path.join(backup_dir, 'bot_config.py'), '/opt/etc/bot_config.py', 0o600)" in command_source
     assert 'def _placeholder_status_snapshot' in source
     assert "'placeholder_status_snapshot': _placeholder_status_snapshot" in source
     assert 'for key_name, key_value in _ordered_protocol_items(current_keys):' in source
@@ -7460,7 +7467,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert "web_response_cleanup_rss_kb" not in (APP_ROOT / 'bot_config.example.py').read_text(encoding='utf-8')
     assert "web_response_light_cleanup_rss_kb" not in (APP_ROOT / 'bot_config.example.py').read_text(encoding='utf-8')
     assert "MEMORY_CLEANUP_RSS_KB" in source
-    assert '_clear_runtime_memory_caches(clear_status=True, clear_pool_summary=True)' in source
+    assert '_clear_runtime_memory_caches(clear_status=clear_status, clear_pool_summary=clear_status)' in source
     assert 'with memory_cleanup_lock:' in source
     assert "pool_summary_cache.update({'signature': None, 'summary': None})" in source
     assert 'def _pool_summary_can_keep_previous' in source

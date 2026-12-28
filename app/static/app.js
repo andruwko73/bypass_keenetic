@@ -3677,6 +3677,7 @@
             setOptionalText('router-metrics-load', loadText);
             setOptionalText('router-metrics-bot-rss', metricMb(bot.rss_kb));
             setOptionalText('router-metrics-bot-cpu', metricPercent(bot.cpu_percent));
+            setOptionalText('router-metrics-bot-total-cpu', bot.with_children == null ? '-' : metricPercent(bot.with_children));
             setOptionalText('router-metrics-xray-rss', xray.running ? metricMb(xray.rss_kb) : 'не запущен');
             setOptionalText('router-metrics-xray-cpu', xray.running ? metricPercent(xray.cpu_percent) : '-');
         }

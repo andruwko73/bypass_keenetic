@@ -397,6 +397,7 @@ class Bridge:
                 write=self.cfg["write"],
                 health=self.health(),
                 operation=self.snapshot("operations", {}),
+                action_busy=bool(getattr(self.access, "busy", False)),
             )
             if not b._update_maintenance_active():
                 current = b._load_current_keys()
@@ -646,6 +647,11 @@ class Bridge:
                 )
             )
 
+        def extras(probe):
+            states = web.web_custom_probe_states(probe, checks)
+            return [select(states.get(v.get("id")), ("ok", "warn", "fail"), "unknown")
+                    for v in checks]
+
         def details(row):
             if row is not None and "extra" not in row:
                 probe = cache.get(b._hash_key(values[row["index"] - 1])) or {}
@@ -655,12 +661,8 @@ class Bridge:
                         and getattr(b, "bot_polling", False)
                         and getattr(b, "_telegram_route_protocol", lambda: None)() == proto):
                     row["polling"] = True
-                    row.update(tg="ok", tg_ts=int(time.time()))
-                states = web.web_custom_probe_states(probe, checks)
-                row["extra"] = [
-                    select(states.get(v.get("id")), ("ok", "warn", "fail"), "unknown")
-                    for v in checks
-                ]
+                    row.update(tg="ok")
+                row["extra"] = extras(probe)
             return row
 
         revision = self.digest("advanced", proto, values, active)
@@ -679,7 +681,7 @@ class Bridge:
             pair = (
                 ([row["tg"]] if "telegram" in visible else [])
                 + ([row["yt"]] if "youtube" in visible else [])
-                + details(row)["extra"]
+                + (extras(cache.get(b._hash_key(values[row["index"] - 1])) or {}) if checks else [])
             )
             if status == "unknown":
                 return not pair or all(s == "unknown" for s in pair)

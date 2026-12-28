@@ -8,6 +8,26 @@ on:
   workflow_dispatch:
 
 jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify service entry and retained memory on Linux
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y busybox-static
+          busybox ash -n app/S99telegram_bot
+          python -m pip install pytest pyTelegramBotAPI requests pysocks
+          python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py --junitxml="$RUNNER_TEMP/launcher.xml"
+          python -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/launcher.xml"
+
   smoke:
     runs-on: ubuntu-24.04
     steps:
@@ -53,6 +73,7 @@ jobs:
       - name: Xray routing integration
         run: |
           curl -fsSL --retry 2 https://github.com/XTLS/Xray-core/releases/download/v26.2.6/Xray-linux-64.zip -o "$RUNNER_TEMP/xray.zip"
+          printf '29ce535b56e207a406ffa1c2d4842dcc410be003eff8ec508bb732abc9f8e385  %s\n' "$RUNNER_TEMP/xray.zip" | sha256sum -c -
           unzip -p "$RUNNER_TEMP/xray.zip" xray > "$RUNNER_TEMP/xray"
           chmod 700 "$RUNNER_TEMP/xray"
           XRAY_TEST_BINARY="$RUNNER_TEMP/xray" python -m pytest tests/test_cross_route_domains.py -q -k real_xray
@@ -74,7 +95,7 @@ jobs:
           curl -fsSL --retry 2 https://github.com/HyNetworks/hysteria/releases/download/app/v2.12.3/hysteria-linux-amd64 -o "$RUNNER_TEMP/hysteria"
           printf '8c7a68a906998b747a0db87586e364f995fbfddb95693ae6e2fdb68a6e920d3e  %s\n' "$RUNNER_TEMP/hysteria" | sha256sum -c -
           chmod 700 "$RUNNER_TEMP/hysteria"
-          XRAY_TEST_BINARY="$RUNNER_TEMP/xray" HYSTERIA_TEST_BINARY="$RUNNER_TEMP/hysteria" python -m pytest tests/test_xray_hot_hysteria.py -q
+          XRAY_TEST_BINARY="$RUNNER_TEMP/xray" HYSTERIA_TEST_BINARY="$RUNNER_TEMP/hysteria" python -m pytest tests/test_xray_hot_hysteria.py tests/test_protocol_loopback.py -q
 
       - name: YouTube failover receive evidence
         run: python -m pytest tests/test_youtube_stream_evidence.py tests/test_auto_failover_contract.py -q

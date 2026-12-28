@@ -1909,7 +1909,35 @@ def _current_failover_service_contracts():
                           youtube_proto=_youtube_route_protocol())
 
 
-def _check_required_route(proto, key, contract, *, record=True, detailed=False):
+def _check_required_route(proto, key, contract, *, record=True, detailed=False, measure=None):
+    if detailed and record:
+        from failover_services import probe_active_route, record_required, service_label
+
+        from failover_services import claim_stalled_probe_fallback
+        run = measure or (lambda func, *a, **kw: func(*a, **kw))
+        if claim_stalled_probe_fallback():
+            if _mem_available_kb_light() < 110 * 1024:
+                return None
+            return run(_check_required_route, proto, key, contract, record=False, detailed=True)
+        result = run(probe_active_route,
+            proxy_settings.get(proto), contract, authenticated=bool(_app_mode_telegram_enabled()),
+            check_http=_status_check_http, check_custom=_check_custom_target_through_proxy,
+            timeouts=(POOL_PROBE_HTTP_CONNECT_TIMEOUT, POOL_PROBE_HTTP_READ_TIMEOUT),
+            timeout=min(28.0, POOL_FAILOVER_PROCESS_WORKER_TIMEOUT_SECONDS))
+        if result is None:
+            _failover_service_log('Auto-failover: проверка маршрута отложена.', 'route', proto)
+            return None
+        verdict, rejected, values = result
+        if not measure and (not _post_apply_current_matches(proto, key)
+                or _current_failover_service_contracts().get(proto, {}).get('revision') != contract['revision']):
+            return None
+        record_required(_record_key_probe, proto, key, contract, values, kind='runtime')
+        if verdict is not True:
+            _failover_service_log(
+                f'Auto-failover: постоянная проверка сервиса {service_label(rejected)}: '
+                + ('недоступна.' if verdict is None else 'неуспешна.'), 'route', proto)
+        return {'verdict': verdict, 'service': rejected}
+    # A key under installation must still be verified in an isolated process.
     return _find_pool_failover_candidate_in_process(
         [(proto, key)], service='route', timeout_seconds=30,
         service_contracts={proto: contract}, confirmation_proxy=proxy_settings.get(proto),
@@ -1927,6 +1955,28 @@ def _attempt_chatgpt_route_failover():
         return False
     if not pool_apply_lock.acquire(blocking=False):
         return False
+    held = True
+
+    class Deferred(Exception):
+        pass
+
+    def measure(func, *args, **kwargs):
+        # Only the periodic measurement is read-only. Admission, recording,
+        # candidate verification and commit still require the process lock.
+        nonlocal held
+        pool_apply_lock.release()
+        held = False
+        try:
+            value = func(*args, **kwargs)
+        finally:
+            held = pool_apply_lock.acquire(blocking=False)
+        if (not held or _update_maintenance_active() or _key_apply_maintenance_active()
+                or not _post_apply_ready() or not _post_apply_current_matches(proto, key)
+                or _load_current_keys() != current
+                or _current_failover_service_contracts().get(proto, {}).get('revision') != contract['revision']):
+            raise Deferred()
+        return value
+
     try:
         contracts = _current_failover_service_contracts()
         current = _load_current_keys()
@@ -1994,20 +2044,20 @@ def _attempt_chatgpt_route_failover():
 
             switched = required_route_recovery(
                 state, (_hash_key(key), contract['revision']),
-                check_active=lambda: _check_required_route(proto, key, contract, detailed=True),
+                check_active=lambda: _check_required_route(proto, key, contract, detailed=True, measure=measure),
                 select_candidate=select, still_valid=valid, apply_candidate=apply, now=time.time())
             # At most one route per cycle: short workers and bounded router load.
             return switched
         return False
+    except Deferred:
+        return False
     finally:
-        pool_apply_lock.release()
+        if held:
+            pool_apply_lock.release()
 
 
 def _run_chatgpt_failover_cycle():
     if not _app_mode_pool_enabled() or int(_mem_available_kb_light() or 0) < 65536:
-        return False
-    if not any(any(c['id'] == 'chatgpt_services' for c in contract['custom'])
-               for contract in _current_failover_service_contracts().values()):
         return False
     if not _background_task_allowed('ChatGPT / Codex auto-failover',
                                     ignore_bot_rss=True, max_program_rss_kb=0):
@@ -7223,7 +7273,10 @@ def _load_malloc_trim():
         return memory_malloc_trim_libc
     memory_malloc_trim_available = False
     memory_malloc_trim_libc = None
-    import ctypes
+    try:
+        import ctypes
+    except (ImportError, OSError):
+        return None
 
     for libc_name in (None, 'libc.so.6', 'libc.so'):
         try:
@@ -7287,8 +7340,6 @@ def _malloc_trim(reason='', force=False, rss_kb=None):
 def _memory_cleanup(reason='', force=False, clear_status=False, log=True):
     global memory_cleanup_last_at
     rss_before = int(_process_rss_kb() or 0)
-    if clear_status:
-        _clear_runtime_memory_caches(clear_status=True, clear_pool_summary=True)
     thresholds = [
         value for value in (
             int(MEMORY_CLEANUP_RSS_KB or 0),
@@ -7307,13 +7358,12 @@ def _memory_cleanup(reason='', force=False, clear_status=False, log=True):
     }
     if not should_collect:
         return no_cleanup
-    now = time.time()
+    now = time.monotonic()
     with memory_cleanup_lock:
         if memory_cleanup_last_at and now - memory_cleanup_last_at < MEMORY_MALLOC_TRIM_COOLDOWN_SECONDS:
             return no_cleanup
         memory_cleanup_last_at = now
-        if not clear_status:
-            _clear_runtime_memory_caches(clear_status=False, clear_pool_summary=False)
+        _clear_runtime_memory_caches(clear_status=clear_status, clear_pool_summary=clear_status)
         collected = gc.collect()
         malloc_trim_info = _malloc_trim(
             reason or 'memory cleanup',
@@ -7382,11 +7432,12 @@ def _memory_restart_is_safe():
 
 def _schedule_memory_watchdog_restart(rss_kb):
     global memory_watchdog_restart_scheduled, memory_watchdog_last_restart_at
-    now = time.time()
+    now = time.monotonic()
     with memory_watchdog_lock:
-        if memory_watchdog_restart_scheduled:
-            return False
+        # A failed detached init script must not disable the watchdog forever.
         if memory_watchdog_last_restart_at and now - memory_watchdog_last_restart_at < MEMORY_WATCHDOG_RESTART_COOLDOWN_SECONDS:
+            return False
+        if not router_metrics.claim_memory_restart(MEMORY_WATCHDOG_RESTART_COOLDOWN_SECONDS, now=now):
             return False
         memory_watchdog_restart_scheduled = True
         memory_watchdog_last_restart_at = now
@@ -7477,12 +7528,11 @@ def _run_memory_watchdog_cycle():
         return
     try:
         rss_kb = _process_rss_kb()
-        if rss_kb and MEMORY_WATCHDOG_RSS_SOFT_KB > 0 and rss_kb >= MEMORY_WATCHDOG_RSS_SOFT_KB:
-            _memory_cleanup('watchdog-soft', clear_status=True)
+        hard = rss_kb and rss_kb >= MEMORY_WATCHDOG_RSS_LIMIT_KB
+        if hard or (rss_kb and 0 < MEMORY_WATCHDOG_RSS_SOFT_KB <= rss_kb):
+            _memory_cleanup('watchdog-restart' if hard else 'watchdog-soft', force=bool(hard), clear_status=True)
             rss_kb = _process_rss_kb() or rss_kb
         if rss_kb and rss_kb >= MEMORY_WATCHDOG_RSS_LIMIT_KB and _memory_restart_is_safe():
-            _memory_cleanup('watchdog-restart', force=True, clear_status=True)
-            rss_kb = _process_rss_kb() or rss_kb
             _schedule_memory_watchdog_restart(rss_kb)
     except Exception as exc:
         _write_runtime_log(f'Memory watchdog error: {exc}')
@@ -17427,6 +17477,9 @@ def _initialize_proxy_apply_control():
 def main():
     if not _acquire_main_instance_lock():
         return
+    # Release parser allocations before other threads and TLS sessions can
+    # fragment the heap on routers without a persistent bytecode cache.
+    _malloc_trim('startup imports', force=True)
     _daemonize_process()
     _initialize_proxy_apply_control()
     _register_signal_handlers()

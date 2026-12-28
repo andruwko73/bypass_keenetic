@@ -920,6 +920,8 @@ class KeyProbeBatchRecorder:
     ):
         should_flush = False
         with self._lock:
+            if len(self._pending) >= max(32, 2 * self.flush_every):
+                raise BufferError('Probe storage is unavailable, retry the pending batch first')
             self._pending.append((
                 proto,
                 key_value,
@@ -938,33 +940,35 @@ class KeyProbeBatchRecorder:
             self.flush()
 
     def flush(self):
+        # Keep a batch until its transaction commits. A failed lock, fsync or
+        # replace must leave it available for retry in the original order.
         with self._lock:
             pending = self._pending
+            if not pending:
+                return False
+            with key_probe_cache_transaction():
+                cache = load_key_probe_cache()
+                changed = False
+                for proto, key_value, tg_ok, yt_ok, custom, custom_checks, timeout, timeout_reason, quality_kwargs, ts in pending:
+                    changed = update_key_probe_cache_entry(
+                        cache,
+                        proto,
+                        key_value,
+                        tg_ok=tg_ok,
+                        yt_ok=yt_ok,
+                        custom=custom,
+                        now=ts,
+                        min_write_interval=0,
+                        custom_checks=custom_checks,
+                        timeout=timeout,
+                        timeout_reason=timeout_reason,
+                        **(quality_kwargs or {}),
+                    ) or changed
+                if changed:
+                    save_key_probe_cache(cache)
             self._pending = []
             self._last_flush = time.time()
-        if not pending:
-            return False
-        with key_probe_cache_transaction():
-            cache = load_key_probe_cache()
-            changed = False
-            for proto, key_value, tg_ok, yt_ok, custom, custom_checks, timeout, timeout_reason, quality_kwargs, ts in pending:
-                changed = update_key_probe_cache_entry(
-                    cache,
-                    proto,
-                    key_value,
-                    tg_ok=tg_ok,
-                    yt_ok=yt_ok,
-                    custom=custom,
-                    now=ts,
-                    min_write_interval=0,
-                    custom_checks=custom_checks,
-                    timeout=timeout,
-                    timeout_reason=timeout_reason,
-                    **(quality_kwargs or {}),
-                ) or changed
-            if changed:
-                save_key_probe_cache(cache)
-        return True
+            return True
 
 
 def forget_key_probes(key_values):

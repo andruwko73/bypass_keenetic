@@ -6,7 +6,22 @@ ip4t() {
 	fi
 }
 
-REDIRECT_LOCK_DIR="${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-${type:-iptables}-${table:-unknown}.lock}"
+# Both IPv4 events rebuild the same chains. Serialize them together.
+redirect_table="${table:-unknown}"
+case "${type:-iptables}:$redirect_table" in
+    iptables:nat|iptables:mangle) redirect_table=ipv4 ;;
+esac
+REDIRECT_LOCK_DIR="${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-${type:-iptables}-$redirect_table.lock}"
+redirect_state="$REDIRECT_LOCK_DIR.state"
+redirect_pending="$REDIRECT_LOCK_DIR.pending"
+redirect_failed=0
+redirect_deletes=0
+delete_redirect_rule() {
+    redirect_deletes=$((redirect_deletes + 1))
+    if [ "$redirect_deletes" -le 512 ] && iptables "$@"; then return 0; fi
+    redirect_failed=1
+    return 1
+}
 redirect_lock_acquired=0
 if mkdir "$REDIRECT_LOCK_DIR" 2>/dev/null; then
 	redirect_lock_acquired=1
@@ -15,6 +30,8 @@ if mkdir "$REDIRECT_LOCK_DIR" 2>/dev/null; then
 else
 	lock_pid="$(cat "$REDIRECT_LOCK_DIR/pid" 2>/dev/null || true)"
 	if [ -n "$lock_pid" ] && [ -d "/proc/$lock_pid" ]; then
+		mkdir "$redirect_pending" 2>/dev/null || true
+		[ -d "$REDIRECT_LOCK_DIR" ] || exec /bin/sh "$0"
 		exit 0
 	fi
 	# A killed update can leave a fresh lock whose PID is already gone. Waiting
@@ -25,6 +42,8 @@ else
 		sleep 1
 		lock_pid="$(cat "$REDIRECT_LOCK_DIR/pid" 2>/dev/null || true)"
 		if [ -n "$lock_pid" ] && [ -d "/proc/$lock_pid" ]; then
+			mkdir "$redirect_pending" 2>/dev/null || true
+			[ -d "$REDIRECT_LOCK_DIR" ] || exec /bin/sh "$0"
 			exit 0
 		fi
 	fi
@@ -36,7 +55,19 @@ else
 	fi
 	[ "$redirect_lock_acquired" = "1" ] || exit 0
 fi
-trap '[ "$redirect_lock_acquired" = "1" ] && rm -rf "$REDIRECT_LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+finish_redirect() {
+    [ "$redirect_lock_acquired" = 1 ] || return 0
+    rm -f "$REDIRECT_LOCK_DIR/pid" "$REDIRECT_LOCK_DIR/started_at"
+    rmdir "$REDIRECT_LOCK_DIR" 2>/dev/null || return 0
+    if rmdir "$redirect_pending" 2>/dev/null && [ "${BK_REDIRECT_RECHECK:-0}" != 1 ]; then
+        export BK_REDIRECT_RECHECK=1
+        # A signal arrived while applying the old state. Re-read after unlock.
+        trap - EXIT
+        exec /bin/sh "$0"
+    fi
+}
+trap finish_redirect EXIT
+trap 'exit 1' INT TERM
 
 UDP_POLICY_CONFIG="${UDP_POLICY_CONFIG:-/opt/etc/bot/udp_policy.conf}"
 [ -r "$UDP_POLICY_CONFIG" ] && . "$UDP_POLICY_CONFIG"
@@ -128,12 +159,53 @@ if [ "$type" = "ip6tables" ]; then
 fi
 [ "$table" != "mangle" ] && [ "$table" != "nat" ] && exit 0
 
+# Only skip a short burst when the previous pass left all inputs unchanged
+# and the kernel still has the same ordered rules. A partial read is a miss.
+redirect_signature() (
+    set -o pipefail 2>/dev/null || exit 1
+    {
+        cat "$0" || exit 1
+        for input in "$UDP_POLICY_CONFIG" "$UNBLOCK_DIR"/shadowsocks.txt "$UNBLOCK_DIR"/vmess.txt \
+            "$UNBLOCK_DIR"/vless.txt "$UNBLOCK_DIR"/vless-2.txt "$UNBLOCK_DIR"/trojan.txt "$UNBLOCK_DIR"/hysteria2.txt; do
+            printf '\n%s\n' "$input"
+            if [ -e "$input" ]; then cat "$input" || exit 1; else echo missing; fi
+        done
+        for key in /opt/etc/xray/vless2.key /opt/etc/v2ray/vless2.key /opt/etc/xray/hysteria2.key /opt/etc/v2ray/hysteria2.key; do
+            if [ -s "$key" ]; then echo "$key"; fi
+        done
+        # Only policy variables. Never hash the whole environment or key contents.
+        env | LC_ALL=C sort | sed -n '/^BYPASS_/p;/^TELEGRAM_CALL_/p;/^CALL_SIGNAL_/p;/^UDP_QUIC_/p;/^CHROME_REMOTE_DESKTOP_/p' || exit 1
+        ip -4 addr show br0 || exit 1
+        ip rule show || exit 1
+        ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
+        cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
+        iptables-save | awk '/^#/ {next} /^\*/ {tables++} /^:/ {sub(/\[[0-9]+:[0-9]+\]$/, "")} {print} END {if(!tables) exit 1}' || exit 1
+        ipset save | awk '$1 == "add" {print $1,$2,$3;next} {print}' || exit 1
+    } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
+)
+
+redirect_before=""
+if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
+    read -r redirect_now _ < /proc/uptime
+    redirect_now=${redirect_now%%.*}
+    if redirect_before=$(redirect_signature) && [ -n "$redirect_before" ]; then
+        if [ -f "$redirect_state" ] && read -r last_digest last_second < "$redirect_state" &&
+           [ "$last_digest" = "$redirect_before" ] && [ "$redirect_now" -ge "$last_second" ] &&
+           [ $((redirect_now - last_second)) -lt 30 ]; then
+            exit 0
+        fi
+    else
+        redirect_before=""
+    fi
+fi
+rm -f "$redirect_state"
+
 cleanup_legacy_redirect_set() {
 	set_name="$1"
 	port="$2"
 	for protocol in tcp udp; do
 		while iptables -t nat -C PREROUTING -w -p "$protocol" -m set --match-set "$set_name" dst -j REDIRECT --to-ports "$port" 2>/dev/null; do
-			iptables -t nat -D PREROUTING -w -p "$protocol" -m set --match-set "$set_name" dst -j REDIRECT --to-ports "$port"
+			delete_redirect_rule -t nat -D PREROUTING -w -p "$protocol" -m set --match-set "$set_name" dst -j REDIRECT --to-ports "$port" || break
 		done
 	done
 	ipset destroy "$set_name" 2>/dev/null || true
@@ -158,10 +230,10 @@ refresh_transparent_udp_quic_reject() {
 	reject_port="$1"
 	reject_enabled="$2"
 	while iptables -C INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-		iptables -D INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable
+		delete_redirect_rule -D INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable || break
 	done
 	while iptables -C INPUT -w -p udp --dport "$reject_port" -j DROP 2>/dev/null; do
-		iptables -D INPUT -w -p udp --dport "$reject_port" -j DROP
+		delete_redirect_rule -D INPUT -w -p udp --dport "$reject_port" -j DROP || break
 	done
 	if [ "$reject_enabled" != "0" ]; then
 		iptables -I INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable 2>/dev/null \
@@ -174,10 +246,10 @@ refresh_udp_quic_reject_port() {
 	reject_enabled="$1"
 	for reject_port in 10812 10814 "$UDP_QUIC_REJECT_PORT"; do
 		while iptables -C INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-			iptables -D INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable
+			delete_redirect_rule -D INPUT -w -p udp --dport "$reject_port" -j REJECT --reject-with icmp-port-unreachable || break
 		done
 		while iptables -C INPUT -w -p udp --dport "$reject_port" -j DROP 2>/dev/null; do
-			iptables -D INPUT -w -p udp --dport "$reject_port" -j DROP
+			delete_redirect_rule -D INPUT -w -p udp --dport "$reject_port" -j DROP || break
 		done
 	done
 	if [ "$reject_enabled" != "0" ]; then
@@ -191,7 +263,7 @@ remove_udp_quic_block_rule() {
 	set_name="$1"
 	for reject_port in 1082 10812 10814 10815 10829 10841 "$UDP_QUIC_REJECT_PORT"; do
 		while iptables -t nat -C PREROUTING -w -p udp -m set --match-set "$set_name" dst -m udp --dport 443 -j REDIRECT --to-ports "$reject_port" 2>/dev/null; do
-			iptables -t nat -D PREROUTING -w -p udp -m set --match-set "$set_name" dst -m udp --dport 443 -j REDIRECT --to-ports "$reject_port"
+			delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set "$set_name" dst -m udp --dport 443 -j REDIRECT --to-ports "$reject_port" || break
 		done
 	done
 }
@@ -510,34 +582,34 @@ reset_iptables_chain() {
 
 remove_telegram_call_prerouting_jumps() {
 	while iptables -t "$table_name" -C PREROUTING -j "$chain_name" 2>/dev/null; do
-		iptables -t "$table_name" -D PREROUTING -j "$chain_name"
+		delete_redirect_rule -t "$table_name" -D PREROUTING -j "$chain_name" || break
 	done
 	if [ "$table_name" = "mangle" ] && [ "$chain_name" = "$TELEGRAM_CALL_LEARN_CHAIN" ]; then
 		for signal_set in $(telegram_call_all_signal_sets); do
 			ipset list "$signal_set" >/dev/null 2>&1 || continue
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				while iptables -t mangle -C PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
-					iptables -t mangle -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
+					delete_redirect_rule -t mangle -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
 				done
 			done
 			while iptables -t mangle -C PREROUTING -p udp -m udp --dport 3478:3497 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
-				iptables -t mangle -D PREROUTING -p udp -m udp --dport 3478:3497 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
+				delete_redirect_rule -t mangle -D PREROUTING -p udp -m udp --dport 3478:3497 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
 			done
 			while iptables -t mangle -C PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
-				iptables -t mangle -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
+				delete_redirect_rule -t mangle -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
 			done
 		done
 		for client_set in $(telegram_call_all_client_sets); do
 			ipset list "$client_set" >/dev/null 2>&1 || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t mangle -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
-					iptables -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_LEARN_CHAIN"
+					delete_redirect_rule -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
 				done
 			done
 		done
 		for learned_set in bypass_tg_call_sh bypass_tg_call_vmess bypass_tg_call_vless bypass_tg_call_vless2 bypass_tg_call_troj bypass_tg_call_hy2; do
 			while iptables -t mangle -C PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
-				iptables -t mangle -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
+				delete_redirect_rule -t mangle -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
 			done
 		done
 	fi
@@ -546,34 +618,34 @@ remove_telegram_call_prerouting_jumps() {
 			ipset list "$client_set" >/dev/null 2>&1 || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t mangle -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_TPROXY_CHAIN" 2>/dev/null; do
-					iptables -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_TPROXY_CHAIN"
+					delete_redirect_rule -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_TPROXY_CHAIN" || break
 				done
 			done
 		done
 		for signal_set in $(telegram_call_all_signal_sets); do
 			ipset list "$signal_set" >/dev/null 2>&1 || continue
 			while iptables -t mangle -C PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" 2>/dev/null; do
-				iptables -t mangle -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN"
+				delete_redirect_rule -t mangle -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" || break
 			done
 		done
 		for learned_set in bypass_tg_call_sh bypass_tg_call_vmess bypass_tg_call_vless bypass_tg_call_vless2 bypass_tg_call_troj bypass_tg_call_hy2; do
 			while iptables -t mangle -C PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" 2>/dev/null; do
-				iptables -t mangle -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN"
+				delete_redirect_rule -t mangle -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" || break
 			done
 		done
 	fi
 	if [ "$table_name" = "nat" ] && [ "$chain_name" = "$TELEGRAM_CALL_ROUTE_CHAIN" ]; then
 		while iptables -t nat -C PREROUTING -p udp -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
-			iptables -t nat -D PREROUTING -p udp -j "$TELEGRAM_CALL_ROUTE_CHAIN"
+			delete_redirect_rule -t nat -D PREROUTING -p udp -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 		done
 		for client_set in $(telegram_call_all_client_sets); do
 			ipset list "$client_set" >/dev/null 2>&1 || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t nat -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
-					iptables -t nat -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_ROUTE_CHAIN"
+					delete_redirect_rule -t nat -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 				done
 				while iptables -t nat -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j RETURN 2>/dev/null; do
-					iptables -t nat -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j RETURN
+					delete_redirect_rule -t nat -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j RETURN || break
 				done
 			done
 		done
@@ -581,22 +653,22 @@ remove_telegram_call_prerouting_jumps() {
 			ipset list "$signal_set" >/dev/null 2>&1 || continue
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				while iptables -t nat -C PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
-					iptables -t nat -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN"
+					delete_redirect_rule -t nat -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 				done
 			done
 			while iptables -t nat -C PREROUTING -p udp -m udp --dport 1024:65535 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
-				iptables -t nat -D PREROUTING -p udp -m udp --dport 1024:65535 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN"
+				delete_redirect_rule -t nat -D PREROUTING -p udp -m udp --dport 1024:65535 -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 			done
 			while iptables -t nat -C PREROUTING -p udp -m set --match-set "$signal_set" dst -j RETURN 2>/dev/null; do
-				iptables -t nat -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j RETURN
+				delete_redirect_rule -t nat -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j RETURN || break
 			done
 		done
 		for learned_set in bypass_tg_call_sh bypass_tg_call_vmess bypass_tg_call_vless bypass_tg_call_vless2 bypass_tg_call_troj bypass_tg_call_hy2; do
 			while iptables -t nat -C PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
-				iptables -t nat -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN"
+				delete_redirect_rule -t nat -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 			done
 			while iptables -t nat -C PREROUTING -p udp -m set --match-set "$learned_set" dst -j RETURN 2>/dev/null; do
-				iptables -t nat -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j RETURN
+				delete_redirect_rule -t nat -D PREROUTING -p udp -m set --match-set "$learned_set" dst -j RETURN || break
 			done
 		done
 	fi
@@ -873,10 +945,10 @@ fi
 
 ipset create unblockvmess hash:net -exist 2>/dev/null
 while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810
+	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 || break
 done
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 || break
 done
 if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815 2>/dev/null; then
 	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815
@@ -892,34 +964,34 @@ fi
 ipset create unblockvless hash:net -exist 2>/dev/null
 ipset create unblockvlessudp hash:net -exist 2>/dev/null
 while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811
+	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 || break
 done
 while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
+	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
 done
 if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; then
 	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
 fi
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 || break
 done
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
 done
 if ! iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; then
 	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
 fi
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REDIRECT --to-ports 10812 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REDIRECT --to-ports 10812
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REDIRECT --to-ports 10812 || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvlessudp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 refresh_transparent_udp_quic_reject 10812 "$BYPASS_UDP_QUIC_BLOCK_VLESS"
 
@@ -927,28 +999,28 @@ refresh_transparent_udp_quic_reject 10812 "$BYPASS_UDP_QUIC_BLOCK_VLESS"
 ipset create unblockvless2 hash:net -exist 2>/dev/null
 ipset create unblockvless2udp hash:net -exist 2>/dev/null
 while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813
+	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 || break
 done
 while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
+	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
 done
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 || break
 done
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
 done
 while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REDIRECT --to-ports 10814 2>/dev/null; do
-	iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REDIRECT --to-ports 10814
+	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REDIRECT --to-ports 10814 || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	iptables -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
+	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 
 vless2_key_path=""
@@ -981,10 +1053,10 @@ ipset create unblockhy2 hash:net -exist 2>/dev/null
 ipset create unblockhy2udp hash:net -exist 2>/dev/null
 for stale_port in 10840 10841; do
 	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
-		iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port"
+		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" || break
 	done
 	while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
-		iptables -t nat -D PREROUTING -w -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port"
+		delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" || break
 	done
 done
 if [ -n "$hysteria2_key_path" ]; then
@@ -997,10 +1069,10 @@ remove_vless_priority_redirect_rules() {
 	for priority_set in unblockvlesspriority unblockvless2priority; do
 		for priority_port in 10812 10814; do
 			while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" 2>/dev/null; do
-				iptables -t nat -D PREROUTING -w -p tcp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port"
+				delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" || break
 			done
 			while iptables -t nat -C PREROUTING -w -p udp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" 2>/dev/null; do
-				iptables -t nat -D PREROUTING -w -p udp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port"
+				delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" || break
 			done
 		done
 	done
@@ -1021,10 +1093,10 @@ refresh_vless_priority_redirects() {
 refresh_vless_tcp_priority() {
 	youtube_route="$(youtube_route_protocol)"
 	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-		iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
+		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
 	done
 	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-		iptables -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
+		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
 	done
 	if [ "$youtube_route" = "vless2" ] && [ -n "$vless2_key_path" ]; then
 		# Shared Google IPs must follow the YouTube route for video streams.
@@ -1159,15 +1231,15 @@ remove_chrome_remote_desktop_tproxy_rules() {
 		while iptables -t mangle -C PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 			--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j TPROXY --on-port "$tproxy_port" \
 			--tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK" 2>/dev/null; do
-			iptables -t mangle -D PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
+			delete_redirect_rule -t mangle -D PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 				--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j TPROXY --on-port "$tproxy_port" \
-				--tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK"
+				--tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK" || break
 		done
 	done
 	while iptables -t nat -C PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 		--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j RETURN 2>/dev/null; do
-		iptables -t nat -D PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
-			--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j RETURN
+		delete_redirect_rule -t nat -D PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
+			--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j RETURN || break
 	done
 }
 
@@ -1205,14 +1277,14 @@ refresh_mobile_push_priority() {
 		for push_set in $(mobile_push_route_sets); do
 			for stale_port in $(mobile_push_proxy_target_ports); do
 				while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set "$push_set" dst --dport "$push_port" -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
-					iptables -t nat -D PREROUTING -w -p tcp -m set --match-set "$push_set" dst --dport "$push_port" -j REDIRECT --to-ports "$stale_port"
+					delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set "$push_set" dst --dport "$push_port" -j REDIRECT --to-ports "$stale_port" || break
 				done
 			done
 		done
 	done
 	for direct_port in $(mobile_push_direct_ports); do
 		while iptables -t nat -C PREROUTING -w -p tcp -m tcp --dport "$direct_port" -j RETURN 2>/dev/null; do
-			iptables -t nat -D PREROUTING -w -p tcp -m tcp --dport "$direct_port" -j RETURN
+			delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m tcp --dport "$direct_port" -j RETURN || break
 		done
 		iptables -I PREROUTING -w -t nat -p tcp -m tcp --dport "$direct_port" -j RETURN
 	done
@@ -1224,7 +1296,7 @@ refresh_mobile_push_priority() {
 remove_vless_tcp_forward_guard() {
 	for guard_set in unblockvless unblockvless2; do
 		while iptables -C FORWARD -w -p tcp -m set --match-set "$guard_set" dst -j REJECT --reject-with tcp-reset 2>/dev/null; do
-			iptables -D FORWARD -w -p tcp -m set --match-set "$guard_set" dst -j REJECT --reject-with tcp-reset
+			delete_redirect_rule -D FORWARD -w -p tcp -m set --match-set "$guard_set" dst -j REJECT --reject-with tcp-reset || break
 		done
 	done
 }
@@ -1258,4 +1330,9 @@ refresh_mobile_push_priority
 # the narrowly scoped rules do not alter QUIC or other service traffic.
 refresh_chrome_remote_desktop_tproxy
 
-exit 0
+if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
+   redirect_after=$(redirect_signature) && [ "$redirect_after" = "$redirect_before" ]; then
+    (umask 077; printf '%s %s\n' "$redirect_after" "$redirect_now" > "$REDIRECT_LOCK_DIR/verified") &&
+        mv -f "$REDIRECT_LOCK_DIR/verified" "$redirect_state" || rm -f "$REDIRECT_LOCK_DIR/verified"
+fi
+exit "$redirect_failed"

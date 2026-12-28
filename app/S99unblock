@@ -646,6 +646,14 @@ route_file_signature() {
         printf '%s:missing' "$route_file"
         return
     fi
+    # One metadata lookup per file on Entware. Keep the legacy fallback
+    # when the installed stat does not support this format.
+    if metadata="$(stat -Lc '%s:%Y' "$route_file" 2>/dev/null)"; then
+        case "$metadata" in
+            ''|:*|*:|*:*:*|*[!0-9:]*) ;;
+            *:*) printf '%s:%s' "$route_file" "$metadata"; return ;;
+        esac
+    fi
     size="$(wc -c < "$route_file" 2>/dev/null | tr -cd '0-9')"
     mtime="$(stat -c %Y "$route_file" 2>/dev/null | tr -cd '0-9')"
     if [ -z "$mtime" ]; then
@@ -683,7 +691,15 @@ ipset_members_signature() {
     ' | sort -u | portable_stream_signature
 }
 
-runtime_ipset_save_signature() {
+runtime_ipset_save_signature() (
+    # Reject a partial dump, even if the sort/hash stages complete.
+    if (set -o pipefail) 2>/dev/null; then
+        set -o pipefail
+    else
+        # Portable sh has no pipeline status. Take a single successful snapshot.
+        dump=$(ipset save 2>/dev/null) || exit 1
+        ipset() { printf '%s\n' "$dump"; }
+    fi
     {
         awk -v set_list="$ROUTE_IPSET_SIGNATURE_SETS" '
             BEGIN {
@@ -703,25 +719,21 @@ runtime_ipset_save_signature() {
             $1 == "add" && ($2 in wanted) { print $2 " " $3 }
         '
     } | sort -u | portable_stream_signature
-}
+)
 
 runtime_ipset_signature() {
-    if command -v ipset >/dev/null 2>&1; then
-        save_signature="$(runtime_ipset_save_signature)"
-        if [ -n "$save_signature" ]; then
-            printf '%s\n' "$save_signature"
-            return
-        fi
-    fi
-    signature=""
-    for set_name in $ROUTE_IPSET_SIGNATURE_SETS; do
-        signature="$signature;$set_name:$(ipset_members_signature "$set_name")"
-    done
-    printf '%s\n' "$signature"
+    command -v ipset >/dev/null 2>&1 || return 1
+    runtime_ipset_save_signature
+}
+
+route_content_signature() {
+    # Catch rapid edits of equal length on coarse timestamp filesystems.
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    sha256sum "$@" 2>/dev/null | portable_stream_signature
 }
 
 priority_refresh_signature() {
-    signature="domains=$VLESS_PRIORITY_DOMAINS"
+    signature="domains=$VLESS_PRIORITY_DOMAINS;contents=$(route_content_signature "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt")"
     for route_file in "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt"; do
         signature="$signature;$(route_file_signature "$route_file")"
     done
@@ -767,13 +779,17 @@ runtime_dedupe_signature() {
         "$UNBLOCK_DIR/hysteria2.txt"; do
         signature="$signature;$(route_file_signature "$route_file")"
     done
-    signature="$signature;runtime_ipsets=$(runtime_ipset_signature)"
+    runtime_ipsets=$(runtime_ipset_signature) || return 1
+    [ -n "$runtime_ipsets" ] || return 1
+    content=$(route_content_signature "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" "$UNBLOCK_DIR/trojan.txt" "$UNBLOCK_DIR/hysteria2.txt")
+    signature="$signature;contents=$content;runtime_ipsets=$runtime_ipsets"
     printf '%s\n' "$signature"
 }
 
 runtime_dedupe_due() {
     now="$(date +%s 2>/dev/null || echo 0)"
-    signature="$(runtime_dedupe_signature)"
+    signature="$(runtime_dedupe_signature)" || return 1
+    dedupe_input="$signature"
     last_signature=""
     last_run_at=0
     if [ -r "$RUNTIME_DEDUPE_STATE_FILE" ]; then
@@ -786,17 +802,19 @@ runtime_dedupe_due() {
     case "$now:$last_run_at:$DEDUP_FORCE_INTERVAL_SECONDS" in
         *[!0-9:]*|0:*|*:0) return 0 ;;
     esac
-    [ $((now - last_run_at)) -ge "$DEDUP_FORCE_INTERVAL_SECONDS" ] 2>/dev/null
+    [ "$now" -lt "$last_run_at" ] || [ $((now - last_run_at)) -ge "$DEDUP_FORCE_INTERVAL_SECONDS" ] 2>/dev/null
 }
 
 mark_runtime_dedupe_done() {
     now="$(date +%s 2>/dev/null || echo 0)"
-    signature="$(runtime_dedupe_signature)"
+    # Only acknowledge the observed input, never concurrent edits.
+    signature="$dedupe_input"
     mkdir -p "$(dirname "$RUNTIME_DEDUPE_STATE_FILE")" 2>/dev/null || true
     {
         printf '%s\n' "$signature"
         printf '%s\n' "$now"
-    } > "$RUNTIME_DEDUPE_STATE_FILE" 2>/dev/null || true
+    } > "$RUNTIME_DEDUPE_STATE_FILE.$$" 2>/dev/null &&
+        mv -f "$RUNTIME_DEDUPE_STATE_FILE.$$" "$RUNTIME_DEDUPE_STATE_FILE" || return 1
 }
 
 apply_vless_priority_domain_ips_if_due() {
@@ -815,9 +833,9 @@ apply_vless_priority_domain_ips_if_due() {
 run_service_runtime_dedupe() {
     python_bin="/opt/bin/python3"
     [ -x "$python_bin" ] || python_bin="$(command -v python3 2>/dev/null || true)"
-    [ -n "$python_bin" ] || return 0
-    [ -f /opt/etc/bot/service_routes.py ] || return 0
-    PYTHONPATH="/opt/etc/bot" "$python_bin" - <<'PY' || true
+    [ -n "$python_bin" ] || return 1
+    [ -f /opt/etc/bot/service_routes.py ] || return 1
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - <<'PY'
 from service_routes import cleanup_runtime_service_route_intersections
 
 result = cleanup_runtime_service_route_intersections()
@@ -829,6 +847,8 @@ if deleted or failed:
         f'{deleted} removed, {failed} failed, '
         f'{result.get("pairs", 0)} pair(s).'
     )
+if failed:
+    raise SystemExit(1)
 PY
 }
 
@@ -884,8 +904,10 @@ run_runtime_dedupe() {
     acquire_runtime_dedupe_lock || return 0
     trap cleanup_runtime_dedupe_lock EXIT INT TERM
     if runtime_dedupe_due; then
-        run_service_runtime_dedupe
-        mark_runtime_dedupe_done
+        # The scheduler interval bounds retries. Changed input is never skipped.
+        if run_service_runtime_dedupe; then
+            mark_runtime_dedupe_done || true
+        fi
     fi
     apply_vless_priority_domain_ips_if_due
     cleanup_runtime_dedupe_lock

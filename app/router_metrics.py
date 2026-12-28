@@ -6,7 +6,6 @@ import time
 DEFAULT_HISTORY_LIMIT = 120
 DEFAULT_WARN_BOT_RSS_KB = 65 * 1024
 DEFAULT_CRITICAL_BOT_RSS_KB = 85 * 1024
-BOT_CMD_MARKER = 'python3 /opt/etc/bot/main.py'
 XRAY_CMD_MARKER = 'xray run -c /opt/etc/xray/config.json'
 DEFAULT_PID_CACHE_TTL = 30.0
 
@@ -137,13 +136,25 @@ def _process_snapshot(name, pid, current_system_ticks, previous):
             'cpu_percent': 0.0,
             'ticks': 0,
         }
-    ticks = process_ticks(pid)
+    raw = read_proc_text(f'/proc/{pid}/stat', max_bytes=4096)
+    ticks = parse_process_ticks(raw)
+    try:
+        fields = raw.rsplit(')', 1)[1].split()
+        start = int(fields[19])
+        reaped = int(fields[13]) + int(fields[14])
+    except (IndexError, ValueError):
+        start, reaped = None, 0
+    same_process = previous and previous[2:4] == (pid, start) and start is not None
+    prior = previous[:2] if same_process else None
+    prior_total = (previous[4], previous[1]) if same_process else None
     return {
         'name': name,
         'pid': int(pid),
         'running': True,
         'rss_kb': process_rss_kb(pid),
-        'cpu_percent': _cpu_percent(ticks, previous, current_system_ticks),
+        'cpu_percent': _cpu_percent(ticks, prior, current_system_ticks),
+        'with_children': _cpu_percent(ticks + reaped, prior_total, current_system_ticks),
+        'cursor': (ticks, current_system_ticks, pid, start, ticks + reaped),
         'ticks': ticks,
     }
 
@@ -193,9 +204,11 @@ class RouterMetricsRuntime:
             xray_pid = self._pid_by_cmdline('xray', XRAY_CMD_MARKER, now)
             bot = _process_snapshot('bot', bot_pid, system_ticks, self._previous.get('bot'))
             xray = _process_snapshot('xray', xray_pid, system_ticks, self._previous.get('xray'))
-            self._previous['bot'] = (bot.get('ticks') or 0, system_ticks)
+            self._previous['bot'] = bot.pop('cursor', None)
             if xray.get('running'):
-                self._previous['xray'] = (xray.get('ticks') or 0, system_ticks)
+                self._previous['xray'] = xray.pop('cursor', None)
+            else:
+                self._previous.pop('xray', None)
             sample = {
                 'timestamp': now,
                 'load1': load1,
@@ -203,6 +216,7 @@ class RouterMetricsRuntime:
                 'load15': load15,
                 'bot_rss_kb': bot.get('rss_kb') or 0,
                 'bot_cpu_percent': bot.get('cpu_percent') or 0.0,
+                'bot_with_children_cpu_percent': bot.get('with_children') or 0.0,
                 'xray_rss_kb': xray.get('rss_kb') or 0,
                 'xray_cpu_percent': xray.get('cpu_percent') or 0.0,
             }
@@ -237,3 +251,39 @@ class RouterMetricsRuntime:
             if include_history:
                 payload['history'] = history_samples
             return payload
+
+def claim_memory_restart(interval, *, path='/tmp/bypass-memory-restart', now=None, boot=None):
+    """Throttle across service restarts using a boot-local, monotonic clock.
+
+    A damaged record starts one conservative cooldown. An unavailable store
+    cannot authorize an unattended restart. One main process holds the bot lock.
+    """
+    import math
+    import tempfile
+
+    now = time.monotonic() if now is None else now
+    boot = boot or read_proc_text('/proc/sys/kernel/random/boot_id').strip() or 'tmp'
+    allowed = True
+    try:
+        with open(path, encoding='ascii') as stream:
+            previous, stamp = stream.read(128).split()
+        then = float(stamp)
+        if not math.isfinite(then) or then < 0 or (previous == boot and then > now):
+            allowed = False
+        elif previous == boot and now - then < interval:
+            return False
+    except FileNotFoundError:
+        pass
+    except (ValueError, OSError):
+        allowed = False
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.bk-restart-')
+    try:
+        with os.fdopen(fd, 'w', encoding='ascii') as stream:
+            stream.write(f'{boot} {now!r}\n')
+        os.replace(temp, path)
+    finally:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+    return allowed

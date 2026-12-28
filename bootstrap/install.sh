@@ -737,6 +737,12 @@ for module in $BOT_RUNTIME_MODULES; do
     fi
 done
 download_file "$(repo_file_url S99telegram_bot)" "$TMP_DIR/S99telegram_bot" 'Bot started successfully'
+# Require the low-memory entry point only for new files, never on rollback.
+if ! grep -q '^[[:space:]]*launcher=.*runpy[.]run_path(' "$TMP_DIR/S99telegram_bot" ||
+   ! grep -Fq 'python3 -c "$launcher" "$MAIN_SCRIPT"' "$TMP_DIR/S99telegram_bot"; then
+    echo "Ошибка: служба бота не поддерживает экономный запуск Python. Проверьте комплект файлов." >&2
+    exit 1
+fi
 download_file "$(repo_file_url S98telegram_bot_installer)" "$TMP_DIR/S98telegram_bot_installer" 'Installer started successfully'
 
 cp "$TMP_DIR/main.py" "$BOT_MAIN_PATH"

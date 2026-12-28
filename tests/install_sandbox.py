@@ -175,6 +175,17 @@ esac
         if not ready and Path('/opt/etc/bot/error.log').exists():
             print(Path('/opt/etc/bot/error.log').read_text()[-2000:])
         assert ready, 'main application did not take over the web port'
+        processes = []
+        for f in Path('/proc').glob('[0-9]*/cmdline'):
+            try:
+                argv = f.read_bytes().split(b'\0')
+            except OSError:
+                continue
+            if b'/opt/etc/bot/main.py' in argv and b'python' in argv[0]:
+                processes.append(argv)
+        assert len(processes) == 1
+        assert processes[0][1] == b'-c' and b'runpy.run_path(' in processes[0][2]
+        assert processes[0][3] == b'/opt/etc/bot/main.py'
         assert Path('/opt/etc/bot_app_mode').read_text().strip() == args.mode
         with opener.open(urllib.request.Request('http://192.168.1.1:8080/static/app.js', headers=headers), timeout=5) as response:
             assert b'setupBackgroundControls' in response.read()

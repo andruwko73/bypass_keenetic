@@ -208,10 +208,14 @@ case "$1" in
         trim_runtime_logs
         unset BYPASS_KEENETIC_COMMAND_WORKER
         unset BYPASS_PROXY_SERVICE_LOCKED
+        # Direct script execution retains the large parser arena until main()
+        # returns. run_path finishes compiling before entering the bot loop.
+        # Keep the script path as an argument for /proc and the service lock.
+        launcher='import sys; sys.argv.pop(0); sys.path[:] = [sys.argv[0].rsplit("/", 1)[0]] + list(filter(None, sys.path)); import runpy; runpy.run_path(sys.argv[0], run_name="__main__")'
         PYTHONNODEBUGRANGES="${PYTHONNODEBUGRANGES:-1}" \
         MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-1}" \
         MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-262144}" \
-        PYTHONDONTWRITEBYTECODE=1 python3 "$MAIN_SCRIPT" >> "$LOG_FILE" 2>&1 &
+        PYTHONDONTWRITEBYTECODE=1 python3 -c "$launcher" "$MAIN_SCRIPT" >> "$LOG_FILE" 2>&1 &
         pid=$!
         attempts=0
         stable_samples=0

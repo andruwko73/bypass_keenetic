@@ -221,7 +221,7 @@ function memoryNotice(h,detail=false){
 function botState(){return info.polling&&info.ready?'Работает':info.ready?'Опрос не подтверждён':'Запуск не подтверждён'}
 function home(){
  let h=info.health||{},n=h.total_kb?Math.round(h.used_kb*100/h.total_kb):0;
- return '<div class="hero">'+pair('<div><span id="online" class="chip pos"><span class="dot"></span>В сети</span><h1>Keenetic</h1>'+small('Версия '+esc(info.version))+'</div>','<span class="accent">'+ico('wifi',40)+'</span>')+
+ return (info.action_busy?note('Выполняется команда Mini App','Дождитесь завершения. Повторять действие не нужно.')+gap:'')+'<div class="hero">'+pair('<div><span id="online" class="chip pos"><span class="dot"></span>В сети</span><h1>Keenetic</h1>'+small('Версия '+esc(info.version))+'</div>','<span class="accent">'+ico('wifi',40)+'</span>')+
  row('go:bot','bot','Telegram-бот',display(info.proxy),botState())+'</div><div class="stats">'+
  btn('go:health','<span class="metrichead">Процессор'+ico('cpu',17)+'</span><strong>'+(h.cpu_percent??'—')+' %</strong>'+bar(h.cpu_percent||0),'card metric')+
  btn('go:health','<span class="metrichead">Память'+ico('box',17)+'</span><strong>'+mb(h.used_kb)+' <span class="unit">/ '+mb(h.total_kb)+' МБ</span></strong>'+bar(n,n>85?'warn':''),'card metric')+'</div>'+

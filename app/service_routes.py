@@ -762,8 +762,7 @@ def cleanup_runtime_service_route_intersections(
         report = (route_intersections.analyze_runtime_route_intersections(
             run_command=run_command,
         ) if include_runtime else {'issues': []})
-    service_item_ids = _service_item_id_set(service_items)
-    route_entries = _read_all_routes(unblock_dir)
+    service_item_ids = route_entries = None
     pair_keys = set()
     pair_plans = []
     planned_services = set()
@@ -771,10 +770,14 @@ def cleanup_runtime_service_route_intersections(
     for issue in report.get('issues') or []:
         if issue.get('kind') != 'runtime_ipset_overlap':
             continue
+        if service_item_ids is None:
+            service_item_ids = _service_item_id_set(service_items)
         service_keys = _issue_service_keys(issue, service_item_ids)
         if not service_keys:
             skipped.append({'reason': 'unknown_service', 'issue': issue.get('message') or issue.get('entry') or ''})
             continue
+        if route_entries is None:
+            route_entries = _read_all_routes(unblock_dir)
         targets, missing_targets, unique_targets = _service_targets(
             service_keys,
             unblock_dir=unblock_dir,
