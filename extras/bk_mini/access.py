@@ -72,6 +72,8 @@ class Access:
         self.pepper = secrets.token_bytes(32)
         self.disabled = False
         self.busy = False
+        self.recent = None
+        self.generation = 0
         self.failures = []
 
     def preferences(self):
@@ -133,10 +135,19 @@ class Access:
     def revoke(self, sid=None):
         with self.lock:
             if sid is None:
+                self.generation += 1
+                self.recent = None
                 self.sessions.clear()
             else:
                 self.sessions.pop(sid, None)
             self.prune()
+
+    def last_result(self):
+        """Only expose a short outcome to this owner, never an expired intent."""
+        with self.lock:
+            if self.busy or not self.recent or self.recent[1] <= self.tick():
+                return None
+            return self.recent[0]
 
     def prepare(self, sid, request, policy, description):
         with self.lock:
@@ -230,6 +241,8 @@ class Access:
                 require(entry is None)
             require(not self.busy, 409, "busy")
             self.busy = True
+            self.recent = None
+            generation = self.generation
             item.update(state="running", expires=self.tick() + 600)
         try:
 
@@ -251,6 +264,9 @@ class Access:
                             challenge="",
                             expires=self.tick() + 300,
                         )
+                        if generation == self.generation:
+                            allowed = ("done", "accepted", "partial", "failed")
+                            self.recent = (outcome if outcome in allowed else "unknown", self.tick() + 300)
                         self.busy = False
 
             threading.Thread(target=worker, daemon=True, name="mini-action").start()

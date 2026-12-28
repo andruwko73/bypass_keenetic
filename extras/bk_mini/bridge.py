@@ -398,6 +398,7 @@ class Bridge:
                 health=self.health(),
                 operation=self.snapshot("operations", {}),
                 action_busy=bool(getattr(self.access, "busy", False)),
+                last_action=self.access.last_result(),
             )
             if not b._update_maintenance_active():
                 current = b._load_current_keys()

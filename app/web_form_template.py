@@ -425,6 +425,7 @@ def render_web_form(
                         <div class="router-metrics-compact-row">
                             <span><em>Load</em><strong id="router-metrics-load">-</strong></span>
                             <span><em>Bot RSS</em><strong id="router-metrics-bot-rss">-</strong></span>
+                            <span><em>Python</em><strong id="router-metrics-python">-</strong></span>
                             <span><em>Bot CPU</em><strong id="router-metrics-bot-cpu">-</strong></span>
                             <span title="Включает нагрузку завершившихся дочерних процессов"><em>Бот с задачами</em><strong id="router-metrics-bot-total-cpu">-</strong></span>
                             <span><em>Xray RSS</em><strong id="router-metrics-xray-rss">-</strong></span>

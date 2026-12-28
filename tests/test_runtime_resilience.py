@@ -188,3 +188,66 @@ dump_rules() { cat rules; }
     assert call('changed') == 'mutation'
     (tmp_path / 'policy').write_text('edited')
     assert call('changed') == 'mutation'
+
+
+def test_cached_web_reads_never_enter_active_probe():
+    import ast
+    import time
+
+    calls = []
+    cached = {}
+    def network(*args, **kwargs):
+        calls.append('network')
+        return {'label': 'active'}
+    def local(*args, **kwargs):
+        return {'label': 'local'}
+    def unchanged(status, **kwargs):
+        return status
+
+    env = dict(
+        proxy_mode='vless', time=time, pool_probe_lock=threading.Lock(),
+        status_snapshot_cache={}, STATUS_CACHE_TTL=60,
+        _ordered_protocol_items=lambda keys: keys.items(),
+        _load_custom_checks=list, _load_key_probe_cache=dict,
+        _load_light_key_probe_cache=dict, _load_light_service_route_states=dict,
+        _service_route_summary=dict, _light_youtube_route_protocol=lambda: 'vless2',
+        _placeholder_protocol_statuses=lambda keys: {},
+        _cached_protocol_status_for_key=local, _light_cached_protocol_status_for_key=local,
+        _hash_key=lambda value: value, _cached_active_mode_protocol_status=lambda keys: None,
+        _light_active_protocol_status_for_key=network, _protocol_status_for_key=network,
+        _active_status_with_polling_evidence=unchanged,
+        _store_active_mode_protocol_status=lambda *a: calls.append('written'),
+        _build_web_status=lambda *a, **k: {},
+        _status_snapshot_signature=lambda keys: 'same',
+        _status_cached_snapshot=lambda *a: cached,
+        _status_snapshot_has_custom_services=lambda s: True,
+        _status_snapshot_has_pending_check=lambda s: True,
+        _status_store_snapshot=lambda cache, sig, data, **kw: data,
+        _write_runtime_log=lambda *a: calls.append('error'),
+    )
+    names = {'_cached_status_snapshot', '_active_mode_status_snapshot_from_base',
+             '_placeholder_status_snapshot'}
+    source = ast.parse((APP / 'bot.py').read_text(encoding='utf-8'))
+    nodes = [n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), 'bot.py', 'exec'), env)
+    keys = {'vless': 'fixture'}
+    for details in (False, True):
+        assert env['_placeholder_status_snapshot'](keys, include_pool_details=details)['protocols']['vless']['label'] == 'local'
+    cached['protocols'] = {'vless': {'label': 'pending'}}
+    assert env['_cached_status_snapshot'](keys)['protocols']['vless']['label'] == 'local'
+    assert calls == []
+    env['_active_mode_status_snapshot_from_base'](keys, cached, background_checks=True)
+    assert calls == ['network', 'written']
+
+
+def test_launcher_diagnostics_are_sanitized(monkeypatch):
+    for args, expected in (
+        (['python3', '-c', 'runpy.run_path(private)', '/opt/etc/bot/main.py'], 'runpy'),
+        (['python3', '/opt/etc/bot/main.py'], 'direct'),
+        (['python3', '-c', 'private'], 'unknown'),
+        ([], 'unknown'),
+    ):
+        monkeypatch.setattr(sys, 'orig_argv', args, raising=False)
+        data = router_metrics._service_python(None)
+        assert data['launch'] == expected and data['age_seconds'] is None
+        assert '/opt' not in str(data) and 'private' not in str(data)

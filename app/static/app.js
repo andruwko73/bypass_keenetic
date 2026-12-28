@@ -3676,6 +3676,9 @@
             }).join(' / ');
             setOptionalText('router-metrics-load', loadText);
             setOptionalText('router-metrics-bot-rss', metricMb(bot.rss_kb));
+            const launchMode = bot.launch === 'runpy' ? 'экономный' : bot.launch === 'direct' ? '⚠ прямой запуск' : 'режим неизвестен';
+            const botAge = bot.age_seconds == null ? '' : ' · ' + Math.floor(bot.age_seconds / 60) + ' мин';
+            setOptionalText('router-metrics-python', bot.python ? bot.python + ' · ' + launchMode + botAge : '-');
             setOptionalText('router-metrics-bot-cpu', metricPercent(bot.cpu_percent));
             setOptionalText('router-metrics-bot-total-cpu', bot.with_children == null ? '-' : metricPercent(bot.with_children));
             setOptionalText('router-metrics-xray-rss', xray.running ? metricMb(xray.rss_kb) : 'не запущен');

@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import time
 
@@ -159,6 +160,23 @@ def _process_snapshot(name, pid, current_system_ticks, previous):
     }
 
 
+def _service_python(start):
+    # Never return arguments, paths or the launcher source to an HTTP client.
+    args = getattr(sys, 'orig_argv', ())
+    mode = 'unknown'
+    if len(args) >= 4 and args[1] == '-c' and 'runpy.run_path(' in args[2] and args[3] == '/opt/etc/bot/main.py':
+        mode = 'runpy'
+    elif len(args) >= 2 and args[1] == '/opt/etc/bot/main.py':
+        mode = 'direct'
+    age = None
+    try:
+        uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
+        age = max(0, int(uptime - start / os.sysconf('SC_CLK_TCK')))
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError, OSError):
+        pass
+    return {'launch': mode, 'python': '.'.join(map(str, sys.version_info[:3])), 'age_seconds': age}
+
+
 class RouterMetricsRuntime:
     def __init__(
         self,
@@ -205,6 +223,8 @@ class RouterMetricsRuntime:
             bot = _process_snapshot('bot', bot_pid, system_ticks, self._previous.get('bot'))
             xray = _process_snapshot('xray', xray_pid, system_ticks, self._previous.get('xray'))
             self._previous['bot'] = bot.pop('cursor', None)
+            if self._previous['bot']:
+                bot.update(_service_python(self._previous['bot'][3]))
             if xray.get('running'):
                 self._previous['xray'] = xray.pop('cursor', None)
             else:

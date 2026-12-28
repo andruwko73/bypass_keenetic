@@ -15155,6 +15155,7 @@ def _active_mode_status_snapshot_from_base(
     *,
     background_checks=False,
     include_route_details=False,
+    cache_only=False,
 ):
     pool_locked = pool_probe_lock.locked()
     cached = base_snapshot if isinstance(base_snapshot, dict) else _cached_status_snapshot(
@@ -15220,7 +15221,7 @@ def _active_mode_status_snapshot_from_base(
 
     if proxy_mode in current_keys:
         try:
-            cached_active = _cached_active_mode_protocol_status(current_keys) if pool_locked else None
+            cached_active = _cached_active_mode_protocol_status(current_keys) if pool_locked or cache_only else None
             if cached_active is not None:
                 active_status = cached_active
                 if not include_route_details:
@@ -15234,7 +15235,7 @@ def _active_mode_status_snapshot_from_base(
                             route_states=route_states,
                         ),
                     )
-            elif pool_locked:
+            elif pool_locked or cache_only:
                 if include_route_details:
                     active_status = _cached_protocol_status_for_key(
                         proxy_mode,
@@ -15327,8 +15328,8 @@ def _cached_status_snapshot(current_keys, allow_stale=False):
             _write_runtime_log(f'Unable to restore cached custom service statuses: {exc}')
     if cached is not None and _status_snapshot_has_pending_check(cached):
         try:
-            snapshot = _active_mode_status_snapshot_from_base(current_keys, cached)
-            return _status_store_snapshot(status_snapshot_cache, signature, snapshot, now=time.time())
+            # Rendering must not probe Telegram or renew the TTL of a pending snapshot.
+            return _active_mode_status_snapshot_from_base(current_keys, cached, cache_only=True)
         except Exception as exc:
             _write_runtime_log(f'Unable to replace pending status cache with light snapshot: {exc}')
     return cached
@@ -15418,6 +15419,7 @@ def _placeholder_status_snapshot(current_keys, include_pool_details=True):
         return _active_mode_status_snapshot_from_base(
             current_keys,
             _placeholder_status_snapshot(current_keys, include_pool_details=True),
+            cache_only=True,
         )
     protocols = _placeholder_protocol_statuses(current_keys)
     key_probe_cache = _load_key_probe_cache()
@@ -15448,7 +15450,7 @@ def _placeholder_status_snapshot(current_keys, include_pool_details=True):
                 ),
             )
         else:
-            probe = _load_key_probe_cache().get(_hash_key(active_key), {})
+            probe = key_probe_cache.get(_hash_key(active_key), {})
             if isinstance(probe, dict) and ('tg_ok' in probe or 'yt_ok' in probe):
                 protocols[proxy_mode] = _cached_protocol_status_for_key(
                     proxy_mode,
@@ -15478,7 +15480,7 @@ def _refresh_status_caches_async(current_keys, active_only=False):
     refresh_key = f'active:{signature}' if active_only else signature
     now = time.time()
     with status_refresh_lock:
-        if refresh_key in status_refresh_in_progress:
+        if signature in status_refresh_in_progress or f'active:{signature}' in status_refresh_in_progress:
             return
         last_refresh = max(
             float(status_refresh_last_started_at.get(refresh_key) or 0.0),
@@ -16312,6 +16314,7 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
             snapshot = _cached_status_snapshot(current_keys)
             if snapshot is None:
                 snapshot = _placeholder_status_snapshot(current_keys, include_pool_details=False)
+                _refresh_status_caches_async(current_keys, active_only=True)
             status = snapshot['web']
             protocol_statuses = snapshot['protocols']
             current_pool_probe_progress = {}

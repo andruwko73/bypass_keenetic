@@ -7354,7 +7354,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert "event_history_html=''" in source
     assert "allow_youtube_confirm=True" in source
     assert "allow_youtube_confirm=False" in source
-    assert "elif pool_locked:" in source
+    assert "elif pool_locked or cache_only:" in source
     assert 'def _attempt_youtube_vless2_failover' not in source
     assert '_start_youtube_vless2_failover_thread()' not in source
     assert 'def _probe_applied_pool_key_services' in source

@@ -1128,3 +1128,51 @@ def test_diagnostic_labels_never_echo_private_errors(message, category):
     from probe_cache import probe_failure_label
     label = probe_failure_label(message + " private-fixture")
     assert category in label and "private" not in label
+
+
+@pytest.mark.parametrize('outcome,expected', [('done', 'done'), ('private-detail', 'unknown')])
+def test_expired_worker_only_reports_a_short_result(outcome, expected):
+    bot, access, bridge = fixture()
+    clock = [0]
+    access.tick = lambda: clock[0]
+    def login():
+        return access.exchange(evidence(bot.token))[0]
+
+    def prepare(sid):
+        request = dict(op="call_learning", args={"paused": True})
+        return access.prepare(sid, request, "W", "private")["id"]
+
+    ready, finish, runs = threading.Event(), threading.Event(), []
+    def worker(request):
+        runs.append(1)
+        ready.set()
+        finish.wait(5)
+        return outcome
+
+    sid = login()
+    key = prepare(sid)
+    try:
+        access.execute(sid, key, worker)
+        assert ready.wait(2)
+        clock[0] = 601
+        fresh = login()
+        assert sid not in access.sessions
+        assert bridge.snapshot("overview", {})["action_busy"]
+        assert access.last_result() is None
+        with pytest.raises(Refusal) as exc:
+            access.execute(fresh, prepare(fresh), worker)
+        assert exc.value.code == "busy"
+    finally:
+        finish.set()
+    for _ in range(200):
+        if not access.busy:
+            break
+        time.sleep(.01)
+    assert runs == [1] and not access.busy
+    with pytest.raises(Refusal):
+        access.state(fresh, key)
+    assert bridge.snapshot("overview", {})["last_action"] == expected
+    clock[0] += 300
+    assert access.last_result() is None
+    access.revoke()
+    assert access.recent is None
