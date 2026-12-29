@@ -221,6 +221,47 @@ redirect_signature() (
             else print "other"
         }
     ') || exit 1
+    # DNS, priority and learned sets are referenced by name. Keep both
+    # their live contents and their shape. A reset may reuse a known chain
+    # layout, never historical membership. Policy-owned signals stay exact.
+    sets=$(ipset save 2>/dev/null | awk -v dynamic="${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" \
+        -v signals="$TELEGRAM_CALL_SIGNAL_SET $CALL_SIGNAL_SET_SHADOWSOCKS $CALL_SIGNAL_SET_VMESS $CALL_SIGNAL_SET_VLESS $CALL_SIGNAL_SET_VLESS2 $CALL_SIGNAL_SET_TROJAN $CALL_SIGNAL_SET_HYSTERIA2" \
+        -v clients="$TELEGRAM_CALL_CLIENT_SET $CALL_CLIENT_SET_SHADOWSOCKS $CALL_CLIENT_SET_VMESS $CALL_CLIENT_SET_VLESS $CALL_CLIENT_SET_VLESS2 $CALL_CLIENT_SET_TROJAN $CALL_CLIENT_SET_HYSTERIA2" '
+        BEGIN {
+            n=split(signals, names, " ")
+            for (i=1;i<=n;i++) exact[names[i]]=1
+            n=split(clients, names, " ")
+            for (i=1;i<=n;i++) client[names[i]]=1
+        }
+        $1=="create" && NF>=3 {
+            if (created[$2]++ || (size+=length($0)+1)>524288) exit 1
+            if (dynamic==1 && !($2 in exact)) {
+                if ($3=="hash:ip" && ($2 in client ||
+                    $2 ~ /^bypass_tg_call_(sh|vmess|vless|vless2|troj|hy2)$/)) live[$2]=1
+                if ($3=="hash:net" && !($2 in client)) {
+                    if ($2 ~ /^unblock(sh6|vmess6|vless6|vless2v6|troj6|hy26|vless2?priority6?)$/)
+                        live[$2]=1
+                    if ($2 ~ /^unblock(sh|vmess|vless|vless2|troj|hy2)(udp)?$/ &&
+                        $0 !~ /family inet6/) route[$2]=1
+                }
+            }
+            print
+            next
+        }
+        $1=="add" && NF>=3 && created[$2] {
+            if (route[$2]) {
+                if (!used[$2]++) print "nonempty", $2
+            } else {
+                if ((size+=length($0)+2)>524288) exit 1
+                print (live[$2] ? "live" : "add"),$2,$3
+            }
+            next
+        }
+        NF {exit 1}
+        END {if (!NR) exit 1}
+    ') || exit 1
+    [ -n "$sets" ] || exit 1
+    members=$(printf '%s\n' "$sets" | awk '$1=="live"' | sha256sum) || exit 1
     common=$(
     {
         set -- "$0"
@@ -254,35 +295,11 @@ redirect_signature() (
                 END {if (!start || !done) exit 1}
             ' || exit 1
         fi
-        # IPv4 route sets are matched by name in kernel rules. Keep their
-        # shape and empty transitions, plus exact data for all other sets
-        # (notably signal, learned and priority sets, including aliases).
-        ipset save | awk -v dynamic="${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" \
-            -v special="$TELEGRAM_CALL_SIGNAL_SET $CALL_SIGNAL_SET_SHADOWSOCKS $CALL_SIGNAL_SET_VMESS $CALL_SIGNAL_SET_VLESS $CALL_SIGNAL_SET_VLESS2 $CALL_SIGNAL_SET_TROJAN $CALL_SIGNAL_SET_HYSTERIA2 $TELEGRAM_CALL_CLIENT_SET $CALL_CLIENT_SET_SHADOWSOCKS $CALL_CLIENT_SET_VMESS $CALL_CLIENT_SET_VLESS $CALL_CLIENT_SET_VLESS2 $CALL_CLIENT_SET_TROJAN $CALL_CLIENT_SET_HYSTERIA2" '
-            BEGIN {
-                n=split(special, names, " ")
-                for (i=1; i<=n; i++) exact[names[i]]=1
-            }
-            $1 == "create" && NF >= 3 {
-                if (created[$2]++) exit 1
-                route[$2]=(dynamic == 1 && !($2 in exact) &&
-                    $2 ~ /^unblock(sh|vmess|vless|vless2|troj|hy2)(udp)?$/ &&
-                    $3 == "hash:net" && $0 !~ /family inet6/)
-                print
-                next
-            }
-            $1 == "add" && NF >= 3 && created[$2] {
-                if (!route[$2]) print $1,$2,$3
-                else if (!used[$2]++) print "nonempty", $2
-                next
-            }
-            NF { exit 1 }
-            END { if (!NR) exit 1 }
-        ' || exit 1
+        printf '%s\n' "$sets" | awk '$1!="live"' || exit 1
     } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
     ) || exit 1
     [ "${#common}" = 64 ] || exit 1
-    printf '%s:%s:%s\n' "$common" "${digest%% *}" "$shape"
+    printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
 )
 
 # Only aggregate counts in tmpfs. The event lock serializes writers.
@@ -333,7 +350,9 @@ if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
                     exit 0
                 fi
                 if [ "${redirect_before##*:}" = reset ]; then
-                    repair_target=$last_digest
+                    # The new postimage must retain the current membership
+                    # digest and restore just the old ordered mangle table.
+                    repair_target="${redirect_before%:*:*}:${last_digest#*:*:}"
                 fi
             fi
         fi

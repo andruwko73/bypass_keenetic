@@ -730,7 +730,15 @@ ip() {
 }
 ipset() {
     case "$1" in
-        save) echo 'create unblockvless hash:net' ;;
+        save)
+            echo 'create unblockvless hash:net'
+            echo 'create unblockvless6 hash:net family inet6'
+            echo 'create unblockvlesspriority hash:net'
+            echo 'create bypass_call_clients_vless hash:ip'
+            echo 'create bypass_call_signal_vless hash:net'
+            if [ -f current ]; then cat current; fi
+            if [ -f policy_edit ]; then echo 'add bypass_call_signal_vless 192.0.2.4'; fi
+            ;;
         list) echo 'Number of entries: 1' ;;
         *) echo set >>operations ;;
     esac
@@ -781,11 +789,17 @@ insmod() { return 1; }
     state.write_text('ready')
     assert 'other' in check(100)
     assert not check(101)
+    (tmp_path / 'current').write_text(
+        'add unblockvless6 2001:db8::1\nadd unblockvlesspriority 192.0.2.3\n'
+        'add bypass_call_clients_vless 192.0.2.5\n')
     assert check(399, True) == {'mangle'}
     assert not check(403)
     assert check(404, True) == {'mangle'}
     assert not check(405)
     assert (tmp_path / 'lock.stats').read_text().split()[:4] == ['1', '2', '3', '0']
+    (tmp_path / 'policy_edit').touch()
+    assert 'other' in check(405, True)
+    assert 'other' in check(405)
     (tmp_path / 'broken').touch()
     assert 'other' in check(406, True)
     assert not (tmp_path / 'lock.state').exists()
