@@ -1196,6 +1196,28 @@ cat actions
     assert set(removed) == set(probes) - {'192.0.2.66'}
 
 
+def test_overlap_filter_matches_all_ipv4_prefix_lengths_on_minimal_awk(tmp_path):
+    import ipaddress
+    block = SCHED[SCHED.index('remove_runtime_overlap_from_set()'):SCHED.index('dedupe_vless_priority_overlaps()')]
+    # Compare the actual filter with an independent bit-mask implementation.
+    addresses = ['0.0.0.0', '127.255.255.255', '128.0.0.0', '198.51.100.167', '255.255.255.255']
+    nets = [ipaddress.ip_network(f'198.51.100.167/{bits}', strict=False) for bits in range(33)]
+    for net in nets:
+        addresses.extend(map(str, [net.network_address, net.broadcast_address]))
+        for bound in (int(net.network_address)-1, int(net.broadcast_address)+1):
+            if 0 <= bound < 2**32:
+                addresses.append(str(ipaddress.ip_address(bound)))
+    addresses = sorted(set(addresses))
+    names = [f'w{i}' for i in range(len(nets))]
+    rows = ['create loser hash:net', *(f'add loser {ip}' for ip in addresses)]
+    for name, net in zip(names, nets):
+        rows.extend([f'create {name} hash:net', f'add {name} {net}'])
+    (tmp_path / 'sets').write_bytes(('\n'.join(rows) + '\n').encode())
+    job = block + '\nscan=sets\npairs=result\nremove_runtime_overlap_from_set loser "' + ' '.join(names) + '" || exit 1\ncat result\n'
+    assert sorted(run(tmp_path, job)) == sorted(
+        f'loser {name} {ip}' for name, net in zip(names, nets) for ip in addresses if ipaddress.ip_address(ip) in net)
+
+
 def test_only_confirmed_names_shortcut_ipset_during_detached_repair(tmp_path):
     block = HOOK[HOOK.index('call_set_exists()'):HOOK.index('remove_telegram_call_prerouting_jumps()')]
     assert run(tmp_path, block + r"""
