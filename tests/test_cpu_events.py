@@ -769,6 +769,7 @@ iptables() {
         *" -C "*) return 1 ;;
         *" -t mangle "*)
             echo mangle >>operations
+            if [ -e restored ]; then rm -f reorder; fi
             case "$*" in
                 *"-I PREROUTING "*" -j BYPASS_TG_CALL_TPROXY")
                     [ -e broken ] || echo ready >state ;;
@@ -822,6 +823,14 @@ insmod() { return 1; }
     assert check(404, True) == {'mangle'}
     assert not check(405)
     assert (tmp_path / 'lock.stats').read_text().split()[:4] == ['1', '2', '3', '0']
+    # Repaired table is byte-for-byte the last proven layout. Only then
+    # may the next invocation reuse it after a full pass.
+    (tmp_path / 'restored').touch()
+    (tmp_path / 'reorder').touch()
+    assert 'other' in check(405, True)
+    assert not check(405)
+    assert 'ipv4 1' in (tmp_path / 'lock.causes').read_text()
+    (tmp_path / 'restored').unlink()
     (tmp_path / 'policy_edit').touch()
     assert 'other' in check(405, True)
     assert 'other' in check(405)
@@ -897,3 +906,111 @@ done
 """)
     assert result == ['1000', '1120', '1180', '2200']
     assert not (tmp_path / 'state.input').exists()
+
+
+def test_candidate_filter_preserves_reports_and_priority(monkeypatch):
+    rng = random.Random(1119)
+    select = routes._runtime_candidates
+    for i in range(24):
+        data = {k: set() for k in SETS}
+        for name in ('unblockvless', 'unblockvless2', 'unblocktroj', 'unblockvlessudp'):
+            data[name].update('192.0.2.' + str(j) for j in rng.sample(range(1, 255), 70))
+        data['unblockvless6'].update(('2001:db8::1', '2001:db8::2'))
+        data['unblockvless2v6'].add('2001:db8::/120')
+        data['unblockvlesspriority'].add('192.0.2.0/26')
+        data['unblockvless2'].add('192.0.2.128/27')
+        data['unblockvless'].add('198.51.100.10')
+        filtered = select(data)
+        assert '198.51.100.10' not in filtered['unblockvless']
+        assert filtered['unblockvless6'] == data['unblockvless6']
+        assert filtered['unblockvlesspriority'] == data['unblockvlesspriority']
+        def read(*args, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=dump(data))
+        with monkeypatch.context() as ctx:
+            ctx.setattr(routes, '_runtime_candidates', lambda x: x)
+            expected = routes.analyze_runtime_route_intersections(run_command=read, strict=True)
+        assert routes.analyze_runtime_route_intersections(run_command=read, strict=True) == expected
+    data['unblockvless'].add('not-an-address')
+    assert select(data) is data
+
+
+def test_quic_probe_index_is_only_a_negative_filter(tmp_path):
+    body = HOOK[HOOK.index('quic_redirect_ports()'):HOOK.index('telegram_call_route_enabled()')]
+    job = body.replace('iptables-save', 'dump') + """
+dump() { cat rules; return "$rc"; }
+refresh_udp_quic_reject_port() { :; }
+ipset() { :; }
+iptables() { case " $* " in *" -C "*) echo probe; return 1 ;; esac; }
+UDP_QUIC_REJECT_PORT=10944
+refresh_udp_quic_block_rules
+"""
+    rules = ('*nat\n:PREROUTING ACCEPT [0:0]\n'
+             '-A PREROUTING -p udp -m set --match-set unblockvlessudp dst '
+             '-j REDIRECT --to-ports 10812\nCOMMIT\n')
+    (tmp_path / 'rules').write_text(rules)
+    assert run(tmp_path, 'rc=0\n' + job) == ['probe']
+    assert len(run(tmp_path, 'rc=1\n' + job)) == 42
+    (tmp_path / 'rules').write_text(rules.replace('COMMIT', ''))
+    assert len(run(tmp_path, 'rc=0\n' + job)) == 42
+
+
+def test_priority_refresh_writes_delta_only_and_rechecks(tmp_path):
+    body = SCHED[SCHED.index('domain_in_list()'):SCHED.index('remove_runtime_overlap_from_set()')]
+    job = body + r"""
+RUNTIME_DEDUPE_LOCK_DIR=private
+UNBLOCK_DIR=.
+VLESS_PRIORITY_DOMAINS="one.test two.test one.test"
+YOUTUBE_ROUTE_PRIORITY_DOMAINS="two.test"
+LOCAL_RE='^127[.]'
+mkdir -p private
+echo one.test >vless.txt
+echo two.test >vless-2.txt
+priority_refresh_signature() { if [ -f edit ]; then echo changed; else echo stable; fi; }
+youtube_route_protocol() { echo vless2; }
+dig() {
+    echo request >>calls
+    if [ -f race ]; then touch edit; fi
+    if [ -f offline ]; then return 1; fi
+    echo 127.0.0.1
+    echo alias.example.
+    echo 192.0.2.42
+}
+ipset() {
+    case "$1" in
+        list) return 1 ;;
+        create) return 0 ;;
+        save)
+            for name in unblockvless unblockvless2 unblockvlesspriority unblockvless2priority; do
+                echo "create $name hash:net"
+            done
+            if [ -f applied ]; then
+                echo "add unblockvless 192.0.2.42"
+                echo "add unblockvlesspriority 192.0.2.42"
+            else
+                echo "add unblockvless2priority 192.0.2.42"
+                echo "add unblockvless2 192.0.2.42"
+            fi ;;
+        restore) cat >>ops; [ ! -f failed ] || return 1; touch applied ;;
+        *) exit 5 ;;
+    esac
+}
+apply_vless_priority_domain_ips && echo success
+"""
+    (tmp_path / 'offline').touch()
+    assert run(tmp_path, job) == ['success']
+    assert not (tmp_path / 'ops').exists()
+    (tmp_path / 'offline').unlink()
+    assert run(tmp_path, 'touch race\n' + job + '\ntrue') == []
+    assert not (tmp_path / 'ops').exists()
+    (tmp_path / 'race').unlink()
+    assert run(tmp_path, 'touch failed\n' + job + '\ntrue') == []
+    (tmp_path / 'failed').unlink()
+    (tmp_path / 'ops').unlink()
+    (tmp_path / 'calls').unlink()
+    assert run(tmp_path, job) == ['success']
+    assert len((tmp_path / 'calls').read_text().splitlines()) == 2
+    assert run(tmp_path, job) == ['success']
+    assert sorted((tmp_path / 'ops').read_text().splitlines()) == sorted([
+        f'{op} {name} 192.0.2.42' for op, name in (
+            ('add', 'unblockvless'), ('add', 'unblockvlesspriority'),
+            ('del', 'unblockvless2'), ('del', 'unblockvless2priority'))])

@@ -504,6 +504,51 @@ def _file_network_overlap_issues(entries_by_route, max_issues):
     return issues
 
 
+def _runtime_candidates(members):
+    """Drop only hosts with no possible peer. Never use this for deletes."""
+    import socket
+    from collections import defaultdict
+
+    kinds = {name: kind for pairs in ROUTE_IPSET_SETS.values() for name, kind in pairs}
+    if not kinds.keys() <= members.keys() or sum(map(len, members.values())) < 128:
+        return members
+    keep = {name: set() if name in kinds else values for name, values in members.items()}
+    hosts = defaultdict(dict)
+    networks = defaultdict(dict)
+    try:
+        for name, kind in kinds.items():
+            for value in members[name]:
+                if '%' in value or '#' in value:
+                    return members
+                if '/' in value:
+                    keep[name].add(value)
+                    net = ipaddress.ip_network(value, strict=False)
+                    masks = networks[kind, net.version]
+                    index = masks.setdefault(int(net.netmask), {})
+                    start = int(net.network_address)
+                    if index.setdefault(start, name) != name:
+                        index[start] = None  # multiple owners
+                    continue
+                version = 6 if ':' in value else 4
+                family = socket.AF_INET6 if version == 6 else socket.AF_INET
+                number = int.from_bytes(socket.inet_pton(family, value), 'big')
+                group = hosts[kind, version]
+                owner, original = group.setdefault(number, (name, value))
+                if original != value:
+                    return members  # multiple spellings of one address
+                if owner != name:
+                    keep[owner].add(value)
+                    keep[name].add(value)
+        for group, values in hosts.items():
+            for mask, index in networks[group].items():
+                for number, (name, value) in values.items():
+                    if index.get(number & mask, name) != name:
+                        keep[name].add(value)
+    except (OSError, ValueError, AttributeError):
+        return members
+    return keep
+
+
 def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subprocess.run, strict=False):
     set_names = {
         set_name
@@ -516,6 +561,7 @@ def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subproces
         for set_name in sets_by_kind.values()
     )
     members_by_set = read_runtime_ipset_members_map(set_names, run_command=run_command, strict=strict)
+    members_by_set = _runtime_candidates(members_by_set)
     priority_members = {}
     for route, sets_by_kind in ROUTE_PRIORITY_IPSET_SETS.items():
         for kind, set_name in sets_by_kind.items():

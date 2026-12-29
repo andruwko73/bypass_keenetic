@@ -157,7 +157,7 @@ def test_invalid_receipt_does_not_prevent_controlled_startup(setup):
         runtime.require_confirmed(current)
 
 
-def test_hot_apply_updates_config_used_for_later_restart_confirmation(setup):
+def test_hot_apply_updates_config_used_for_later_restart_confirmation(setup, monkeypatch):
     from test_proxy_control_integration import bot_function
     runtime, current, identity = setup
     desired = deepcopy(current)
@@ -170,10 +170,14 @@ def test_hot_apply_updates_config_used_for_later_restart_confirmation(setup):
            '_live_key_data_check': lambda *_: pytest.fail('Manual network check'),
            '_live_key_precheck': lambda *_: pytest.fail('Manual candidate check'),
            'proxy_live_prepared_config': current}
+    from unittest.mock import Mock
+    confirmed = Mock(wraps=runtime.require_confirmed)
+    monkeypatch.setattr(runtime, 'require_confirmed', confirmed)
     operation = bot_function('_try_live_key_apply', env)
     with runtime.coordinator.mutation(manual=True):
         assert 'без перезапуска' in operation('vless', 'new', require_health=False)
     assert env['proxy_live_prepared_config'] == desired
+    confirmed.assert_called_once_with(current)
 
 
 @pytest.mark.parametrize('ready,polling', [(False,False), (True,False), (True,True)])

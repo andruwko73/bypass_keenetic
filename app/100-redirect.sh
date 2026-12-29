@@ -266,7 +266,10 @@ redirect_signature() (
             next
         }
         $1=="add" && NF>=3 && created[$2] {
-            if (route[$2]) {
+            if (dynamic==1 && unordered[$2] && $2 !~ /^(bypass_|unblock)/ &&
+                !($2 in exact) && !($2 in client)) {
+                print "foreign",$2,$3
+            } else if (route[$2]) {
                 if (!used[$2]++) print "nonempty", $2
             } else {
                 if ((size+=length($0)+2)>524288) exit 1
@@ -283,8 +286,13 @@ redirect_signature() (
         END {if (!NR) exit 1}
     ') || exit 1
     [ -n "$sets" ] || exit 1
-    members=$(printf '%s\n' "$sets" | awk '$1=="live"' | sha256sum) || exit 1
-    common=$(
+    members=$(printf '%s\n' "$sets" | awk '$1=="live" || $1=="foreign"' | sha256sum) || exit 1
+    # Split the seal so the cause of a miss can be counted locally. These
+    # digests never contain credentials, addresses or executable commands.
+    seal() {
+        sha256sum | awk 'length($1)==64 {print $1; ok=1} END {if (!ok) exit 1}'
+    }
+    inputs=$(
     {
         set -- "$0"
         for input in "$UDP_POLICY_CONFIG" "$UNBLOCK_DIR"/shadowsocks.txt "$UNBLOCK_DIR"/vmess.txt \
@@ -299,15 +307,20 @@ redirect_signature() (
         done
         # Only policy variables. Never hash the whole environment or key contents.
         env | LC_ALL=C sort | sed -n '/^BYPASS_/p;/^TELEGRAM_CALL_/p;/^CALL_SIGNAL_/p;/^CALL_CLIENT_/p;/^UDP_QUIC_/p;/^CHROME_REMOTE_DESKTOP_/p' || exit 1
+    } 2>/dev/null | seal) || exit 1
+    network=$({
         ip -4 addr show br0 || exit 1
         ip rule show || exit 1
         ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
         cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
+    } 2>/dev/null | seal) || exit 1
+    ipv4=$(
         printf '%s\n' "$tables" | awk '
             /^\*mangle$/ { hidden=1 }
             !hidden { print }
             /^COMMIT$/ { hidden=0 }
-        ' || exit 1
+        ' | seal) || exit 1
+    ipv6=$({
         if [ -n "$TELEGRAM_CALL_LEARN_CHAIN" ] && command -v ip6tables >/dev/null 2>&1; then
             ip6tables-save -t filter | awk '
                 /^#/ {next}
@@ -318,12 +331,13 @@ redirect_signature() (
                 END {if (!start || !done) exit 1}
             ' || exit 1
         fi
-        # Only sets are canonicalised. Rule order and list:set indexes
-        # remain significant. Host/timeout churn does not rearrange chains.
-        printf '%s\n' "$sets" | awk '$1!="live"' | LC_ALL=C sort || exit 1
-    } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
-    ) || exit 1
-    [ "${#common}" = 64 ] || exit 1
+    } 2>/dev/null | seal) || exit 1
+    # Kernel-owned sets can change when DHCP renews. Preserve every header,
+    # ordered set, custom call target and managed entry. Changes in the
+    # membership of unrelated hash sets cannot alter our rule generator.
+    policy_sets=$(printf '%s\n' "$sets" | awk '$1!="live" && $1!="foreign"' |
+        LC_ALL=C sort | seal) || exit 1
+    common="r2.$inputs.$network.$policy_sets.$ipv4.$ipv6"
     printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
 )
 
@@ -348,7 +362,12 @@ redirect_note() {
                 cold=$((cold+1))
             else
                 [ "$age" -lt 900 ] || expired=$((expired+1))
-                [ "${redirect_before%%:*}" = "${last_digest%%:*}" ] || policy=$((policy+1))
+                if [ "${redirect_before%%:*}" != "${last_digest%%:*}" ]; then
+                    policy=$((policy+1))
+                    causes_source="$REDIRECT_LOCK_DIR.causes"
+                    [ -f "$causes_source" ] || causes_source=/dev/null
+                    (umask 077; redirect_miss_causes) || true
+                fi
                 [ "${redirect_before#*:*:}" = "${last_digest#*:*:}" ] || order=$((order+1))
                 [ "${redirect_before##*:}" != other ] || incomplete=$((incomplete+1))
             fi ;;
@@ -359,6 +378,23 @@ redirect_note() {
     (umask 077; printf '%s %s %s %s %s %s %s %s %s %s %s\n' "$full" "$repaired" "$unchanged" "$retries" "$redirect_now" \
         "${cold:-0}" "${expired:-0}" "${policy:-0}" "${order:-0}" "${incomplete:-0}" "${unreadable:-0}" > "$REDIRECT_LOCK_DIR/counts") &&
         mv -f "$REDIRECT_LOCK_DIR/counts" "$REDIRECT_LOCK_DIR.stats" || rm -f "$REDIRECT_LOCK_DIR/counts"
+}
+
+redirect_miss_causes() {
+    [ "$REDIRECT_LOCK_DIR" != . ] || return 0
+    case "$last_digest" in r2.*) ;; *) return 0 ;; esac
+    # Only fixed counter names and counts. No set names, rules or digests.
+    awk -v a="${last_digest%%:*}" -v b="${redirect_before%%:*}" '
+        BEGIN {
+            if (split(a, x, "[.]")!=6 || split(b, y, "[.]")!=6) exit 1
+            split("files routing sets ipv4 ipv6",label," ")
+        }
+        NF==2 && $2 ~ /^[0-9]+$/ { count[$1]=$2 }
+        END {
+            for (i=1;i<=5;i++) print label[i], count[label[i]]+(x[i+1]!=y[i+1])
+        }' "$causes_source" > "$REDIRECT_LOCK_DIR/reasons" &&
+        mv -f "$REDIRECT_LOCK_DIR/reasons" "$REDIRECT_LOCK_DIR.causes" ||
+        rm -f "$REDIRECT_LOCK_DIR/reasons"
 }
 
 redirect_commit() {
@@ -465,9 +501,43 @@ refresh_udp_quic_reject_port() {
 	fi
 }
 
+# Only eliminate negative probes when a complete NAT table is readable.
+# A live -C is still mandatory for each candidate, including duplicates.
+quic_redirect_ports() (
+    set -o pipefail 2>/dev/null || exit 1
+    iptables-save -t nat 2>/dev/null | awk '
+        /^\*nat$/ { if (opened++) exit 1; next }
+        /^:PREROUTING / { chain=1 }
+        /^COMMIT$/ { if (!opened || done++) exit 1; next }
+        /^#/ || !NF || /^:/ { next }
+        {
+            if (!opened || done || $1!="-A") exit 1
+            if ($2!="PREROUTING" || $0 !~ /REDIRECT/) next
+            name=port=""
+            for (i=3;i<NF;i++) {
+                if ($i=="--match-set") name=$(i+1)
+                if ($i=="--to-ports") port=$(i+1)
+            }
+            if (name=="") {
+                if ($0 ~ /--set |--match-set/) exit 1
+                next
+            }
+            if (port !~ /^[0-9]+$/ || name !~ /^[A-Za-z0-9_]+$/) exit 1
+            printf "%s:%s ",name,port
+        }
+        END {if (!done || !chain) exit 1}
+    '
+)
+
 remove_udp_quic_block_rule() {
 	set_name="$1"
 	for reject_port in 1082 10812 10814 10815 10829 10841 "$UDP_QUIC_REJECT_PORT"; do
+        if [ "$quic_index_ok" = 1 ]; then
+            case " $quic_index " in
+                *" $set_name:$reject_port "*) ;;
+                *) continue ;;
+            esac
+        fi
 		while iptables -t nat -C PREROUTING -w -p udp -m set --match-set "$set_name" dst -m udp --dport 443 -j REDIRECT --to-ports "$reject_port" 2>/dev/null; do
 			delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set "$set_name" dst -m udp --dport 443 -j REDIRECT --to-ports "$reject_port" || break
 		done
@@ -496,6 +566,8 @@ refresh_udp_quic_block_rules() {
 	do
 		[ "$flag" != "0" ] && reject_enabled=1
 	done
+    quic_index_ok=0
+    if quic_index=$(quic_redirect_ports); then quic_index_ok=1; fi
 	refresh_udp_quic_reject_port "$reject_enabled"
 	install_udp_quic_block_rule unblockshudp "$BYPASS_UDP_QUIC_BLOCK_SHADOWSOCKS"
 	install_udp_quic_block_rule unblockvmessudp "$BYPASS_UDP_QUIC_BLOCK_VMESS"
@@ -1693,7 +1765,21 @@ refresh_mobile_push_priority
 refresh_chrome_remote_desktop_tproxy
 
 if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
-   redirect_after=$(redirect_signature) && [ "$redirect_after" = "$redirect_before" ]; then
+   redirect_after=$(redirect_signature); then
+    if [ "$redirect_after" != "$redirect_before" ]; then
+        # A full rebuild after loss of NAT or mangle necessarily changes
+        # the postimage. Only trust a previously verified, recent layout
+        # (including chain order, IPv6 and multiplicity). Neither a new
+        # policy nor concurrent DNS or route edits can certify themselves.
+        [ -n "$age" ] && [ "$age" -lt 900 ] &&
+            [ "${last_digest##*:}" = ready ] &&
+            [ "${redirect_after%%:*}" = "${last_digest%%:*}" ] &&
+            [ "${redirect_after#*:*:}" = "${last_digest#*:*:}" ] &&
+            [ "${redirect_after%.*.*:*}" = "${redirect_before%.*.*:*}" ] || exit 0
+        before_tail=${redirect_before#*:}
+        after_tail=${redirect_after#*:}
+        [ "${before_tail%%:*}" = "${after_tail%%:*}" ] || exit 0
+    fi
     # A failed restore can leave the same detached graph on both reads.
     # Never certify a missing call graph just because the snapshot was stable.
     if [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" != 1 ] ||

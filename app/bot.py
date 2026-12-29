@@ -17380,12 +17380,12 @@ def _proxy_mutation_preflight():
 def _logical_proxy_config(overrides=None):
     overrides = overrides or {}
     return _build_v2ray_config(
-        overrides.get('vmess', _read_v2ray_key(VMESS_KEY_PATH)),
-        overrides.get('vless', _read_v2ray_key(VLESS_KEY_PATH)),
-        overrides.get('vless2', _read_v2ray_key(VLESS2_KEY_PATH)),
-        overrides.get('shadowsocks', _load_shadowsocks_key()),
-        overrides.get('trojan', _load_trojan_key()),
-        overrides.get('hysteria2', _read_v2ray_key(HYSTERIA2_KEY_PATH)),
+        overrides['vmess'] if 'vmess' in overrides else _read_v2ray_key(VMESS_KEY_PATH),
+        overrides['vless'] if 'vless' in overrides else _read_v2ray_key(VLESS_KEY_PATH),
+        overrides['vless2'] if 'vless2' in overrides else _read_v2ray_key(VLESS2_KEY_PATH),
+        overrides['shadowsocks'] if 'shadowsocks' in overrides else _load_shadowsocks_key(),
+        overrides['trojan'] if 'trojan' in overrides else _load_trojan_key(),
+        overrides['hysteria2'] if 'hysteria2' in overrides else _read_v2ray_key(HYSTERIA2_KEY_PATH),
     )
 
 
@@ -17489,18 +17489,26 @@ def _try_live_key_apply(proto, key, *, require_health=True, automatic=False):
         ticket = proxy_apply_control.active_ticket()
         current, desired = _logical_proxy_config(), _logical_proxy_config({proto: key})
         reconciled = None
+        options = {}
         if not require_health and not automatic:
-            reconcile = getattr(backend, 'reconcile_manual', None)
-            if callable(reconcile):
+            def ensure_current():
+                nonlocal reconciled
+                reconcile = getattr(backend, 'reconcile_manual', None)
+                if not callable(reconcile):
+                    return
                 reconciled = reconcile(current, ticket=ticket,
                                        restart=lambda: _restart_cold_key_runtime(None))
                 if reconciled:
                     _write_runtime_log(f'Key apply runtime reconciled: protocol={proto} reason={reconciled}')
+            if getattr(backend, 'confirm_manual_on_apply', False):
+                options['recover_manual'] = ensure_current
+            else:
+                ensure_current()
         result = backend.try_apply(
             proto, key, current=current, desired=desired, ticket=ticket,
             verify=lambda: _live_key_data_check(proto, key),
             precheck=lambda: _live_key_precheck(proto, key),
-            require_health=require_health,
+            require_health=require_health, **options,
         )
         if requires_common_restart(result) and not require_health and not automatic:
             result = backend.apply_cold_manual(proto, key, current=current, desired=desired,

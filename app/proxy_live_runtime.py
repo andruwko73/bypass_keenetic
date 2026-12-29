@@ -404,8 +404,11 @@ class ProxyLiveRuntime:
         return (ApplyRequirement.PROTOCOL_SERVICE_RESTART if protocol in self.service_protocols
                 and change == ChangeKind.OUTBOUND else ApplyRequirement.HOT)
 
+    # Manual hot changes share the same authoritative read as automatic ones.
+    confirm_manual_on_apply = True
+
     def try_apply(self, protocol, key, *, current, desired, ticket, verify, precheck,
-                  require_health=True):
+                  require_health=True, recover_manual=None):
         """Return a completed mode or an explicit common-core restart requirement.
 
         API/disk errors never authorize a restart. Retained generations remain
@@ -413,14 +416,28 @@ class ProxyLiveRuntime:
         """
         self._owned()
         requirement = self.apply_requirement(protocol, current=current, desired=desired)
+        if recover_manual is not None:
+            if require_health:
+                raise LiveApplyError('Recovery is only available for explicit manual changes')
+            self.coordinator.require_current(ticket)
         if requirement is ApplyRequirement.COMMON_CORE_RESTART:
+            if recover_manual is not None:
+                recover_manual()
             return requirement
         change = classify_config_change(current, desired)
         logical_tag = 'proxy-' + protocol
         new_out = {item['tag']: item for item in desired['outbounds']}
         if self.bundle.pending() or self.pending_path.exists() or self.pending_path.is_symlink():
             raise LiveApplyError('An earlier transaction requires recovery')
-        state, identity = self.require_confirmed(current)
+        try:
+            state, identity = self.require_confirmed(current)
+        except RuntimeStateChanged:
+            # Only this initial check can request reconciliation. Never retry
+            # mutations, transport errors, uncertain commits or failed probes.
+            if recover_manual is None:
+                raise
+            recover_manual()
+            state, identity = self.require_confirmed(current)
         observed = state['observed']
         self.coordinator.require_current(ticket)
         if not self.hysteria_guard.check(new_out[logical_tag], identity):
