@@ -8,6 +8,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 BASE_TOKEN_PATTERNS = [
+    ('private_router_hostname', re.compile(
+        r'(?<![\w-])(?:[a-z0-9-]+\.)+(?:netcraze\.pro|keenetic\.(?:pro|name|link|io|online))\b', re.I
+    )),
     ('telegram_bot_token', re.compile(r'\bbot\d{8,}:[A-Za-z0-9_-]{25,}\b')),
     ('telegram_token_value', re.compile(r'\b\d{8,}:[A-Za-z0-9_-]{25,}\b')),
     ('proxy_uri', re.compile(r'\b(?:vless|vmess|trojan|ss|hysteria2|hy2)://[^\s\'"<>]+', re.I)),
@@ -98,6 +101,9 @@ def main():
     token_patterns = list(BASE_TOKEN_PATTERNS) + local_denylist_patterns()
     findings = []
     for path in tracked_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith(('.codex/', '.github/prompts/')):
+            findings.append(f'{rel}: local_tool_file')
         try:
             text = path.read_text(encoding='utf-8', errors='ignore')
         except Exception:
@@ -108,7 +114,6 @@ def main():
                     continue
                 if is_allowed(kind, line):
                     continue
-                rel = path.relative_to(ROOT)
                 findings.append(f'{rel}:{line_no}: {kind}')
     if findings:
         print('Potential secrets found:')

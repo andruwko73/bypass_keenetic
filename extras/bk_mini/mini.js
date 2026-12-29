@@ -66,7 +66,7 @@ async function api(path,body,signal){
   const value=await r.json();
   if(!r.ok||value.error){
    const code=value.error||'unavailable';
-   if(r.status===401||code==='disabled'||code==='csrf')lock(labels[code]||labels.session);
+   if(r.status===401||code==='disabled'||code==='csrf'){forgetReload();lock(labels[code]||labels.session)}
    throw new Error(code)
   }
   return value
@@ -112,7 +112,7 @@ function schedule(){
  const pendingHealth=health?.stale&&health?.refreshing&&!health.failed;
  refreshTimer=setTimeout(()=>{if(!modal.open&&!dirty&&!working)refresh(false);else schedule()},pendingHealth?3000:active?5500:60000)
 }
-async function refresh(fresh=false,y=0){
+async function refresh(fresh=false,y=0,overview=null){
  if(!alive)return;
  if(!fresh&&(reading||dirty||modal.open||working||['theme','editor','move','cross'].includes(screen)||document.hidden)){schedule();return}
  const seq=++epoch;
@@ -125,7 +125,7 @@ async function refresh(fresh=false,y=0){
    operation=progress;
    if(progress.running||progress.checking){render();return}
   }
-  let result=path?await api(path,undefined,req.signal):{};
+  let result=overview??(path?await api(path,undefined,req.signal):{});
   if(seq!==epoch||!alive||dirty||modal.open)return;
   if(screen==='keys'&&tab===1&&path.startsWith('pools?')){
    const indices=new Set(result.rows.map(o=>o.index));
@@ -497,7 +497,7 @@ async function click(a){
  case 'inspect':close();return inspect();
  case 'logout':case 'revoke':
   ask(k==='logout'?'Завершить сеанс?':'Завершить остальные сеансы?','Для повторного входа понадобится открыть бота.','Подтвердить',async()=>{
-   await api(k,{});if(k==='logout'){try{localStorage.removeItem(themeKey)}catch{}paint(newTheme());lock(labels.session)}else refresh(true)
+   await api(k,{});if(k==='logout'){forgetReload();try{localStorage.removeItem(themeKey)}catch{}paint(newTheme());lock(labels.session)}else refresh(true)
   });break;
  case 'mode':if(modeKeys[i]===info.mode)return toast('Этот режим уже включён');propose('set_app_mode',{app_mode:modeKeys[i]},modes[i],i===2?'После перезапуска доступ из Telegram и Mini App прекратится. Возврат через локальную панель.':'Изменение вызовет перезапуск программы.');break;
  case 'toggleCalls':propose('call_learning',{paused:data.paused?'0':'1'},data.paused?'Возобновить автообучение?':'Приостановить автообучение?',data.paused?'Роутер продолжит анализ активности звонков.':'Добавление новых адресов звонков приостановится. Текущие маршруты сохранятся.');break;
@@ -652,16 +652,55 @@ document.addEventListener('visibilitychange',()=>{
  if(document.hidden){clearTimeout(refreshTimer);clearTimeout(watchTimer);reading?.abort();return}
  if(working&&actionId)inspect();else if(!modal.open&&!dirty)refresh(false);else schedule()
 });
+// The HttpOnly cookie remains the only session identifier. Keep the form
+// nonce in this tab only. Never persist Telegram's signed launch payload.
+const reloadKey='bk.mini.reload.v1';
+function forgetReload(){
+ try{sessionStorage.removeItem(reloadKey)}catch{}
+}
+function reloadState(){
+ try{
+  const row=JSON.parse(sessionStorage.getItem(reloadKey));
+  if(row&&typeof row.csrf==='string'&&/^[A-Za-z0-9_-]{32}$/.test(row.csrf)&&/^[0-9a-f]{24}$/.test(row.preferences))return row
+ }catch{}
+ return null
+}
+async function launchFingerprint(raw){
+ if(!raw)return '';
+ try{
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(raw));
+  return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('')
+ }catch{return ''}
+}
 window.addEventListener('pagehide',()=>{if(alive)lock(labels.session)});
 async function launch(){
  const hash=new URLSearchParams(location.hash.slice(1));
  const initData=hash.get('tgWebAppData');
+ const clean=!location.hash&&!location.search;
  history.replaceState(null,'','/');
- if(!initData)return lock(labels.launch);
+ const saved=reloadState();
+ const fingerprint=await launchFingerprint(initData);
+ // Some Telegram clients navigate back to the original fragment on reload.
+ // A different launch must always go through the normal owner check.
+ const reload=clean&&performance.getEntriesByType?.('navigation')?.[0]?.type==='reload';
+ const resume=saved&&!window.opener&&(reload||(fingerprint&&fingerprint===saved.fingerprint));
  try{
-  const session=await api('session',{initData});
-  if(!session.csrf)return lock(labels.session);
-  csrf=session.csrf;alive=true;themeKey=storageKey+'.'+session.preferences;theme=loadTheme();paint(theme);await refresh(true)
+  let session,overview;
+  if(resume){
+   csrf=saved.csrf;
+   // Check revocation, expiry and cookie binding before painting private UI.
+   overview=await api('overview');
+   session=saved
+  }else{
+   forgetReload();
+   if(!initData)return lock(labels.launch);
+   session=await api('session',{initData});
+   if(!session.csrf)return lock(labels.session);
+   csrf=session.csrf;
+   try{sessionStorage.setItem(reloadKey,JSON.stringify({csrf,preferences:session.preferences,fingerprint}))}catch{}
+  }
+  alive=true;themeKey=storageKey+'.'+session.preferences;theme=loadTheme();paint(theme);
+  await refresh(true,0,overview)
  }catch(e){lock(message(e))}
 }
 launch();

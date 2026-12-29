@@ -15844,7 +15844,7 @@ def test_web_http_basic_auth_accepts_and_rejects_credentials():
     local_no_auth.headers = {'Host': '192.168.1.1:8080'}
     assert local_no_auth._ensure_web_auth() is True
     external_no_auth = _NoAuthRequest()
-    external_no_auth.headers = {'Host': 'bypass.keenetic-2969.netcraze.pro'}
+    external_no_auth.headers = {'Host': 'panel.example.org'}
     assert external_no_auth._ensure_web_auth() is False
     assert external_no_auth.status_code == 401
     assert b'external web access' in external_no_auth.wfile.getvalue()

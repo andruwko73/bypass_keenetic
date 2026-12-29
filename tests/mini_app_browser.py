@@ -249,7 +249,8 @@ def main(output=None):
     try:
         with sync_playwright() as pw:
             br = pw.chromium.launch(channel=os.environ.get("MINI_BROWSER", "msedge") or None)
-            page = br.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+            context = br.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
+            page = context.new_page()
             page.set_default_timeout(6000)
             page.on("pageerror", lambda e: errors.append(str(e)[:150]))
             page.route("**/*", gateway)
@@ -263,11 +264,42 @@ def main(output=None):
             page.goto(origin + "/")
             contains("Откройте /mini")
             page.goto("about:blank")
-            page.goto(
-                origin + "/#" + urlencode(dict(tgWebAppData=evidence(fixture.token)))
-            )
+            original_launch = evidence(fixture.token)
+            original_url = origin + "/#" + urlencode(dict(tgWebAppData=original_launch))
+            page.goto(original_url)
             contains("В сети")
             assert "#" not in page.url
+
+            # The native reload may reopen either the cleaned URL or the
+            # original Telegram fragment. Neither may exchange it twice.
+            sid, = runtime.access.sessions
+            at = runtime.access.sessions[sid]["at"]
+            before = len(paths)
+            page.reload()
+            contains("В сети")
+            page.reload()
+            contains("Работает")
+            page.goto("about:blank")
+            page.goto(original_url)
+            contains("В сети")
+            assert "#" not in page.url
+            assert list(runtime.access.sessions) == [sid]
+            assert runtime.access.sessions[sid]["at"] == at
+            assert sum(p == "/mini/v1/overview" for p, _ in paths[before:]) >= 3
+            assert not any(p == "/mini/v1/session" for p, _ in paths[before:])
+            storage = page.evaluate("JSON.stringify([localStorage,sessionStorage,history.state])")
+            assert original_launch not in storage and sid not in storage
+            assert "auth_date" not in storage and "query_id" not in storage
+            assert runtime.access.sessions[sid]["csrf"] not in page.evaluate("JSON.stringify(localStorage)")
+            # A different tab sharing the browser cookie has no launch.
+            other = context.new_page()
+            other.route("**/*", gateway)
+            other.goto(origin + "/")
+            contains_launch = other.get_by_text("Откройте /mini", exact=False).first
+            contains_launch.wait_for(timeout=4000)
+            other.reload()
+            contains_launch.wait_for(timeout=4000)
+            other.close()
 
             def verify_icons(count):
                 icons = page.locator("#view .service-icon img")
@@ -729,6 +761,33 @@ def main(output=None):
             hit("yes")
             contains("Сеанс завершён")
             assert not runtime.access.sessions
+            page.reload()
+            contains("Откройте /mini")
+
+            def sign_in():
+                page.goto("about:blank")
+                page.goto(origin + "/#" + urlencode(dict(tgWebAppData=evidence(fixture.token))))
+                contains("В сети")
+
+            sign_in()
+            runtime.access.revoke()
+            page.reload()
+            contains("Сеанс завершён")
+            assert not runtime.access.sessions
+            sign_in()
+            with runtime.access.lock:
+                next(iter(runtime.access.sessions.values()))["last"] -= 601
+            page.reload()
+            contains("Сеанс завершён")
+            assert not runtime.access.sessions
+            sign_in()
+            page.goto("about:blank")
+            page.goto(origin + "/#" + urlencode(dict(tgWebAppData=evidence(fixture.token, uid=43))))
+            contains("Откройте /mini")
+            page.reload()
+            contains("Откройте /mini")
+            assert not page.get_by_text("В сети", exact=False).count()
+            runtime.access.revoke()
             assert not errors, errors
             print(
                 "OK",

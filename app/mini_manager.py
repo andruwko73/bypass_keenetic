@@ -26,7 +26,7 @@ SOURCES = {
     "server.py": (23310, "2acb05843d0c866a228db29de0942f34eb0dee619c322b2b16bbcbdb8824adf2"),
     "index.html": (858, "c115b4ea8dd91a226f31d669bfe8023355228eb75d6744c21c06d97e4a8ae4a0"),
     "mini.css": (21270, "3ef47663999c26da896c45ee23e14544803c38ffe74c8be7b7d4259483a4ab27"),
-    "mini.js": (80205, "cb586e141294bdda80a1ad3bb522a9e7a7aafb708887782cc451ea5581d7ad14"),
+    "mini.js": (81833, "4754f5f97f0e8b1f5485c2bc1241be2053b352063de08171bedca0ef5ecc5bcb"),
 }
 ASSETS = {"index.html", "mini.js", "mini.css"}
 FORMAT = 1
