@@ -147,7 +147,7 @@ BOT_DIR=.
 UNBLOCK_DIR=.
 YOUTUBE_ROUTE_OWNER_STATE_FILE=owner.json
 python3() { echo call >> count; printf '%s\n' "$OWNER"; }
-priority_refresh_due() { return 0; }
+priority_refresh_due() { priority_expected=fixture; return 0; }
 apply_vless_priority_domain_ips() { test "$(youtube_route_protocol)" = "$OWNER" || exit 21; }
 dedupe_vless_priority_overlaps() { test "$(youtube_route_protocol)" = "$OWNER" || exit 22; }
 mark_priority_refresh_done() { :; }

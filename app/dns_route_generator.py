@@ -155,8 +155,8 @@ def generation_lock(path, timeout=30):
     with path.open('a+b') as stream:
         if os.name == 'nt':
             import msvcrt
-            if not path.stat().st_size:
-                stream.write(b'0'); stream.flush()
+            # Windows can lock a byte beyond EOF. Writing the first byte
+            # before taking the lock can race with another process.
             def lock():
                 stream.seek(0); msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
             def unlock():
@@ -451,8 +451,9 @@ def generate(env=None, *, refresh=False):
                 restart()
             transaction = rotate_signals(before, after, verify_inputs) if rotate else contextlib.nullcontext()
             with transaction:
-                applied = apply_identity(output_hash) if refresh else (state.get('applied') if not changed else None)
-                atomic_write(cache, json.dumps({'input': signature, 'output': output_hash, 'applied': applied}).encode())
+                if not cached or restart_needed:
+                    applied = apply_identity(output_hash) if refresh else (state.get('applied') if not changed else None)
+                    atomic_write(cache, json.dumps({'input': signature, 'output': output_hash, 'applied': applied}).encode())
         except BaseException:
             if published:
                 if old is None:
@@ -464,6 +465,8 @@ def generate(env=None, *, refresh=False):
             raise
         result = {'changed': changed, 'cached': cached, 'restarted': bool(restart_needed),
                   'seconds': round(time.monotonic() - started, 3)}
+        if cached and not restart_needed:
+            return result
         log = Path(env.get('DNSMASQ_LOG_FILE', '/opt/var/log/bypass-dnsmasq-route.log'))
         try:
             log.parent.mkdir(parents=True, exist_ok=True)

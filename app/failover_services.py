@@ -187,6 +187,8 @@ def load_contracts(checks, *, telegram_proto='', youtube_proto='', unblock_dir='
 
 def candidate_priority(entry, contract, now):
     """Rank only fresh evidence for services actually assigned to this route."""
+    from probe_cache import service_checked_at
+
     def fresh(stamp):
         try:
             return 0 <= now - float(stamp or 0) < 3600 and float(stamp or 0) > 0
@@ -196,7 +198,7 @@ def candidate_priority(entry, contract, now):
     results = []
     for name, field in (('telegram', 'tg'), ('youtube', 'yt')):
         if contract.get(name):
-            stamp = entry.get(field + '_ts') or entry.get('ts')
+            stamp = service_checked_at(entry, field)
             results.append(entry.get(field + '_ok') if fresh(stamp) else None)
     for check in contract.get('custom', []):
         cid = check['id']

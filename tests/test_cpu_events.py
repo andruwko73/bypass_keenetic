@@ -364,7 +364,14 @@ def test_installer_preserves_both_transparent_redirects(tmp_path):
             edits.replace(target, './redirect') + '\n')
         installed = (tmp_path / 'redirect').read_text(encoding='utf-8')
         assert installed == HOOK.replace('10840', '20840').replace('10841', '20841')
-        assert installed.count('--to-ports 20841\n') == 2
+        planner = installed[installed.index('protocol_redirect_plan()'):installed.index('reconcile_protocol_redirects()')]
+        plan = run(tmp_path, planner.replace('iptables-save', 'snapshot') + """
+snapshot() { printf '*nat\\n:PREROUTING ACCEPT [0:0]\\nCOMMIT\\n'; }
+hysteria2_key_path=present
+protocol_redirect_plan vless
+""")
+        assert [x.split()[2:] for x in plan if 'unblockhy2' in x] == [
+            ['udp', 'unblockhy2', '20841'], ['tcp', 'unblockhy2', '20841']]
 
 
 def test_guard_detects_active_socks_port_with_digits(tmp_path):
@@ -393,35 +400,27 @@ done
 
 
 def test_cleanup_of_legacy_hysteria2_port_is_scoped(tmp_path):
-    fragment = HOOK[HOOK.index('ipset create unblockhy2 hash:net'):
-                    HOOK.index('\n}', HOOK.index('ipset create unblockhy2 hash:net'))]
+    planner = HOOK[HOOK.index('protocol_redirect_plan()'):HOOK.index('reconcile_protocol_redirects()')]
     shell = """
-ipset() { :; }
-refresh_transparent_udp_quic_reject() { :; }
-iptables() {
-    case "$*" in
-        *"-C PREROUTING"*"--to-ports 2") test ! -e "gone-$7" ;;
-        *"-I PREROUTING"*) echo "$*" ;;
-        *) return 1 ;;
-    esac
-}
-delete_redirect_rule() {
-    echo "$*"
-    touch "gone-$7"
+snapshot() {
+    echo '*nat'
+    echo ':PREROUTING ACCEPT [0:0]'
+    for proto in tcp udp; do
+        for set in unblockhy2 other; do
+            echo "-A PREROUTING -p $proto -m set --match-set $set dst -j REDIRECT --to-ports 2"
+        done
+    done
+    echo COMMIT
 }
 hysteria2_key_path=test
+protocol_redirect_plan vless
 """
-    for mode, port in [('old', '10841'), ('custom', '20841')]:
-        where = tmp_path / mode
-        where.mkdir()
-        actual = run(where, shell + fragment.replace('10841', port))
-        expected = ['-t nat -D PREROUTING -w -p ' + proto +
-                    ' -m set --match-set unblockhy2 dst -j REDIRECT --to-ports 2'
-                    for proto in ['tcp', 'udp']]
-        expected += ['-I PREROUTING -w -t nat -p ' + proto +
-                     ' -m set --match-set unblockhy2 dst -j REDIRECT --to-ports ' + port
-                     for proto in ['tcp', 'udp']]
-        assert actual == expected
+    for port in ['10841', '20841']:
+        plan = run(tmp_path, planner.replace('iptables-save', 'snapshot').replace('10841', port) + shell)
+        assert [line for line in plan if line.startswith('D ')] == [
+            'D 0 tcp unblockhy2 2', 'D 0 udp unblockhy2 2']
+        assert [line.split()[2:] for line in plan if line.startswith('I ') and 'unblockhy2' in line] == [
+            ['udp', 'unblockhy2', port], ['tcp', 'unblockhy2', port]]
 
 
 def test_mixed_subnets_ignore_only_unrelated_host_churn(tmp_path):
@@ -465,7 +464,7 @@ tick() {
 
 
 def test_batched_route_stat_matches_separate_reads(tmp_path):
-    reader = SCHED[SCHED.index('route_file_signature()'):SCHED.index('ipset_members_signature()')]
+    reader = SCHED[SCHED.index('route_file_signature()'):SCHED.index('runtime_ipset_save_signature()')]
     inputs = ['one list', 'two', 'three', 'four', 'five', 'six']
     for index, name in enumerate(inputs):
         (tmp_path / name).write_bytes(b'x' * index)
@@ -664,8 +663,9 @@ def test_dedupe_cheap_check_same_size_change_and_failure(tmp_path):
     (tmp_path / 'a').write_text(a)
     (tmp_path / 'b').write_text(b)
     calls = 'create bypass_call_signal_vless hash:net timeout 14400\nadd bypass_call_signal_vless 192.0.2.1 timeout '
+    calls = 'create guest hash:mac\nadd guest 02:00:00:00:00:' + '{}' + '\n' + calls
     for fname, data, timeout in [('a', a, '99'), ('c', a, '98'), ('b', b, '97')]:
-        (tmp_path / fname).write_text(data + calls + timeout + '\n')
+        (tmp_path / fname).write_text(data + calls.format(timeout) + timeout + '\n')
     (tmp_path / 'private').mkdir()
     result = run(tmp_path, sched().replace('ulimit -f 1024', ':').replace(
         'runtime_ipset_save_signature() (', 'runtime_ipset_save_signature() (\n    echo run >> analysis'
@@ -749,6 +749,9 @@ ipset() {
                         done ;;
                 esac
             done
+            echo 'create guest hash:mac'
+            echo 'create guest_iface hash:net,iface'
+            echo 'create guests hash:ip'
             echo 'create indirect hash:net'
             if [ -e reversed ]; then
                 echo 'add indirect 192.0.2.9'
@@ -780,6 +783,17 @@ iptables() {
 ip6tables() { case " $* " in *" -C "*) return 1 ;; esac; echo other >>operations; }
 dump6() { printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n'; }
 dump4() {
+    if [ "$2" = nat ]; then
+        echo '*nat'
+        echo ':PREROUTING ACCEPT [0:0]'
+        for pair in udp:vlesspriority:10812 tcp:vlesspriority:10812 tcp:vless:10812 udp:vless:10812 \
+                    udp:troj:10829 tcp:troj:10829 udp:vmess:10815 tcp:vmess:10815 udp:sh:1082 tcp:sh:1082; do
+            proto=${pair%%:*}; rest=${pair#*:}
+            echo "-A PREROUTING -p $proto -m set --match-set unblock${rest%:*} dst -j REDIRECT --to-ports ${rest#*:}"
+        done
+        echo COMMIT
+        return
+    fi
     printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n'
     printf '*nat\n:PREROUTING ACCEPT [0:0]\n'
     if [ -f reorder ]; then echo '-A PREROUTING -p tcp -j RETURN'; fi
@@ -816,7 +830,9 @@ insmod() { return 1; }
         'add unblockvless6 2001:db8::1\nadd unblockvlesspriority 192.0.2.3\n'
         'add bypass_call_clients_vless 192.0.2.5\n')
     with (tmp_path / 'current').open('a') as f:
-        f.write('add bypass_call_signal_vless 192.0.2.66\n')
+        f.write('add bypass_call_signal_vless 192.0.2.66\n'
+                'add guest 02:00:00:00:00:01\nadd guest_iface 198.51.100.0/24,br0\n'
+                'add guests 192.0.2.43\n')
     (tmp_path / 'reversed').touch()
     assert check(399, True) == {'mangle'}
     assert not check(403)
@@ -971,9 +987,21 @@ dig() {
     echo request >>calls
     if [ -f race ]; then touch edit; fi
     if [ -f offline ]; then return 1; fi
-    echo 127.0.0.1
-    echo alias.example.
-    echo 192.0.2.42
+    if [ "$5" = one.test ] && [ -f incomplete ]; then
+        case "$(cat incomplete)" in
+            empty) return 0 ;;
+            timeout) return 1 ;;
+            failed) echo ';; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1' ;;
+            truncated) echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1' ;;
+        esac
+        echo ';; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0'
+        return 0
+    fi
+    echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'
+    echo ';; flags: qr rd ra; QUERY: 1, ANSWER: 3, AUTHORITY: 0, ADDITIONAL: 0'
+    echo 'one.test. 1 IN A 127.0.0.1'
+    echo 'one.test. 1 IN CNAME alias.example.'
+    echo 'alias.example. 1 IN A 192.0.2.42'
 }
 ipset() {
     case "$1" in
@@ -997,9 +1025,14 @@ ipset() {
 apply_vless_priority_domain_ips && echo success
 """
     (tmp_path / 'offline').touch()
-    assert run(tmp_path, job) == ['success']
+    assert run(tmp_path, job + '\ntrue') == []
     assert not (tmp_path / 'ops').exists()
     (tmp_path / 'offline').unlink()
+    for mode in ('empty', 'timeout', 'failed', 'truncated'):
+        (tmp_path / 'incomplete').write_text(mode)
+        assert run(tmp_path, job + '\ntrue') == []
+        assert not (tmp_path / 'ops').exists()
+    (tmp_path / 'incomplete').unlink()
     assert run(tmp_path, 'touch race\n' + job + '\ntrue') == []
     assert not (tmp_path / 'ops').exists()
     (tmp_path / 'race').unlink()
@@ -1014,3 +1047,167 @@ apply_vless_priority_domain_ips && echo success
         f'{op} {name} 192.0.2.42' for op, name in (
             ('add', 'unblockvless'), ('add', 'unblockvlesspriority'),
             ('del', 'unblockvless2'), ('del', 'unblockvless2priority'))])
+
+    # A full batch must obey the same completeness check without
+    # repeating DNS lookups. Neither stale nor truncated input can commit.
+    (tmp_path / 'calls').unlink()
+    (tmp_path / 'ops').unlink()
+    offline_job = 'priority_batch=results\n' + job
+    replies = tmp_path / 'results'
+    for answer in ('', 'two.test A 192.0.2.99 #2\n', 'two.test A #0\ntwo.test A #0\n'):
+        replies.write_text('one.test A 192.0.2.42 #1\n' + answer)
+        assert run(tmp_path, offline_job + '\ntrue') == []
+    replies.write_text('one.test A 192.0.2.42 #1\ntwo.test A #0\n')
+    assert run(tmp_path, offline_job) == ['success']
+    assert not (tmp_path / 'calls').exists() and not (tmp_path / 'ops').exists()
+
+
+def test_nat_repair_exact_mutations_all_slots(tmp_path):
+    """Exercise the actual planner. Replay only a constrained synthetic vocabulary."""
+    block = HOOK[HOOK.index('protocol_redirect_plan()'):HOOK.index('refresh_protocol_redirects()')]
+    block = block.replace('iptables-save', 'snapshot')
+    push = '-A PREROUTING -p tcp -m tcp --dport 5223 -j RETURN'
+    other = '-A PREROUTING -i br1 -p tcp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 9876'
+    start = '*nat\n:PREROUTING ACCEPT [0:0]\n' + push + '\n'
+    ports = dict(vlesspriority=10812, vless2priority=10814, vless=10812,
+                 vless2=10814, hy2=10841, troj=10829, vmess=10815, sh=1082)
+
+    def rule(proto, name, port):
+        return f'-A PREROUTING -p {proto} -m set --match-set {name} dst -j REDIRECT --to-ports {port}'
+
+    def expected(owner='vless2', second=True, hy=True):
+        tcp = ['vless2', 'vless'] if owner == 'vless2' else ['vless', 'vless2']
+        names = ['vlesspriority', 'vless2priority', *tcp, 'hy2', 'vless2', 'vless', 'troj', 'vmess', 'sh']
+        return [rule(proto, 'unblock' + name, ports[name])
+                for i, name in enumerate(names)
+                if (second or not name.startswith('vless2')) and (hy or name != 'hy2')
+                for proto in (['tcp'] if i in (2, 3) else ['udp'] if i in (5, 6) else ['udp', 'tcp'])]
+
+    good = expected()
+    cases = [(good, 0), ([], 16), (good[::-1], 30)]
+    for i, line in enumerate(good):
+        cases.extend([(good[:i] + good[i+1:], 1),
+                      (good[:i] + [line] + good[i:], 1),
+                      (good[:i] + [line.rsplit(' ', 1)[0] + ' 4567'] + good[i+1:], 2),
+                      (good[:i] + good[i+1:] + [line], 2 if i+1 < len(good) else 0)])
+    for slot in ports:
+        cases.append(([x for x in good if f' unblock{slot} dst ' not in x], 2))
+    job = block + '\nsnapshot() { cat "$file"; }\n'
+    variants = [('vless2', True, True)] * len(cases)
+    for owner, second, hy in [('vless', True, True), ('vless', False, True), ('vless2', True, False)]:
+        variants.append((owner, second, hy))
+        cases.append((good, 2 if second else 4))
+    for i, ((initial, _), (owner, second, hy)) in enumerate(zip(cases, variants)):
+        (tmp_path / f's{i}').write_text(start + '\n'.join([*initial, other, 'COMMIT', '']))
+        job += (f'file=s{i}; vless2_key_path={"ok" if second else ""}; '
+                f'hysteria2_key_path={"ok" if hy else ""}; echo ==; protocol_redirect_plan {owner} || exit 3\n')
+    output = run(tmp_path, job)
+    for (initial, changes), variant in zip(cases, variants):
+        assert output.pop(0) == '=='
+        actual = [push, *initial, other]
+        for _ in range(changes):
+            op, position, proto, name, port = output.pop(0).split()
+            if op == 'D':
+                actual.remove(rule(proto, name, port))
+            else:
+                assert op == 'I'
+                actual.insert(int(position)-1, rule(proto, name, port))
+        assert [x for x in actual if x not in (push, other)] == expected(*variant)
+        assert [x for x in actual if x in (push, other)] == [push, other]
+    assert not output
+
+
+def test_nat_repair_requires_complete_snapshot_and_postimage(tmp_path):
+    block = HOOK[HOOK.index('protocol_redirect_plan()'):HOOK.index('refresh_protocol_redirects()')]
+    block = block.replace('iptables-save', 'snapshot')
+    source = block + r"""
+snapshot() { cat rules; return "$rc"; }
+iptables() { echo write; return "$fail"; }
+for rc in 1 0; do
+    for fail in 1 0; do
+        reconcile_protocol_redirects vless && exit 4
+        echo rejected
+    done
+done
+"""
+    start = '*nat\n:PREROUTING ACCEPT [0:0]\n'
+    for bad in (start, start + 'bad\nCOMMIT\n', start + 'COMMIT\nCOMMIT\n'):
+        (tmp_path / 'rules').write_text(bad)
+        assert run(tmp_path, source) == ['rejected'] * 4
+    (tmp_path / 'rules').write_text(start + 'COMMIT\n')
+    assert run(tmp_path, source) == ['rejected'] * 2 + ['write', 'rejected'] + ['write'] * 10 + ['rejected']
+
+
+def test_priority_marker_requires_same_owner_and_monotonic_interval(tmp_path):
+    src = SCHED[SCHED.index('priority_refresh_due()'):SCHED.index('runtime_dedupe_due()')]
+    run(tmp_path, src + r"""
+PRIORITY_REFRESH_STATE_FILE=stamp
+PRIORITY_REFRESH_INTERVAL_SECONDS=900
+clock=1000
+owner=a
+date() { echo "$clock"; }
+priority_refresh_signature() { echo "$owner"; }
+priority_refresh_due || exit 2
+owner=b
+if mark_priority_refresh_done || [ -e stamp ]; then exit 3; fi
+priority_refresh_due && mark_priority_refresh_done || exit 4
+clock=1899
+if priority_refresh_due; then exit 5; fi
+clock=1900
+priority_refresh_due || exit 6
+clock=999
+priority_refresh_due || exit 7
+""")
+
+
+def test_overlap_probes_only_possible_winners_and_verifies_live_membership(tmp_path):
+    block = SCHED[SCHED.index('remove_runtime_overlap_from_set()'):SCHED.index('route_file_signature()')]
+    rows = ['create unblockvlesspriority hash:net',
+            'create unblockvless2 hash:net', 'create unblockvless2udp hash:net',
+            'add unblockvless2 192.0.2.128/26',
+            'add unblockvless2 192.0.2.66', 'add unblockvless2udp 192.0.2.45']
+    rows.extend(f'add unblockvlesspriority 192.0.2.{i}' for i in range(1, 255))
+    (tmp_path / 'fixture').write_text('\n'.join(rows) + '\n')
+    job = block + r"""
+RUNTIME_DEDUPE_LOCK_DIR=.
+priority_expected=same
+priority_refresh_signature() { echo "$owner"; }
+youtube_route_protocol() { echo vless2; }
+ipset() {
+    case "$1" in
+        save) cat fixture; return "$rc" ;;
+        test) echo probe "$2" "$3" >> actions; [ "$3" != 192.0.2.66 ] ;;
+        del) echo delete "$2" "$3" >> actions; return "$fail" ;;
+        *) exit 22 ;;
+    esac
+}
+: >actions
+if dedupe_vless_priority_overlaps; then echo ok; else echo failed; fi
+cat actions
+"""
+    for env in ('rc=1 fail=0 owner=same', 'rc=0 fail=0 owner=edited'):
+        assert run(tmp_path, env + '\n' + job) == ['failed']
+    assert run(tmp_path, 'rc=0 fail=1 owner=same\n' + job)[0] == 'failed'
+    result = run(tmp_path, 'rc=0 fail=0 owner=same\n' + job)
+    assert result[0] == 'ok'
+    probes = [line.split()[2] for line in result if line.startswith('probe ')]
+    removed = [line.split()[2] for line in result if line.startswith('delete ')]
+    assert len(probes) == 66 and set(probes) == {f'192.0.2.{i}' for i in [45, 66, *range(128, 192)]}
+    assert set(removed) == set(probes) - {'192.0.2.66'}
+
+
+def test_only_confirmed_names_shortcut_ipset_during_detached_repair(tmp_path):
+    block = HOOK[HOOK.index('call_set_exists()'):HOOK.index('remove_telegram_call_prerouting_jumps()')]
+    assert run(tmp_path, block + r"""
+ipset() { echo "$2" >>calls; return 1; }
+repair_sets="
+unblockvless2
+unblockvlesspriority
+"
+mangle_only=1
+call_set_exists unblockvless2 || exit 4
+if call_set_exists unblockvless; then exit 5; fi
+mangle_only=0
+if call_set_exists unblockvless2; then exit 6; fi
+cat calls
+""") == ['unblockvless', 'unblockvless2']

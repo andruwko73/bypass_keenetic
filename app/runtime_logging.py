@@ -18,6 +18,8 @@ RUNTIME_LOG_LIMITS = {
     '/opt/etc/xray/access.log': 256 * 1024,
     '/opt/etc/v2ray/error.log': 512 * 1024,
     '/opt/etc/v2ray/access.log': 256 * 1024,
+    '/opt/var/log/bypass-dnsmasq-route.log': 256 * 1024,
+    '/opt/var/log/bypass-ipset-route.log': 256 * 1024,
     '/opt/var/log/bypass-unblock-scheduler.log': 256 * 1024,
     '/opt/var/log/bypass-youtube-edge-prefetch.log': 256 * 1024,
 }

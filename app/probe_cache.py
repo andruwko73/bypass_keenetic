@@ -40,6 +40,19 @@ YOUTUBE_QUALITY_DEFAULT_4K_MBPS = 45.0
 _cache_lock = threading.RLock()
 
 
+def service_checked_at(entry, field):
+    """Never let another service or a metadata update refresh a probe."""
+    for key in (field + '_checked_ts', field + '_ts', 'pair_checked_ts'):
+        if key in entry:
+            return entry[key]
+    # A pre-split record with only one service has unambiguous provenance.
+    other = 'yt' if field == 'tg' else 'tg'
+    if any(k in entry for k in (other + '_checked_ts', other + '_ts', other + '_ok',
+                                 'custom_times', 'custom_ts', 'custom', 'last_probe_kind')):
+        return None
+    return entry.get('ts')
+
+
 class KeyProbeCacheLockTimeout(TimeoutError):
     """Raised instead of writing the cache without interprocess protection."""
 

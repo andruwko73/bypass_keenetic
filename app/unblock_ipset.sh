@@ -236,6 +236,11 @@ log_youtube_route_ipset_counts() {
 	udp_count="$(ipset_count "$udp_set")"
 	priority_count="0"
 	[ -n "$priority_set" ] && priority_count="$(ipset_count "$priority_set")"
+    if [ -f "$IPSET_ROUTE_LOG_FILE" ]; then
+        case "$(tail -n 1 "$IPSET_ROUTE_LOG_FILE" 2>/dev/null)" in
+            *" youtube_route=$youtube_route ipset_main=$main_count ipset_udp=$udp_count ipset_priority=$priority_count") return 0 ;;
+        esac
+    fi
 	mkdir -p "$(dirname "$IPSET_ROUTE_LOG_FILE")" 2>/dev/null || true
 	printf '%s youtube_route=%s ipset_main=%s ipset_udp=%s ipset_priority=%s\n' \
 		"$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date)" \
@@ -477,158 +482,20 @@ PY
 	printf '%s\n' "$route_protocol"
 }
 
-route_file_has_domain() {
-	route_file="$1"
-	target_domain="$2"
-	[ -f "$route_file" ] || return 1
-	awk -v target="$target_domain" '
-		BEGIN { found = 0 }
-		{
-			value = $0
-			sub(/#.*/, "", value)
-			gsub(/\r/, "", value)
-			gsub(/^[ \t]+|[ \t]+$/, "", value)
-			if (value == "") next
-			sub(/^full:/, "", value)
-			sub(/^domain:/, "", value)
-			sub(/^\+\./, "", value)
-			sub(/^\*\./, "", value)
-			sub(/^\./, "", value)
-			if (value == target) {
-				found = 1
-				exit
-			}
-		}
-		END { exit found ? 0 : 1 }
-	' "$route_file"
-}
-
-domain_in_list() {
-	list_values="$1"
-	target_domain="$2"
-	for list_domain in $list_values; do
-		[ "$list_domain" = "$target_domain" ] && return 0
-	done
-	return 1
-}
-
-resolve_priority_ipv4() {
-	priority_domain="$1"
-	if [ -f "$tmp_dir/priority.answers" ]; then
-		awk -v domain="$priority_domain" '$1 == domain && $2 == "A" {print $3}' "$tmp_dir/priority.answers"
-		return
-	fi
-	dig +time=2 +tries=1 +short "$priority_domain" @"$DNS_HOST" -p "$DNS_PORT" 2>/dev/null \
-		| grep -Eo "$IPV4_RE" \
-		| grep -vE "$LOCAL_RE" \
-		| sort -u
-}
-
-resolve_priority_ipv6() {
-	priority_domain="$1"
-	if [ -f "$tmp_dir/priority.answers" ]; then
-		awk -v domain="$priority_domain" '$1 == domain && $2 == "AAAA" {print $3}' "$tmp_dir/priority.answers"
-		return
-	fi
-	dig +time=2 +tries=1 +short AAAA "$priority_domain" @"$DNS_HOST" -p "$DNS_PORT" 2>/dev/null \
-		| grep -E "^[0-9A-Fa-f:]+$" \
-		| grep ":" \
-		| grep -vE "$LOCAL_RE" \
-		| sort -u
-}
-
-apply_vless_priority_domain_ips() {
-	priority_restore_file="$tmp_dir/priority.restore"
-	: > "$priority_restore_file"
-	vless_set="$1"
-	vless2_set="$2"
-	vless6_set="$3"
-	vless2v6_set="$4"
-	vless_priority_set="${5:-unblockvlesspriority}"
-	vless2_priority_set="${6:-unblockvless2priority}"
-	vless_priority6_set="${7:-unblockvlesspriority6}"
-	vless2_priority6_set="${8:-unblockvless2priority6}"
-	ipset list "$vless_set" >/dev/null 2>&1 || return 0
-	ipset list "$vless2_set" >/dev/null 2>&1 || return 0
-	ipset create "$vless_priority_set" hash:net -exist >/dev/null 2>&1 || true
-	ipset create "$vless2_priority_set" hash:net -exist >/dev/null 2>&1 || true
-	ipset flush "$vless_priority_set" >/dev/null 2>&1 || true
-	ipset flush "$vless2_priority_set" >/dev/null 2>&1 || true
-	ipset create "$vless_priority6_set" hash:net family inet6 -exist >/dev/null 2>&1 || true
-	ipset create "$vless2_priority6_set" hash:net family inet6 -exist >/dev/null 2>&1 || true
-	ipset flush "$vless_priority6_set" >/dev/null 2>&1 || true
-	ipset flush "$vless2_priority6_set" >/dev/null 2>&1 || true
-
-	youtube_route="$(youtube_route_protocol)"
-	for priority_domain in $VLESS_PRIORITY_DOMAINS; do
-		force_youtube_route=0
-		case "$youtube_route" in
-			vless|vless2)
-				domain_in_list "$YOUTUBE_ROUTE_PRIORITY_DOMAINS" "$priority_domain" && force_youtube_route=1
-				;;
-		esac
-		if [ "$force_youtube_route" -eq 1 ] && [ "$youtube_route" = "vless" ]; then
-			winner_set="$vless_set"
-			loser_set="$vless2_set"
-			winner_priority_set="$vless_priority_set"
-			loser_priority_set="$vless2_priority_set"
-			winner6_set="$vless6_set"
-			loser6_set="$vless2v6_set"
-			winner_priority6_set="$vless_priority6_set"
-			loser_priority6_set="$vless2_priority6_set"
-		elif [ "$force_youtube_route" -eq 1 ] && [ "$youtube_route" = "vless2" ]; then
-			winner_set="$vless2_set"
-			loser_set="$vless_set"
-			winner_priority_set="$vless2_priority_set"
-			loser_priority_set="$vless_priority_set"
-			winner6_set="$vless2v6_set"
-			loser6_set="$vless6_set"
-			winner_priority6_set="$vless2_priority6_set"
-			loser_priority6_set="$vless_priority6_set"
-		else
-			route_file_has_domain "$UNBLOCK_DIR/vless.txt" "$priority_domain"
-			in_vless=$?
-			route_file_has_domain "$UNBLOCK_DIR/vless-2.txt" "$priority_domain"
-			in_vless2=$?
-			if [ "$in_vless" -eq 0 ] && [ "$in_vless2" -ne 0 ]; then
-				winner_set="$vless_set"
-				loser_set="$vless2_set"
-				winner_priority_set="$vless_priority_set"
-				loser_priority_set="$vless2_priority_set"
-				winner6_set="$vless6_set"
-				loser6_set="$vless2v6_set"
-				winner_priority6_set="$vless_priority6_set"
-				loser_priority6_set="$vless2_priority6_set"
-			elif [ "$in_vless2" -eq 0 ] && [ "$in_vless" -ne 0 ]; then
-				winner_set="$vless2_set"
-				loser_set="$vless_set"
-				winner_priority_set="$vless2_priority_set"
-				loser_priority_set="$vless_priority_set"
-				winner6_set="$vless2v6_set"
-				loser6_set="$vless6_set"
-				winner_priority6_set="$vless2_priority6_set"
-				loser_priority6_set="$vless_priority6_set"
-			else
-				continue
-			fi
-		fi
-
-		resolve_priority_ipv4 "$priority_domain" | while IFS= read -r priority_ip; do
-			[ -n "$priority_ip" ] || continue
-			printf 'add %s %s\nadd %s %s\ndel %s %s\ndel %s %s\n' \
-				"$winner_set" "$priority_ip" "$winner_priority_set" "$priority_ip" \
-				"$loser_set" "$priority_ip" "$loser_priority_set" "$priority_ip" >> "$priority_restore_file"
-		done
-		if ipset list "$winner6_set" >/dev/null 2>&1 && ipset list "$loser6_set" >/dev/null 2>&1; then
-			resolve_priority_ipv6 "$priority_domain" | while IFS= read -r priority_ip6; do
-				[ -n "$priority_ip6" ] || continue
-				printf 'add %s %s\nadd %s %s\ndel %s %s\ndel %s %s\n' \
-					"$winner6_set" "$priority_ip6" "$winner_priority6_set" "$priority_ip6" \
-					"$loser6_set" "$priority_ip6" "$loser_priority6_set" "$priority_ip6" >> "$priority_restore_file"
-			done
-		fi
-	done
-	[ ! -s "$priority_restore_file" ] || ipset restore -exist < "$priority_restore_file" >/dev/null 2>&1 || fail_status "Priority ipset update failed."
+# The full rebuild and periodic refresh must use the same validated DNS
+# answers, delta calculation, lock and success marker. Never flush live
+# priority sets, even during an upgrade with a missing/older scheduler.
+refresh_priority_after_swap() {
+    [ -r /opt/etc/init.d/S99unblock ] || return 1
+    answers=""
+    if [ "$batch_dns" = 1 ]; then
+        answers="$tmp_dir/priority.answers"
+        [ -r "$answers" ] || return 1
+    fi
+    UNBLOCK_DIR="$UNBLOCK_DIR" BOT_DIR="$BOT_DIR" DNS_HOST="$DNS_HOST" DNS_PORT="$DNS_PORT" \
+        VLESS_PRIORITY_DOMAINS="$VLESS_PRIORITY_DOMAINS" YOUTUBE_ROUTE_PRIORITY_DOMAINS="$YOUTUBE_ROUTE_PRIORITY_DOMAINS" \
+        YOUTUBE_ROUTE_OWNER_STATE_FILE="$YOUTUBE_ROUTE_OWNER_STATE_FILE" RUNTIME_IPSET_DEDUPE_ENABLED="$RUNTIME_IPSET_DEDUPE_ENABLED" \
+        /bin/sh /opt/etc/init.d/S99unblock priority "$answers"
 }
 
 xargs_parallel_flag() {
@@ -1115,17 +982,11 @@ dedupe_vless_final_ipsets() {
 			remove_runtime_overlap_from_set "unblockvless" "unblockvless2"
 			remove_runtime_overlap_from_set "unblockvlessudp" "unblockvless2udp"
 			remove_runtime_overlap_from_set "unblockvless6" "unblockvless2v6"
-			remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2"
-			remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2udp"
-			remove_runtime_overlap_from_set "unblockvlesspriority6" "unblockvless2v6"
 			;;
 		vless)
 			remove_runtime_overlap_from_set "unblockvless2" "unblockvless"
 			remove_runtime_overlap_from_set "unblockvless2udp" "unblockvlessudp"
 			remove_runtime_overlap_from_set "unblockvless2v6" "unblockvless6"
-			remove_runtime_overlap_from_set "unblockvless2priority" "unblockvless"
-			remove_runtime_overlap_from_set "unblockvless2priority" "unblockvlessudp"
-			remove_runtime_overlap_from_set "unblockvless2priority6" "unblockvless6"
 			;;
 		*)
 			;;
@@ -1246,10 +1107,10 @@ swap_or_preserve_set unblockvless2v6 "tmp_unblockvless2v6_$$"
 swap_or_preserve_set unblocktroj6 "tmp_unblocktroj6_$$"
 swap_or_preserve_set unblockhy26 "tmp_unblockhy26_$$"
 
-dedupe_vless_final_ipsets
-
-apply_vless_priority_domain_ips unblockvless unblockvless2 unblockvless6 unblockvless2v6
-
+if ! refresh_priority_after_swap; then
+    printf '%s\n' priority >> "$tmp_dir/skipped_sets"
+    logger -t "$TAG" "Priority refresh incomplete; retry on next scheduler tick."
+fi
 dedupe_vless_final_ipsets
 log_youtube_route_ipset_counts
 

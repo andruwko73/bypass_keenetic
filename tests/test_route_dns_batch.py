@@ -185,6 +185,23 @@ def test_batch_outputs_udp_ipv6_and_priority_from_one_queue(tmp_path, monkeypatc
     assert 'youtube.com A 203.0.113.7' in (tmp_path / 'priority.answers').read_text()
 
 
+def test_priority_batch_omits_stale_fallback_but_includes_confirmed_no_data(tmp_path, monkeypatch):
+    cache = tmp_path / 'cache.json'
+    item = ('x.example', 'A', '127.0.0.1', 53)
+    queue = dns.resolve_queue
+    queue([item], cache, now=100, query=lambda _: (['203.0.113.7'], 1, True))
+    def resolve(queries, path, **kwargs):
+        result, stats = queue(queries, path, now=102,
+                              query=lambda q: ([], 0, q[1] == 'AAAA'), **kwargs)
+        assert result[item] == ['203.0.113.7']
+        assert kwargs['failed'] == {item}
+        return result, stats
+    monkeypatch.setattr(dns, 'resolve_queue', resolve)
+    dns.batch(tmp_path, '123', dict(DNS_HOST='127.0.0.1', DNS_PORT='53',
+        ROUTE_DNS_CACHE=str(cache), VLESS_PRIORITY_DOMAINS='x.example'))
+    assert (tmp_path / 'priority.answers').read_text().splitlines() == ['x.example AAAA #0']
+
+
 def test_hash_net_host_membership_differs_from_explicit_network_membership():
     index = NetIndex(['203.0.113.0/24', '2001:db8:1::/48'])
     assert index.contains('203.0.113.7') and index.contains('203.0.113.7/32')

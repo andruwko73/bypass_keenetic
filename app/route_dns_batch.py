@@ -207,7 +207,7 @@ def load_cache(path, now):
         return {}
 
 
-def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns):
+def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns, failed=None):
     now = time.time() if now is None else now
     queries = sorted(set(queries))
     if len(queries) > MAX_QUERIES:
@@ -252,6 +252,8 @@ def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns):
                 cache[cache_key] = dict(values=values, saved=now, until=now + min(300, ttl))
             elif not succeeded:
                 stats['failed'] += 1
+                if failed is not None:
+                    failed.add(item)
                 previous = cache.get(cache_key)
                 if previous:
                     results[item] = [ip for value in previous['values'] if (ip := address(value, item[1]))]
@@ -302,8 +304,9 @@ def batch(directory, suffix, env):
                     continue
                 queries.update((domain, family, *server) for server in sources(domain, family))
     queries.update((domain, family, *local) for domain in priority for family in ('A', 'AAAA'))
+    failed = set()
     results, stats = resolve_queue(queries, env.get('ROUTE_DNS_CACHE', '/tmp/bypass-route-dns/cache.json'),
-                                   workers=int(env.get('PARALLEL_JOBS', '6')))
+                                   workers=int(env.get('PARALLEL_JOBS', '6')), failed=failed)
     exclude = lines(Path(env.get('UDP_QUIC_EXCLUDE_SOURCE') or directory / 'no-excludes'))
     commands = set()
     for name, name6 in zip(SETS, V6):
@@ -322,8 +325,15 @@ def batch(directory, suffix, env):
                             network = str(ipaddress.ip_network(ip + '/64', strict=False))
                             commands.add('add tmp_' + name6 + '_' + suffix + ' ' + network)
     (directory / 'dns.restore').write_text('\n'.join(sorted(commands)) + '\n')
-    priority_rows = [domain + ' ' + family + ' ' + ip for domain in sorted(priority)
-                     for family in ('A', 'AAAA') for ip in results.get((domain, family, *local), ())]
+    # Keep NODATA distinguishable from a failed, stale or truncated reply.
+    # Each complete local answer is consumed once by the scheduler.
+    priority_rows = []
+    for domain in sorted(priority):
+        for family in ('A', 'AAAA'):
+            item = (domain, family, *local)
+            if item in results and item not in failed:
+                values = results[item]
+                priority_rows.append(' '.join([domain, family, *values, '#' + str(len(values))]))
     (directory / 'priority.answers').write_text('\n'.join(priority_rows) + '\n')
     (directory / 'dns.stats.json').write_text(json.dumps(stats))
     return stats

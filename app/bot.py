@@ -1685,17 +1685,18 @@ def _automatic_hot_candidates(candidates, *, allow_restart=True):
     if backend is None:
         return []
     now = time.time()
-    active = set(_load_current_keys().values()) if '_load_current_keys' in globals() else set()
+    snapshot = _load_current_keys() if '_load_current_keys' in globals() else {}
+    active = set(snapshot.values())
     free = [(p, k) for p, k in candidates
             if k not in active and _route_recovery_gate.eligible(p, _hash_key(k), now)]
     # Classify only the ranked, bounded batch below, not an entire subscription.
     if allow_restart:
         return free
-    current = _logical_proxy_config()
+    current = _logical_proxy_config(snapshot)
     hot = []
     for proto, key in free:
         try:
-            requirement = backend.apply_requirement(proto, current=current, desired=_logical_proxy_config({proto: key}))
+            requirement = backend.apply_requirement(proto, current=current, desired=_logical_proxy_config({**snapshot, proto: key}))
         except (ValueError, TypeError, KeyError):
             continue
         if requirement is not ApplyRequirement.COMMON_CORE_RESTART:
@@ -2305,7 +2306,8 @@ def _attempt_auto_failover():
             check_telegram_api=_check_telegram_api_for_background,
             load_current_keys=_load_current_keys,
             load_key_pools=_load_key_pools,
-            failover_candidates=_key_pool_store().failover_candidates,
+            failover_candidates=lambda *args, **kwargs: _key_pool_store().failover_candidates(
+                *args, **kwargs, retry_expired=bool(auto_failover_state.get('hard_failure'))),
             find_pool_failover_candidate=select_service_candidate,
             install_key_for_protocol=lambda proto, key, verify=False: _install_key_for_protocol(
                 proto, key, verify=verify, recovery=('telegram', original_key)),
@@ -12859,35 +12861,38 @@ def _find_pool_failover_candidate(
     _failover_service_contracts.update({(service, proto): value for proto, value in contracts.items()})
     cache = _load_key_probe_cache()
     eligible = []
+    now = time.time()
     rejected_count = 0
     for proto, key in candidates:
-        rejected = recent_failure(cache.get(_hash_key(key), {}), contracts[proto])
+        probe = cache.get(_hash_key(key), {})
+        rejected = recent_failure(probe, contracts[proto], now=now)
         if rejected:
             rejected_count += 1
             if rejected_count <= 4:
                 _failover_service_log(f'Кандидат {_hash_key(key)[:12]} пропущен: свежий отказ {service_label(rejected)}.', service, proto)
         else:
-            eligible.append((proto, key))
+            eligible.append((candidate_priority(probe, contracts[proto], now), proto, key))
     if rejected_count > 4:
         _failover_service_log(f'Кандидатов со свежим отказом обязательных сервисов: {rejected_count}.', service)
     # The worker reads its own snapshot. Do not retain the full decoded cache
     # across slow connection attempts.
-    now = time.time()
-    eligible.sort(key=lambda item: candidate_priority(cache.get(_hash_key(item[1]), {}), contracts[item[0]], now))
-    cursor_key = (service, tuple(sorted({p for p, _key in eligible})))
-    identity = tuple((p, contracts[p]['revision'], _hash_key(_load_current_keys().get(p) or ''))
+    del cache
+    eligible.sort(key=lambda item: item[0])
+    cursor_key = (service, tuple(sorted({p for _, p, _key in eligible})))
+    current_keys = _load_current_keys() if eligible else {}
+    identity = tuple((p, contracts[p]['revision'], _hash_key(current_keys.get(p) or ''))
                      for p in cursor_key[1])
     previous, expiry, offset = _failover_candidate_cursor.get(cursor_key, (None, 0, 0))
     offset = offset % max(1, len(eligible)) if identity == previous and now < expiry else 0
-    candidates = (eligible[offset:] + eligible[:offset])[:MAX_CANDIDATES]
+    batch = [eligible[(offset + i) % len(eligible)] for i in range(min(MAX_CANDIDATES, len(eligible)))]
+    candidates = [(p, key) for _, p, key in batch]
     if len(eligible) > 1:
         _failover_candidate_cursor[cursor_key] = (identity, now + 180, offset + len(candidates))
     if candidates and globals().get('proxy_live_backend') is not None:
         hot = set(_automatic_hot_candidates(candidates, allow_restart=False))
-        candidates.sort(key=lambda item: (
-            candidate_priority(cache.get(_hash_key(item[1]), {}), contracts[item[0]], now),
-            item not in hot))
-    del cache
+        batch.sort(key=lambda item: (item[0], (item[1], item[2]) not in hot))
+        candidates = [(p, key) for _, p, key in batch]
+    del eligible
     if not candidates:
         _failover_service_log('Нет ключей, подходящих для обязательных сервисов; текущий ключ сохранён.', service)
         return None

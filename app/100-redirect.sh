@@ -250,6 +250,7 @@ redirect_signature() (
         $1=="create" && NF>=3 {
             if (created[$2]++ || (size+=length($0)+1)>524288) exit 1
             if ($3=="hash:net" || $3=="hash:ip") unordered[$2]=1
+            if ($3=="hash:mac" || $3=="hash:net,iface") foreign[$2]=1
             if (dynamic==1 && ($2 in exact) && ($2 in managed) &&
                 $3=="hash:net" && $0 !~ /family inet6/) signal[$2]=1
             if (dynamic==1 && !($2 in exact)) {
@@ -266,8 +267,9 @@ redirect_signature() (
             next
         }
         $1=="add" && NF>=3 && created[$2] {
-            if (dynamic==1 && unordered[$2] && $2 !~ /^(bypass_|unblock)/ &&
+            if (dynamic==1 && (unordered[$2] || foreign[$2]) && $2 !~ /^(bypass_|unblock)/ &&
                 !($2 in exact) && !($2 in client)) {
+                if ((size+=length($0)+2)>524288) exit 1
                 print "foreign",$2,$3
             } else if (route[$2]) {
                 if (!used[$2]++) print "nonempty", $2
@@ -337,7 +339,7 @@ redirect_signature() (
     # membership of unrelated hash sets cannot alter our rule generator.
     policy_sets=$(printf '%s\n' "$sets" | awk '$1!="live" && $1!="foreign"' |
         LC_ALL=C sort | seal) || exit 1
-    common="r2.$inputs.$network.$policy_sets.$ipv4.$ipv6"
+    common="r3.$inputs.$network.$policy_sets.$ipv4.$ipv6"
     printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
 )
 
@@ -382,7 +384,7 @@ redirect_note() {
 
 redirect_miss_causes() {
     [ "$REDIRECT_LOCK_DIR" != . ] || return 0
-    case "$last_digest" in r2.*) ;; *) return 0 ;; esac
+    case "$last_digest" in r3.*) ;; *) return 0 ;; esac
     # Only fixed counter names and counts. No set names, rules or digests.
     awk -v a="${last_digest%%:*}" -v b="${redirect_before%%:*}" '
         BEGIN {
@@ -405,6 +407,7 @@ redirect_commit() {
 redirect_before=""
 age=""
 repair_target=""
+nat_target=""
 mangle_only=0
 if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
     read -r redirect_now _ < /proc/uptime
@@ -416,6 +419,14 @@ if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
             if [ "$last_digest" = "$redirect_before" ] && [ "$age" -lt 30 ]; then
                 redirect_note skip
                 exit 0
+            fi
+            # Try a local NAT repair only when all policy inputs, sets,
+            # IPv6 and the complete mangle table still agree.
+            if [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
+               [ "${last_digest%.*.*:*}" = "${redirect_before%.*.*:*}" ] &&
+               [ "${last_digest%%:*}" != "${redirect_before%%:*}" ] &&
+               [ "${last_digest##*.}" = "${redirect_before##*.}" ]; then
+                nat_target="$last_digest"
             fi
             # A previous fixed point is a target, never permission to
             # skip a reset. Only a completely detached call graph qualifies.
@@ -914,8 +925,23 @@ EOF
 reset_iptables_chain() {
 	table_name="$1"
 	chain_name="$2"
-	iptables -t "$table_name" -N "$chain_name" 2>/dev/null || true
-	iptables -t "$table_name" -F "$chain_name" 2>/dev/null || true
+	# A newly created chain is already empty.
+	iptables -t "$table_name" -N "$chain_name" 2>/dev/null ||
+		iptables -t "$table_name" -F "$chain_name" 2>/dev/null || redirect_failed=1
+}
+
+# During a detached mangle repair no sets are created or destroyed.
+# Cache only positive names for this pass. Older ipset versions, absent
+# names and failed reads fall back to a live lookup. Verify the final graph.
+call_set_exists() {
+    if [ "$mangle_only" = 1 ]; then
+        case "$repair_sets" in
+            *"
+$1
+"*) return 0 ;;
+        esac
+    fi
+    ipset list "$1" >/dev/null 2>&1
 }
 
 remove_telegram_call_prerouting_jumps() {
@@ -924,7 +950,7 @@ remove_telegram_call_prerouting_jumps() {
 	done
 	if [ "$table_name" = "mangle" ] && [ "$chain_name" = "$TELEGRAM_CALL_LEARN_CHAIN" ]; then
 		for signal_set in $(telegram_call_all_signal_sets); do
-			ipset list "$signal_set" >/dev/null 2>&1 || continue
+			call_set_exists "$signal_set" || continue
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				while iptables -t mangle -C PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
 					delete_redirect_rule -t mangle -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
@@ -938,7 +964,7 @@ remove_telegram_call_prerouting_jumps() {
 			done
 		done
 		for client_set in $(telegram_call_all_client_sets); do
-			ipset list "$client_set" >/dev/null 2>&1 || continue
+			call_set_exists "$client_set" || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t mangle -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_LEARN_CHAIN" 2>/dev/null; do
 					delete_redirect_rule -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_LEARN_CHAIN" || break
@@ -953,7 +979,7 @@ remove_telegram_call_prerouting_jumps() {
 	fi
 	if [ "$table_name" = "mangle" ] && [ "$chain_name" = "$TELEGRAM_CALL_TPROXY_CHAIN" ]; then
 		for client_set in $(telegram_call_all_client_sets); do
-			ipset list "$client_set" >/dev/null 2>&1 || continue
+			call_set_exists "$client_set" || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t mangle -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_TPROXY_CHAIN" 2>/dev/null; do
 					delete_redirect_rule -t mangle -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_TPROXY_CHAIN" || break
@@ -961,7 +987,7 @@ remove_telegram_call_prerouting_jumps() {
 			done
 		done
 		for signal_set in $(telegram_call_all_signal_sets); do
-			ipset list "$signal_set" >/dev/null 2>&1 || continue
+			call_set_exists "$signal_set" || continue
 			while iptables -t mangle -C PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" 2>/dev/null; do
 				delete_redirect_rule -t mangle -D PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN" || break
 			done
@@ -977,7 +1003,7 @@ remove_telegram_call_prerouting_jumps() {
 			delete_redirect_rule -t nat -D PREROUTING -p udp -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
 		done
 		for client_set in $(telegram_call_all_client_sets); do
-			ipset list "$client_set" >/dev/null 2>&1 || continue
+			call_set_exists "$client_set" || continue
 			for client_udp_port in $(telegram_call_client_udp_cleanup_ports); do
 				while iptables -t nat -C PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
 					delete_redirect_rule -t nat -D PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
@@ -988,7 +1014,7 @@ remove_telegram_call_prerouting_jumps() {
 			done
 		done
 		for signal_set in $(telegram_call_all_signal_sets); do
-			ipset list "$signal_set" >/dev/null 2>&1 || continue
+			call_set_exists "$signal_set" || continue
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				while iptables -t nat -C PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" 2>/dev/null; do
 					delete_redirect_rule -t nat -D PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN" || break
@@ -1025,7 +1051,7 @@ install_telegram_call_prerouting_jumps() {
 		telegram_call_route_enabled "$proto" || continue
 		signal_set="$(telegram_call_signal_set "$proto")"
 		[ -n "$signal_set" ] || continue
-		ipset list "$signal_set" >/dev/null 2>&1 || continue
+		call_set_exists "$signal_set" || continue
 		for signal_port in $(telegram_call_signal_tcp_ports); do
 			iptables -t mangle -I PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
 		done
@@ -1035,7 +1061,7 @@ install_telegram_call_prerouting_jumps() {
 		telegram_call_route_enabled "$proto" || continue
 		learned_set="$(telegram_call_learned_set "$proto")"
 		[ -n "$learned_set" ] || continue
-		ipset list "$learned_set" >/dev/null 2>&1 || continue
+		call_set_exists "$learned_set" || continue
 		iptables -t mangle -I PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
 	done
 	[ "$mangle_only" = 1 ] && return 0
@@ -1044,7 +1070,7 @@ install_telegram_call_prerouting_jumps() {
 			telegram_call_route_enabled "$proto" || continue
 			learned_set="$(telegram_call_learned_set "$proto")"
 			[ -n "$learned_set" ] || continue
-			ipset list "$learned_set" >/dev/null 2>&1 || continue
+			call_set_exists "$learned_set" || continue
 			iptables -t nat -I PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN"
 		done
 	else
@@ -1052,13 +1078,13 @@ install_telegram_call_prerouting_jumps() {
 			telegram_call_route_enabled "$proto" || continue
 			learned_set="$(telegram_call_learned_set "$proto")"
 			[ -n "$learned_set" ] || continue
-			ipset list "$learned_set" >/dev/null 2>&1 || continue
+			call_set_exists "$learned_set" || continue
 			iptables -t nat -I PREROUTING -p udp -m set --match-set "$learned_set" dst -j RETURN
 		done
 		for proto in shadowsocks vmess vless vless2 trojan hysteria2; do
 			telegram_call_route_enabled "$proto" || continue
 			signal_set="$(telegram_call_signal_set "$proto")"
-			[ -n "$signal_set" ] && ipset list "$signal_set" >/dev/null 2>&1 \
+			[ -n "$signal_set" ] && call_set_exists "$signal_set" \
 				&& iptables -t nat -I PREROUTING -p udp -m set --match-set "$signal_set" dst -j RETURN
 		done
 	fi
@@ -1067,7 +1093,7 @@ install_telegram_call_prerouting_jumps() {
 			telegram_call_route_enabled "$proto" || continue
 			signal_set="$(telegram_call_signal_set "$proto")"
 			[ -n "$signal_set" ] || continue
-			ipset list "$signal_set" >/dev/null 2>&1 || continue
+			call_set_exists "$signal_set" || continue
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				iptables -t nat -I PREROUTING -p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_ROUTE_CHAIN"
 			done
@@ -1097,14 +1123,14 @@ install_telegram_call_tproxy_prerouting_jumps() {
 	for proto in shadowsocks vmess vless vless2 trojan hysteria2; do
 		telegram_call_route_enabled "$proto" || continue
 		signal_set="$(telegram_call_signal_set "$proto")"
-		[ -n "$signal_set" ] && ipset list "$signal_set" >/dev/null 2>&1 \
+		[ -n "$signal_set" ] && call_set_exists "$signal_set" \
 			&& install_telegram_call_tproxy_prerouting_rule -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN"
 	done
 	for proto in shadowsocks vmess vless vless2 trojan hysteria2; do
 		telegram_call_route_enabled "$proto" || continue
 		learned_set="$(telegram_call_learned_set "$proto")"
 		[ -n "$learned_set" ] || continue
-		ipset list "$learned_set" >/dev/null 2>&1 || continue
+		call_set_exists "$learned_set" || continue
 		install_telegram_call_tproxy_prerouting_rule -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_TPROXY_CHAIN"
 	done
 }
@@ -1186,8 +1212,8 @@ refresh_telegram_call_learning_rules() {
 		client_set="$(telegram_call_client_set "$proto")"
 		signal_set="$(telegram_call_signal_set "$proto")"
 		[ -n "$client_set" ] && [ -n "$signal_set" ] || continue
-		ipset list "$client_set" >/dev/null 2>&1 || continue
-		ipset list "$signal_set" >/dev/null 2>&1 || continue
+		call_set_exists "$client_set" || continue
+		call_set_exists "$signal_set" || continue
 		for signal_port in $(telegram_call_signal_tcp_ports); do
 			iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" \
 				-j SET --add-set "$client_set" src --exist --timeout "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT"
@@ -1196,7 +1222,7 @@ refresh_telegram_call_learning_rules() {
 			-j SET --add-set "$client_set" src --exist --timeout "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT"
 	done
 	for known_set in $(telegram_call_known_route_sets); do
-		ipset list "$known_set" >/dev/null 2>&1 || continue
+		call_set_exists "$known_set" || continue
 		iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
 	done
 
@@ -1209,9 +1235,9 @@ refresh_telegram_call_learning_rules() {
 		target_port="$(telegram_call_target_port "$proto")"
 		tproxy_port="$(telegram_call_tproxy_port "$proto")"
 		[ -n "$base_set" ] && [ -n "$client_set" ] && [ -n "$signal_set" ] && [ -n "$learned_set" ] && [ -n "$target_port" ] || continue
-		ipset list "$base_set" >/dev/null 2>&1 || continue
-		ipset list "$client_set" >/dev/null 2>&1 || continue
-		ipset list "$signal_set" >/dev/null 2>&1 || continue
+		call_set_exists "$base_set" || continue
+		call_set_exists "$client_set" || continue
+		call_set_exists "$signal_set" || continue
 		[ "$mangle_only" = 1 ] || ensure_timeout_ipset "$learned_set" "$BYPASS_TELEGRAM_CALL_ADDRESS_TIMEOUT" 256 || continue
 		iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p udp -m set --match-set "$learned_set" dst \
 			-j SET --add-set "$client_set" src --exist --timeout "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT"
@@ -1237,7 +1263,7 @@ refresh_telegram_call_learning_rules() {
 		fi
 	done
 	for known_set in $(telegram_call_known_route_sets); do
-		ipset list "$known_set" >/dev/null 2>&1 || continue
+		call_set_exists "$known_set" || continue
 		iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
 		[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
 	done
@@ -1246,7 +1272,7 @@ refresh_telegram_call_learning_rules() {
 		target_port="$(telegram_call_target_port "$proto")"
 		tproxy_port="$(telegram_call_tproxy_port "$proto")"
 		[ -n "$learned_set" ] || continue
-		ipset list "$learned_set" >/dev/null 2>&1 || continue
+		call_set_exists "$learned_set" || continue
 		if [ "$telegram_call_tproxy_ready" = "1" ] && [ -n "$tproxy_port" ]; then
 			iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$learned_set" dst \
 				-j TPROXY --on-port "$tproxy_port" --tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK"
@@ -1259,193 +1285,144 @@ refresh_telegram_call_learning_rules() {
 }
 
 
-#if [ -z "$(iptables-save 2>/dev/null | grep "--dport 53 -j DNAT")" ]; then
-#    iptables -w -t nat -I PREROUTING -p udp --dport 53 -j DNAT --to 192.168.1.1
-#    iptables -w -t nat -I PREROUTING -p tcp --dport 53 -j DNAT --to 192.168.1.1
-#fi
+# Only own the exact, unrestricted redirects on our sets. A rule with an
+# interface, source, destination port (including push) or extra match is
+# someone else's rule. Never execute text from a kernel dump.
+protocol_redirect_plan() (
+    # Make even a late read failure invalidate the plan on ash without pipefail.
+    { iptables-save -t nat 2>/dev/null || printf '\n!failed\n'; } |
+    awk -v youtube="$1" -v partial="$2" \
+        -v second="$vless2_key_path" -v hy="$hysteria2_key_path" '
+        function rule(proto,name,port,enabled, key) {
+            managed[name]=1
+            if (!enabled) return
+            key=proto " " name " " port
+            wanted[++n]=key
+            rank[key]=n
+        }
+        function pair(name,port,enabled) {
+            rule("udp",name,port,enabled)
+            rule("tcp",name,port,enabled)
+        }
+        BEGIN {
+            pair("unblockvlesspriority",10812,1)
+            pair("unblockvless2priority",10814,second!="")
+            # Shared Google IPs must follow the YouTube route for video streams.
+            if (youtube=="vless2") rule("tcp","unblockvless2",10814,second!="")
+            rule("tcp","unblockvless",10812,1)
+            if (youtube!="vless2") rule("tcp","unblockvless2",10814,second!="")
+            pair("unblockhy2",10841,hy!="")
+            rule("udp","unblockvless2",10814,second!="")
+            rule("udp","unblockvless",10812,1)
+            pair("unblocktroj",10829,1)
+            pair("unblockvmess",10815,1)
+            pair("unblocksh",1082,1)
+        }
+        !NF || /^#/ { next }
+        /^\*nat$/ { if (opened || done) exit 1; opened=1; next }
+        !opened { exit 1 }
+        /^COMMIT$/ { done=1; opened=0; next }
+        /^:PREROUTING / { if (pre++) exit 1; next }
+        /^:/ { next }
+        $1!="-A" || NF<3 { exit 1 }
+        $2!="PREROUTING" { next }
+        {
+            pos++
+            if ($3!="-p" || $4!~/^(tcp|udp)$/ || $5!="-m" || $6!="set" ||
+                $7!="--match-set" || !($8 in managed) || $9!="dst" ||
+                $10!="-j" || $11!="REDIRECT") next
+            if (NF!=13 || $12!="--to-ports" || $13!~/^[1-9][0-9]*$/ ||
+                $13>65535 || ++m>256) exit 1
+            have[m]=$4 " " $8 " " $13
+            last[have[m]]=m
+            at[m]=pos
+        }
+        END {
+            # After complete loss DNS rules must be installed first, so
+            # that they keep the same relative order as at cold start.
+            if (!done || opened || !pre || (!m && partial=="partial")) exit 1
+            # Keep the longest correctly ordered subsequence. -D by value
+            # deletes the first copy, so only the last duplicate can stay.
+            for (i=1;i<=m;i++) {
+                k=have[i]
+                if (!(k in rank) || last[k]!=i) continue
+                len[i]=1
+                for (j=1;j<i;j++)
+                    if (len[j] && rank[have[j]]<rank[k] && len[j]>=len[i]) {
+                        prev[i]=j
+                        len[i]=len[j]+1
+                    }
+                if (len[i]>len[best]) best=i
+            }
+            for (i=best;i;i=prev[i]) keep[i]=1
+            for (i=1;i<=m;i++) {
+                if (keep[i]) anchor[have[i]]=at[i]-removed
+                else { print "D",0,have[i]; removed++ }
+            }
+            # Anchor insertions to surviving rules, accounting for unrelated
+            # PREROUTING entries. Never delete a rule by position.
+            pos=0
+            for (i=n;i>=1;i--) {
+                if (wanted[i] in anchor) pos=anchor[wanted[i]]
+                before[i]=pos
+            }
+            for (i=1;i<=n;i++) {
+                if (wanted[i] in anchor) pos=anchor[wanted[i]]+added
+                else {
+                    if (before[i]) pos=before[i]+added
+                    else pos++
+                    print "I",pos,wanted[i]
+                    added++
+                }
+            }
+        }
+    '
+)
 
-# перенаправление 53 порта для br0 на определенный IP
-#if [ -z "$(iptables-save 2>/dev/null | grep "udp --dport 53 -j DNAT")" ]; then
-#    iptables -w -t nat -I PREROUTING -i br0 -p udp --dport 53 -j DNAT --to 192.168.1.1
-#    iptables -w -t nat -I PREROUTING -i br0 -p tcp --dport 53 -j DNAT --to 192.168.1.1
-#fi
+reconcile_protocol_redirects() {
+    route_owner=$1
+    plan=$(protocol_redirect_plan "$route_owner" "$2") || return 1
+    [ -n "$plan" ] || return 0
+    while read -r action pos proto name port; do
+        set -- -w -p "$proto" -m set --match-set "$name" dst -j REDIRECT --to-ports "$port"
+        case "$action" in
+            D) iptables -t nat -C PREROUTING "$@" 2>/dev/null &&
+               delete_redirect_rule -t nat -D PREROUTING "$@" || return 1 ;;
+            I) iptables -t nat -I PREROUTING "$pos" "$@" || return 1 ;;
+            *) return 1 ;;
+        esac
+    done <<EOF
+$plan
+EOF
+    remaining=$(protocol_redirect_plan "$route_owner") && [ -z "$remaining" ]
+}
 
 refresh_protocol_redirects() {
-if [ -z "$(iptables-save 2>/dev/null | grep unblocksh)" ]; then
-	ipset create unblocksh hash:net -exist 2>/dev/null
-
-	# Redirect rules are intentionally not bound to an interface, so router clients use the same bypass.
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblocksh dst -j REDIRECT --to-ports 1082
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblocksh dst -j REDIRECT --to-ports 1082
-
-	# если у вас другой конфиг dnsmasq, и вы слушаете только определенный ip, раскоментируйте следующие строки, поставьте свой ip
-	#iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblocksh dst --dport 53 -j DNAT --to 192.168.1.1
-	#iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblocksh dst --dport 53 -j DNAT --to 192.168.1.1
-
-	# если вы хотите что бы обход работал только для определнных интерфейсов, закоментируйте строки выше, и раскоментируйте эти (br0)
-	#iptables -I PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblocksh dst -j REDIRECT --to-ports 1082
-	#iptables -I PREROUTING -w -t nat -i br0 -p udp -m set --match-set unblocksh dst -j REDIRECT --to-ports 1082
-	#iptables -I PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblocksh dst --dport 53 -j DNAT --to 192.168.1.1
-	#iptables -I PREROUTING -w -t nat -i br0 -p udp -m set --match-set unblocksh dst --dport 53 -j DNAT --to 192.168.1.1
-
-	# если вы хотите, что бы у вас были проблемы с entware (stmb, rest api), раскоментируйте эту строку
-	#iptables -A OUTPUT -t nat -p tcp -m set --match-set unblocksh dst -j REDIRECT --to-ports 1082
-fi
-
-
-ipset create unblockvmess hash:net -exist 2>/dev/null
-while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 || break
-done
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10810 || break
-done
-if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815 2>/dev/null; then
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815
-fi
-if ! iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815 2>/dev/null; then
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815
-fi
-
-	#iptables -I PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815
-	#iptables -I PREROUTING -w -t nat -i br0 -p udp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815
-	#iptables -A PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblockvmess dst -j REDIRECT --to-ports 10815 #в целом не имеет смысла
-
-ipset create unblockvless hash:net -exist 2>/dev/null
-ipset create unblockvlessudp hash:net -exist 2>/dev/null
-while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 || break
-done
-while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
-done
-if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; then
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
-fi
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10811 || break
-done
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
-done
-if ! iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; then
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
-fi
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REDIRECT --to-ports 10812 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REDIRECT --to-ports 10812 || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvlessudp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvlessudp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-refresh_transparent_udp_quic_reject 10812 "$BYPASS_UDP_QUIC_BLOCK_VLESS"
-
-
-ipset create unblockvless2 hash:net -exist 2>/dev/null
-ipset create unblockvless2udp hash:net -exist 2>/dev/null
-while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 || break
-done
-while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
-done
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10813 || break
-done
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
-done
-while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REDIRECT --to-ports 10814 2>/dev/null; do
-	delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REDIRECT --to-ports 10814 || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
-	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
-done
-
-if [ -n "$vless2_key_path" ]; then
-	if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; then
-		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
-	fi
-	if ! iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; then
-		iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
-	fi
-	refresh_transparent_udp_quic_reject 10814 "$BYPASS_UDP_QUIC_BLOCK_VLESS2"
-fi
-
-ipset create unblockhy2 hash:net -exist 2>/dev/null
-ipset create unblockhy2udp hash:net -exist 2>/dev/null
-# Older installers read the digit in localporthysteria2 as the target.
-# Only remove matching REDIRECT rules for our Hysteria2 set.
-for stale_port in 2 10840 10841; do
-	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
-		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" || break
-	done
-	while iptables -t nat -C PREROUTING -w -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" 2>/dev/null; do
-		delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports "$stale_port" || break
-	done
-done
-if [ -n "$hysteria2_key_path" ]; then
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports 10841
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports 10841
-	refresh_transparent_udp_quic_reject 10841 "$BYPASS_UDP_QUIC_BLOCK_HYSTERIA2"
-fi
-}
-
-remove_vless_priority_redirect_rules() {
-	for priority_set in unblockvlesspriority unblockvless2priority; do
-		for priority_port in 10812 10814; do
-			while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" 2>/dev/null; do
-				delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" || break
-			done
-			while iptables -t nat -C PREROUTING -w -p udp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" 2>/dev/null; do
-				delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set "$priority_set" dst -j REDIRECT --to-ports "$priority_port" || break
-			done
-		done
-	done
-}
-
-refresh_vless_priority_redirects() {
-	ipset create unblockvlesspriority hash:net -exist 2>/dev/null
-	ipset create unblockvless2priority hash:net -exist 2>/dev/null
-	remove_vless_priority_redirect_rules
-	if [ -n "$vless2_key_path" ]; then
-		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless2priority dst -j REDIRECT --to-ports 10814
-		iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvless2priority dst -j REDIRECT --to-ports 10814
-	fi
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvlesspriority dst -j REDIRECT --to-ports 10812
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockvlesspriority dst -j REDIRECT --to-ports 10812
-}
-
-refresh_vless_tcp_priority() {
-	youtube_route="$(youtube_route_protocol)"
-	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 2>/dev/null; do
-		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812 || break
-	done
-	while iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; do
-		delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 || break
-	done
-	if [ "$youtube_route" = "vless2" ] && [ -n "$vless2_key_path" ]; then
-		# Shared Google IPs must follow the YouTube route for video streams.
-		# Telegram mobile push ports are pinned separately below.
-		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
-		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
-	else
-		if [ -n "$vless2_key_path" ]; then
-			iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
-		fi
-		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812
-	fi
+    for name in unblocksh unblockvmess unblockvless unblockvlessudp unblockvless2 unblockvless2udp \
+                unblockhy2 unblockhy2udp unblocktroj unblockvlesspriority unblockvless2priority; do
+        ipset create "$name" hash:net -exist 2>/dev/null || return 1
+    done
+    reconcile_protocol_redirects "$youtube_route" || return 1
+    for slot in unblockvless unblockvless2; do
+        port=10812
+        [ "$slot" != unblockvless2 ] || port=10814
+        while iptables -t nat -C PREROUTING -w -p udp -m set --match-set "$slot"udp dst --dport 443 -j REDIRECT --to-ports "$port" 2>/dev/null; do
+            delete_redirect_rule -t nat -D PREROUTING -w -p udp -m set --match-set "$slot"udp dst --dport 443 -j REDIRECT --to-ports "$port" || return 1
+        done
+        for name in "$slot" "$slot"udp; do
+            while iptables -C FORWARD -w -p udp -m set --match-set "$name" dst --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; do
+                delete_redirect_rule -D FORWARD -w -p udp -m set --match-set "$name" dst --dport 443 -j REJECT --reject-with icmp-port-unreachable || return 1
+            done
+        done
+    done
+    refresh_transparent_udp_quic_reject 10812 "$BYPASS_UDP_QUIC_BLOCK_VLESS"
+    if [ -n "$vless2_key_path" ]; then
+        refresh_transparent_udp_quic_reject 10814 "$BYPASS_UDP_QUIC_BLOCK_VLESS2"
+    fi
+    if [ -n "$hysteria2_key_path" ]; then
+        refresh_transparent_udp_quic_reject 10841 "$BYPASS_UDP_QUIC_BLOCK_HYSTERIA2"
+    fi
+    return 0
 }
 
 route_file_marker_count() {
@@ -1620,6 +1597,10 @@ done
 # Even a successful shell return must match the entire previous fixed point.
 if [ -n "$repair_target" ]; then
     mangle_only=1
+    repair_sets=$(ipset list -n 2>/dev/null) || repair_sets=""
+    repair_sets="
+$repair_sets
+"
     if refresh_telegram_call_learning_rules && refresh_chrome_remote_desktop_tproxy &&
        [ "$redirect_failed" = 0 ] && repaired_signature=$(redirect_signature) &&
        [ "$repaired_signature" = "$repair_target" ]; then
@@ -1629,14 +1610,21 @@ if [ -n "$repair_target" ]; then
         exit 0
     fi
     mangle_only=0
+    unset repair_sets
     redirect_note retry
+fi
+
+youtube_route="$(youtube_route_protocol)"
+if [ -n "$nat_target" ] && reconcile_protocol_redirects "$youtube_route" partial &&
+   repaired_signature=$(redirect_signature) && [ "$repaired_signature" = "$nat_target" ]; then
+    redirect_now="$last_second" redirect_commit "$repaired_signature"
+    redirect_note repair
+    exit 0
 fi
 
 redirect_note full
 refresh_legacy_and_dns
-refresh_protocol_redirects
-refresh_vless_tcp_priority
-refresh_vless_priority_redirects
+refresh_protocol_redirects || redirect_failed=1
 
 mobile_push_redirect_candidates() (
 	# Only use a complete NAT snapshot as a negative filter. Never execute
@@ -1738,18 +1726,6 @@ remove_vless_tcp_forward_guard() {
 remove_vless_tcp_forward_guard
 
 install_ipv6_fallback_rules
-
-
-if [ -z "$(iptables-save 2>/dev/null | grep unblocktroj)" ]; then
-  ipset create unblocktroj hash:net -exist 2>/dev/null
-	iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 10829
-	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 10829
-
-	#iptables -I PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 10829
-	#iptables -I PREROUTING -w -t nat -i br0 -p udp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 10829
-	#iptables -A PREROUTING -w -t nat -i br0 -p tcp -m set --match-set unblocktroj dst -j REDIRECT --to-ports 10829 #в целом не имеет смысла
-
-fi
 
 refresh_udp_quic_block_rules
 

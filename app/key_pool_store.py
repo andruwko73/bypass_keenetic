@@ -321,7 +321,9 @@ def failover_candidates(
     recent_failure_backoff_seconds=0,
     skip_failed=False,
     now=None,
+    retry_expired=False,
 ):
+    from probe_cache import service_checked_at
     pools = normalize_key_pools(pools)
     current_proto = str(current_proto or '').strip()
     current_key = str(current_key or '').strip()
@@ -349,7 +351,7 @@ def failover_candidates(
             if not isinstance(probe, dict):
                 probe = {}
         try:
-            checked_ts = int(probe.get('ts') or 0)
+            checked_ts = int(service_checked_at(probe, service_field[:2]) or 0)
         except Exception:
             checked_ts = 0
         if service == 'youtube':
@@ -389,7 +391,7 @@ def failover_candidates(
             failure_backoff > 0 and
             checked_ts > 0 and
             now_ts > 0 and
-            now_ts - checked_ts < failure_backoff
+            0 <= now_ts - checked_ts < failure_backoff
         )
         return (score, checked_ts, recently_failed)
 
@@ -405,6 +407,7 @@ def failover_candidates(
         if proto not in priority:
             priority.append(proto)
     candidates = []
+    expired = []
     for proto_rank, proto in enumerate(priority):
         for index, key_value in enumerate(pools.get(proto, []) or []):
             key_value = str(key_value or '').strip()
@@ -418,8 +421,15 @@ def failover_candidates(
             if recently_failed:
                 continue
             if service != 'youtube' and skip_failed and score <= 1:
+                if (retry_expired and proto == current_proto and checked_ts > 0
+                        and now_ts - checked_ts >= max(300, failure_backoff)):
+                    expired.append((proto, key_value, score, checked_ts, proto_rank, index))
                 continue
             candidates.append((proto, key_value, score, checked_ts, proto_rank, index))
+    # Only a confirmed outage can request these live rechecks. The normal
+    # ranking and the worker limit still apply. Never install from cache.
+    if not candidates:
+        candidates = expired
     if service == 'youtube':
         candidates.sort(key=lambda item: (item[4], -item[2], -item[3], item[5]))
     else:

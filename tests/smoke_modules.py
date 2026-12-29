@@ -6149,7 +6149,9 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'apply_vless_priority_domain_ips_if_due()' in s99unblock
     assert 'priority_refresh_due()' in s99unblock
     assert 'dedupe_vless_priority_overlaps()' in s99unblock
-    assert 'remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2udp"' in s99unblock
+    assert 'loser=unblockvlesspriority; winner=unblockvless2' in s99unblock
+    assert 'loser=unblockvless2priority; winner=unblockvless' in s99unblock
+    assert 'remove_runtime_overlap_from_set "$loser" "$winner ${winner}udp"' in s99unblock
     assert 'YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS="${YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS:-7200}"' in s99unblock
     assert 'YOUTUBE_EDGE_PREFETCH_RETRY_SECONDS="${YOUTUBE_EDGE_PREFETCH_RETRY_SECONDS:-180}"' in s99unblock
     assert 'APP_RUNTIME_MODE_FILE="${APP_RUNTIME_MODE_FILE:-/opt/etc/bot_app_mode}"' in s99unblock
@@ -6225,7 +6227,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'apply_vless_priority_domain_ips' in s99unblock
     assert 'route_file_signature()' in s99unblock
     assert 'portable_stream_signature()' in s99unblock
-    assert 'ipset_members_signature()' in s99unblock
+    assert 'priority_delta()' in s99unblock
     assert 'runtime_ipset_save_signature()' in s99unblock
     assert 'runtime_ipset_signature()' in s99unblock
     assert 'runtime_ipsets=$(runtime_ipset_signature)' in s99unblock
@@ -6249,8 +6251,9 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'lock_busy_exit()' in ipset_script
     assert 'remove_runtime_overlap_from_set "unblockvless" "unblockvless2"' in ipset_script
     assert 'remove_runtime_overlap_from_set "unblockvless2" "unblockvless"' in ipset_script
-    assert 'remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2udp"' in ipset_script
-    assert 'remove_runtime_overlap_from_set "unblockvless2priority" "unblockvlessudp"' in ipset_script
+    assert '/bin/sh /opt/etc/init.d/S99unblock priority' in ipset_script
+    assert 'ipset flush "$vless_priority_set"' not in ipset_script
+    assert 'apply_vless_priority_domain_ips_if_due force' in s99unblock
     assert 'VLESS_PRIORITY_DOMAINS="${VLESS_PRIORITY_DOMAINS:-remotedesktop.google.com' in ipset_script
     assert 'accounts.google.com oauth2.googleapis.com www.googleapis.com apis.google.com' in ipset_script
     assert 'clients2.google.com clients3.google.com clients4.google.com clients6.google.com' in ipset_script
@@ -6259,20 +6262,12 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'youtu.be youtube-nocookie.com youtube.googleapis.com' in ipset_script
     assert 'googlevideo.com manifest.googlevideo.com redirector.googlevideo.com c.youtube.com' in ipset_script
     assert 'ytimg.com i.ytimg.com s.ytimg.com ggpht.com yt3.ggpht.com gvt1.com' in ipset_script
-    assert 'domain_in_list "$YOUTUBE_ROUTE_PRIORITY_DOMAINS" "$priority_domain"' in ipset_script
-    assert 'force_youtube_route=1' in ipset_script
-    assert 'youtube_route="$(youtube_route_protocol)"\n\tfor priority_domain in $VLESS_PRIORITY_DOMAINS; do' in ipset_script
     assert 'youtube.com www.youtube.com m.youtube.com youtu.be' in ipset_script
     assert 'rutracker.org feed.rutracker.cc rutracker.wiki static.rutracker.cc' in ipset_script
-    assert 'apply_vless_priority_domain_ips unblockvless unblockvless2 unblockvless6 unblockvless2v6' in ipset_script
     last_swap_idx = ipset_script.index('swap_or_preserve_set unblocktroj6')
-    final_dedupe_call_idx = ipset_script.index('dedupe_vless_final_ipsets', last_swap_idx)
-    priority_call_idx = ipset_script.index(
-        'apply_vless_priority_domain_ips unblockvless unblockvless2 unblockvless6 unblockvless2v6',
-        final_dedupe_call_idx,
-    )
+    priority_call_idx = ipset_script.index('if ! refresh_priority_after_swap;', last_swap_idx)
     post_priority_dedupe_call_idx = ipset_script.index('dedupe_vless_final_ipsets', priority_call_idx)
-    assert last_swap_idx < final_dedupe_call_idx < priority_call_idx < post_priority_dedupe_call_idx
+    assert last_swap_idx < priority_call_idx < post_priority_dedupe_call_idx
     route_log_call_idx = ipset_script.index('log_youtube_route_ipset_counts', post_priority_dedupe_call_idx)
     assert 'IPSET_ROUTE_LOG_FILE="${IPSET_ROUTE_LOG_FILE:-/opt/var/log/bypass-ipset-route.log}"' in ipset_script
     assert 'youtube_route=%s ipset_main=%s ipset_udp=%s ipset_priority=%s' in ipset_script
@@ -6567,11 +6562,10 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'ip6tables -I FORWARD -w -p "$protocol" -m set --match-set "$set_name" dst --dport 443 -j REJECT' in redirect_script
     assert 'iptables -I FORWARD -w -p udp -m set --match-set unblockvless dst --dport 443 -j REJECT' not in redirect_script
     assert 'iptables -I FORWARD -w -p udp -m set --match-set unblockvless2 dst --dport 443 -j REJECT' not in redirect_script
-    assert '-p udp -m set --match-set unblockvless dst -j REDIRECT --to-ports 10812' in redirect_script
-    assert '-p udp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814' in redirect_script
-    assert 'refresh_vless_priority_redirects()' in redirect_script
-    assert '-p tcp -m set --match-set unblockvlesspriority dst -j REDIRECT --to-ports 10812' in redirect_script
-    assert '-p tcp -m set --match-set unblockvless2priority dst -j REDIRECT --to-ports 10814' in redirect_script
+    assert 'rule("udp","unblockvless",10812,1)' in redirect_script
+    assert 'rule("udp","unblockvless2",10814,second!="")' in redirect_script
+    assert 'pair("unblockvlesspriority",10812,1)' in redirect_script
+    assert 'pair("unblockvless2priority",10814,second!="")' in redirect_script
     assert 'resolved to zero entries, preserving' in ipset_script
     assert '*/15 * * * * root /opt/etc/init.d/S99unblock tick >/dev/null 2>&1' in crontab
 
@@ -6726,37 +6720,23 @@ assert_equal 4 "$(call_count)" legacy_recovery_call_count
 
 def test_vless_tcp_redirect_keeps_mobile_push_connections_reliable():
     redirect_script = (APP_ROOT / '100-redirect.sh').read_text(encoding='utf-8')
-    assert 'refresh_vless_tcp_priority()' in redirect_script
+    assert 'protocol_redirect_plan()' in redirect_script
     assert 'telegram_route_protocol()' in redirect_script
     assert 'refresh_mobile_push_priority()' in redirect_script
     assert 'remove_vless_tcp_forward_guard()' in redirect_script
-    assert 'refresh_vless_priority_redirects()' in redirect_script
+    assert 'reconcile_protocol_redirects()' in redirect_script
     assert 'iptables -I FORWARD -w -p tcp -m set --match-set "$guard_set" dst -j REJECT --reject-with tcp-reset' not in redirect_script
     assert 'Shared Google IPs must follow the YouTube route for video streams.' in redirect_script
     assert 'BYPASS_MOBILE_PUSH_CONNTRACK_MIN_TIMEOUT="${BYPASS_MOBILE_PUSH_CONNTRACK_MIN_TIMEOUT:-3600}"' in redirect_script
     assert 'ensure_mobile_push_conntrack_timeout()' in redirect_script
     assert 'nf_conntrack_tcp_timeout_established' in redirect_script
     assert '[ "$current_timeout" -ge "$desired_timeout" ]' in redirect_script
-    vless2_insert = (
-        'iptables -I PREROUTING -w -t nat -p tcp -m set --match-set '
-        'unblockvless2 dst -j REDIRECT --to-ports 10814'
-    )
-    vless1_insert = (
-        'iptables -I PREROUTING -w -t nat -p tcp -m set --match-set '
-        'unblockvless dst -j REDIRECT --to-ports 10812'
-    )
-    priority_block = redirect_script.split('refresh_vless_tcp_priority() {', 1)[1].split('\n}', 1)[0]
-    # iptables -I inserts each rule at the top, so the command emitted last has
-    # effective priority in the final chain.
-    assert priority_block.index(vless1_insert) < priority_block.index(vless2_insert)
-    priority_redirect_block = redirect_script.split('refresh_vless_priority_redirects() {', 1)[1].split('\n}', 1)[0]
-    assert 'ipset create unblockvlesspriority hash:net -exist' in priority_redirect_block
-    assert 'ipset create unblockvless2priority hash:net -exist' in priority_redirect_block
-    assert 'unblockvlesspriority dst -j REDIRECT --to-ports 10812' in priority_redirect_block
-    assert 'unblockvless2priority dst -j REDIRECT --to-ports 10814' in priority_redirect_block
-    tcp_priority_call = redirect_script.index('\nrefresh_vless_tcp_priority\n')
-    service_priority_call = redirect_script.index('\nrefresh_vless_priority_redirects\n')
-    assert tcp_priority_call < service_priority_call
+    plan = redirect_script.split('protocol_redirect_plan() (', 1)[1].split('\n)', 1)[0]
+    assert plan.index('pair("unblockvlesspriority"') < plan.index('rule("tcp","unblockvless",')
+    assert plan.index('if (youtube=="vless2")') < plan.index('rule("tcp","unblockvless",')
+    assert plan.index('if (youtube!="vless2")') > plan.index('rule("tcp","unblockvless",')
+    assert 'unblockvlesspriority unblockvless2priority' in redirect_script
+    assert redirect_script.index('\nrefresh_protocol_redirects ||') < redirect_script.index('\nrefresh_mobile_push_priority\n')
     assert 'UNBLOCK_DIR="${UNBLOCK_DIR:-/opt/etc/unblock}"' in redirect_script
     assert 'route_file_marker_count()' in redirect_script
     assert '"shadowsocks:$UNBLOCK_DIR/shadowsocks.txt"' in redirect_script

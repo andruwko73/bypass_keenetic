@@ -247,7 +247,7 @@ def test_fresh_route_success_precedes_unknown_and_stale_success():
     check = {'id': 'chatgpt_services', 'url': 'https://chat.example.invalid'}
     contract = policy.build_contracts([check], {'vless2': ['chat.example.invalid']},
                                       youtube_proto='vless2')['vless2']
-    good = dict(yt_ok=True, ts=9000, custom={'chatgpt_services': True},
+    good = dict(yt_ok=True, yt_checked_ts=9000, ts=9000, custom={'chatgpt_services': True},
                 custom_times={'chatgpt_services': 9000},
                 custom_signatures={'chatgpt_services': policy.check_signature(contract['custom'][0])})
     assert policy.candidate_priority(good, contract, 9010) == 0
@@ -313,3 +313,73 @@ def test_recovery_status_does_not_probe_or_expose_internal_data():
     assert 'горячая' in text and 'VLESS 2' in text and 'повтор' in text and 'private' not in text
     backend.hot_enabled = False
     assert 'с перезапуском' in describe()
+
+
+@pytest.mark.parametrize('service,field,other', [('telegram', 'tg', 'yt'), ('youtube', 'yt', 'tg')])
+@pytest.mark.parametrize('ok', [True, False])
+def test_ranking_uses_only_checked_service(service, field, other, ok):
+    import probe_cache
+    cache = {}
+    def update(stamp, **kw):
+        assert probe_cache.update_key_probe_cache_entry(
+            cache, 'vless', 'fixture', key_id='sample', now=stamp,
+            allow_recent_success_downgrade=True, **kw)
+    contract = {service: True}
+    update(1000, **{field + '_ok': ok})
+    update(4599, **{other + '_ok': True})
+    assert policy.candidate_priority(cache['sample'], contract, 4599) == (0 if ok else 2)
+    assert policy.candidate_priority(cache['sample'], contract, 4600) == 1
+    update(6000, custom={'example': True})
+    assert policy.candidate_priority(cache['sample'], contract, 6000) == 1
+    assert policy.candidate_priority(cache['sample'], contract, 999) == 1
+    old = {field + '_ok': ok, 'ts': 999}
+    assert policy.candidate_priority(old, contract, 1000) == (0 if ok else 2)
+    old[other + '_checked_ts'] = 999
+    assert policy.candidate_priority(old, contract, 1000) == 1
+    old[field + '_ts'] = 998
+    assert policy.candidate_priority(old, contract, 1000) == (0 if ok else 2)
+
+
+def test_expired_telegram_reserve_is_only_for_live_emergency_recheck():
+    keys = ['current', 'reserve', 'other-active', 'failed']
+    def get(now, emergency=True):
+        return key_pool_store.failover_candidates(
+            {'vless': keys}, 'vless', 'current', protocols=('vless',), hash_key=str,
+            key_probe_cache={'reserve': {'tg_ok': False, 'tg_checked_ts': 100, 'ts': 999},
+                             'failed': {'tg_ok': False, 'tg_checked_ts': 998, 'ts': 998}},
+            now=now, recent_failure_backoff_seconds=900, skip_failed=True,
+            retry_expired=emergency, exclude_keys={'other-active'})
+    assert not get(999)
+    assert not get(1000, False)
+    assert get(1000) == [('vless', 'reserve')]
+    keys.append('unverified')
+    assert get(1000) == [('vless', 'unverified')]
+
+
+def test_ranked_batches_rotate_and_reuse_active_snapshot():
+    calls = []
+    selections = []
+    active = {name: 'current-' + name for name in PROTOCOLS}
+    env = dict(time=SimpleNamespace(time=lambda: 4600), _hash_key=str,
+               _current_failover_service_contracts=lambda: {'vless': {'revision': 'test', 'telegram': True}},
+               _failover_service_contracts={}, _failover_candidate_cursor={},
+               _load_current_keys=lambda: calls.append(1) or active,
+               _load_key_probe_cache=lambda: {}, POOL_FAILOVER_PROCESS_WORKER_ENABLED=False,
+               _find_pool_failover_candidate_inline=lambda batch, **kw: selections.append(batch))
+    select = bot_function('_find_pool_failover_candidate', env)
+    candidates = [('vless', str(x)) for x in range(13)]
+    select(candidates)
+    select(candidates)
+    assert len(calls) == 2
+    assert all(len(batch) == policy.MAX_CANDIDATES for batch in selections)
+    assert set().union(*map(set, selections)) == set(candidates)
+    snapshots = []
+    env.update(_logical_proxy_config=lambda s: snapshots.append(dict(s)) or s,
+               _route_recovery_gate=policy.RouteRecoveryGate(),
+               proxy_live_backend=SimpleNamespace(apply_requirement=lambda *a, **kw: object()))
+    hot = bot_function('_automatic_hot_candidates', env)
+    assert hot(candidates[:8], allow_restart=False) == candidates[:8]
+    assert len(calls) == 3
+    assert snapshots[0] == active
+    for snap, (_, key) in zip(snapshots[1:], candidates):
+        assert snap == dict(active, vless=key)

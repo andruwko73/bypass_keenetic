@@ -93,7 +93,9 @@ def test_cache_no_write_and_invalidation_by_content(environment, monkeypatch):
     stamp = output.stat().st_mtime_ns
     real_render = dns.render
     monkeypatch.setattr(dns, 'render', lambda **_: pytest.fail('render on cache hit'))
-    assert dns.generate(environment)['cached']
+    with monkeypatch.context() as guard:
+        guard.setattr(dns, 'atomic_write', lambda *a: pytest.fail('write on cache hit'))
+        assert dns.generate(environment)['cached']
     assert output.stat().st_mtime_ns == stamp
     monkeypatch.setattr(dns, 'render', real_render)
     source = Path(environment['UNBLOCK_DIR']) / 'vless.txt'
@@ -199,6 +201,23 @@ def test_a_b_a_and_cache_loss_reapply(environment, monkeypatch):
     assert (root / 'out').read_bytes() == a
     (root / 'cache.json').unlink()
     assert dns.generate(environment, refresh=True)['restarted']
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows byte-range locking')
+def test_empty_lock_contention_waits_before_first_write(tmp_path):
+    import msvcrt
+    path = tmp_path / 'empty.lock'
+    with path.open('a+b') as owner:
+        msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            with pytest.raises(TimeoutError):
+                with dns.generation_lock(path, timeout=0):
+                    pytest.fail('entered while lock was held')
+        finally:
+            owner.seek(0)
+            msvcrt.locking(owner.fileno(), msvcrt.LK_UNLCK, 1)
+    with dns.generation_lock(path, timeout=0):
+        assert path.stat().st_size == 0
 
 
 def test_concurrent_processes_share_generation_lock(environment):

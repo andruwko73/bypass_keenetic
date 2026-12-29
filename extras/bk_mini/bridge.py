@@ -607,7 +607,7 @@ class Bridge:
         ]
 
     def pool(self, proto, info):
-        from probe_cache import probe_diagnostics
+        from probe_cache import probe_diagnostics, service_checked_at
         b = self.b
         active = b._load_current_keys()
         pools = b._key_pools_read_snapshot(active)
@@ -625,8 +625,13 @@ class Bridge:
         ]
         checks = web.protocol_custom_checks(b._load_custom_checks(), states, proto)
         visible = set(core).union(partial)
-        rows = []
-        for i, value in enumerate(values, 1):
+        offset = int(info.get("offset", 0))
+        require(0 <= offset <= 100000)
+        batch = info.get("batch") == "1"
+        limit = 128 if batch else 25
+
+        def make_row(i):
+            value = values[i - 1]
             r = cache.get(b._hash_key(value)) or {}
 
             def state(field):
@@ -634,20 +639,18 @@ class Bridge:
                     web.web_probe_state(r, field), ("ok", "warn", "fail"), "unknown"
                 )
 
-            rows.append(
-                dict(
-                    id=self.digest(proto, value),
-                    index=i,
-                    name=key_name(b, value),
-                    tg_ts=number(r.get("tg_checked_ts") or r.get("ts")),
-                    active=active.get(proto) == value,
-                    tg=state("tg_ok"),
-                    yt=state("yt_ok"),
-                    score=number(web.web_probe_quality_score(r)),
-                    ms=number(r.get("tg_latency_ms")),
-                    mb=number(r.get("yt_throughput_mbps")),
-                    ts=number(r.get("ts")),
-                )
+            return dict(
+                id=self.digest(proto, value),
+                index=i,
+                name=key_name(b, value),
+                tg_ts=number(service_checked_at(r, "tg")),
+                active=active.get(proto) == value,
+                tg=state("tg_ok"),
+                yt=state("yt_ok"),
+                score=number(web.web_probe_quality_score(r)),
+                ms=number(r.get("tg_latency_ms")),
+                mb=number(r.get("yt_throughput_mbps")),
+                ts=number(r.get("ts")),
             )
 
         def extras(probe):
@@ -700,27 +703,34 @@ class Bridge:
                 return ("ok", "warn", "fail", "unknown").index(row[sort])
             return -(row.get(sort) or 0) if sort in ("score", "ts") else row["index"]
 
-        filtered = [r for r in rows if not r["active"] and matches(r)]
-        filtered.sort(key=rank)
-        offset = int(info.get("offset", 0))
-        require(0 <= offset <= 100000)
-        batch = info.get("batch") == "1"
-        limit = 128 if batch else 25
+        # The normal pool walk needs all indices for consistency, but only
+        # one page of labels, probe states and opaque row identifiers.
+        current = active.get(proto)
+        indices = [i for i, value in enumerate(values, 1) if value != current]
+        active_row = next((make_row(i) for i, v in enumerate(values, 1) if v == current), None)
+        if (not term and status not in ("ok", "fail", "unknown")
+                and info.get("sort") in (None, "", "original")):
+            page = map(make_row, indices[offset:offset + limit])
+        else:
+            filtered = [r for r in map(make_row, indices) if matches(r)]
+            filtered.sort(key=rank)
+            indices = [r["index"] for r in filtered]
+            page = filtered[offset:offset + limit]
         result = dict(
             assigned_count=(b._manual_route_count(proto, core, checks) if hasattr(b, "_manual_route_count") else 0),
             core=core,
             partial=partial,
             checks=self.check_labels(checks),
-            current=details(next((r for r in rows if r["active"]), None)),
+            current=details(active_row),
             rows=[],
-            count=len(filtered),
+            count=len(indices),
             counts=[len(pools.get(p, [])) for p in PROTOS],
             revision=revision,
         )
         if batch:
             # Do not join pages with different ordering or different check columns.
             result["sequence"] = self.digest(
-                "pool-order", revision, [r["index"] for r in filtered],
+                "pool-order", revision, indices,
                 core, partial, result["checks"],
             )
         # Count UTF-8 bytes as rows are added. Avoid repeatedly encoding the
@@ -729,7 +739,7 @@ class Bridge:
             return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode())
 
         remaining = 65536 - size(result)
-        for candidate in filtered[offset : offset + limit]:
+        for candidate in page:
             item = details(candidate)
             remaining -= size(item) + bool(result["rows"])
             if remaining < 0:

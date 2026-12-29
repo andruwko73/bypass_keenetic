@@ -440,33 +440,6 @@ PY
     printf '%s\n' "$route_protocol"
 }
 
-write_ipset_members() {
-    set_name="$1"
-    target_file="$2"
-    ipset list "$set_name" 2>/dev/null | awk '
-        $0 == "Members:" { members = 1; next }
-        members && NF { print $1 }
-    ' | sort -u > "$target_file"
-}
-
-dedupe_ipset_pair() {
-    loser_set="$1"
-    winner_set="$2"
-    tmp_base="/tmp/bypass-runtime-dedupe.$$.$loser_set.$winner_set"
-    loser_file="${tmp_base}.loser"
-    winner_file="${tmp_base}.winner"
-    overlap_file="${tmp_base}.overlap"
-
-    write_ipset_members "$loser_set" "$loser_file"
-    write_ipset_members "$winner_set" "$winner_file"
-    awk 'NR==FNR { winner[$0] = 1; next } ($0 in winner) { print }' "$winner_file" "$loser_file" > "$overlap_file"
-    while IFS= read -r entry; do
-        [ -n "$entry" ] || continue
-        ipset del "$loser_set" "$entry" >/dev/null 2>&1 || true
-    done < "$overlap_file"
-    rm -f "$loser_file" "$winner_file" "$overlap_file"
-}
-
 domain_in_list() {
     list_values="$1"
     target_domain="$2"
@@ -480,7 +453,7 @@ domain_in_list() {
 # never interpreted as shell or as ipset commands.
 priority_delta() {
     ipset save > "$work/sets" 2>/dev/null || return 1
-    awk -v local_re="$LOCAL_RE" -v incomplete="$incomplete" -v ipv6="$ipv6" '
+    awk -v local_re="$LOCAL_RE" -v ipv6="$ipv6" -v batch="$priority_batch" '
         function address(s, v6, oct,i) {
             if (v6) return (s ~ /^[0-9A-Fa-f:]+$/ && index(s,":") && length(s)<=39)
             if (split(s,oct,".")!=4) return 0
@@ -499,27 +472,71 @@ priority_delta() {
             } else bad=1
             next
         }
+        FILENAME==ARGV[2] && NF {
+            key=$1 SUBSEP $2
+            if (NF<3 || $NF!=("#" (NF-3)) || key in length_by_key) {bad=1;next}
+            length_by_key[key]=NF-3
+            for (j=3;j<NF;j++) answer[key SUBSEP (j-2)]=$j
+            next
+        }
+        # dig +short cannot distinguish NODATA from SERVFAIL. Require one
+        # complete response per query before removing any prior ownership.
+        function complete() {
+            return batch!="" || !name || (header==1 && totals==1 && rows==expected &&
+                (status=="NOERROR," || (status=="NXDOMAIN," && !rows)))
+        }
         $1=="@" {
+            if (!complete()) bad=1
+            header=totals=rows=expected=0
+            status=""
             if ($2 !~ /^unblockvless2?$/ || $3 !~ /^(A|AAAA)$/) {bad=1;next}
             name=$2
             v6=($3=="AAAA")
             winner=name (v6 ? (name=="unblockvless" ? "6" : "v6") : "")
             loser=(name=="unblockvless" ? "unblockvless2" : "unblockvless")
             other=loser (v6 ? (loser=="unblockvless" ? "6" : "v6") : "")
+            if (batch!="") {
+                key=$4 SUBSEP $3
+                if (!(key in length_by_key)) bad=1
+                for (j=1;j<=length_by_key[key];j++) place(answer[key SUBSEP j])
+            }
             next
         }
-        NF==1 && name!="" && address($1,v6) && $1 !~ local_re {
+        $1==";;" && $2=="->>HEADER<<-" {
+            header++
+            for (i=3;i<NF;i++) if ($i=="status:") status=$(i+1)
+            next
+        }
+        $1==";;" && $2=="flags:" {
+            if ($0 ~ /[ ;]tc[ ;]/) bad=1
+            for (i=3;i<NF;i++) if ($i=="ANSWER:" && $(i+1) ~ /^[0-9]+,?$/) {
+                totals++
+                expected=$(i+1)+0
+            }
+            next
+        }
+        /^;/ || !NF { next }
+        {
+            rows++
+            if (!name || NF!=5 || $3!="IN") {bad=1;next}
+            if ($4=="CNAME") next
+            if ($4!=(v6 ? "AAAA" : "A")) {bad=1;next}
+            place($5)
+        }
+        function place(ip) {
+            if (!address(ip,v6)) {bad=1;return}
+            if (ip ~ local_re) return
             if (!seen[winner] || !seen[other]) bad=1
             # The last assignment wins, as in the sequential installer.
-            assign(winner,$1,1)
-            assign(other,$1,0)
-            assign(name "priority" (v6 ? "6" : ""),$1,1)
-            assign(loser "priority" (v6 ? "6" : ""),$1,0)
+            assign(winner,ip,1)
+            assign(other,ip,0)
+            assign(name "priority" (v6 ? "6" : ""),ip,1)
+            assign(loser "priority" (v6 ? "6" : ""),ip,0)
             count++
         }
         END {
-            if (bad || !seen["unblockvless"] || !seen["unblockvless2"]) exit 1
-            if (!incomplete && (count || !name)) {
+            if (bad || !complete() || !seen["unblockvless"] || !seen["unblockvless2"]) exit 1
+            if (count || !name) {
                 for (k in have) {
                     split(k,a,SUBSEP)
                     if (a[1] !~ /^unblockvless2?priority6?$/ || (k in want)) continue
@@ -539,7 +556,7 @@ priority_delta() {
                 print "del",a[1],a[2]
             }
         }
-    ' "$work/sets" "$work/answers" > "$work/delta"
+    ' "$work/sets" "${priority_batch:-/dev/null}" "$work/answers" > "$work/delta"
 }
 
 apply_vless_priority_domain_ips() (
@@ -548,7 +565,7 @@ apply_vless_priority_domain_ips() (
     mkdir "$work" || exit 1
     trap 'rm -f "$work/answers" "$work/sets" "$work/delta" "$work/owners"; rmdir "$work"' EXIT
     initial=$(priority_refresh_signature) || exit 1
-    [ -n "$initial" ] || exit 1
+    [ -n "$initial" ] && [ "${priority_expected:-$initial}" = "$initial" ] || exit 1
     for set_name in unblockvlesspriority unblockvless2priority; do
         ipset create "$set_name" hash:net -exist 2>/dev/null || exit 1
     done
@@ -572,7 +589,6 @@ apply_vless_priority_domain_ips() (
         for (v in second) if (!(v in first)) print "vless2:" v
     }' "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" > "$work/owners" || exit 1
     owners=" $(cat "$work/owners" | tr '\n' ' ') "
-    incomplete=0
     : > "$work/answers" || exit 1
     domains=" "
     youtube_route="$(youtube_route_protocol)"
@@ -602,54 +618,88 @@ apply_vless_priority_domain_ips() (
         [ -n "$owner" ] || continue
         for family in A AAAA; do
             [ "$family" = A ] || [ "$ipv6" = 1 ] || continue
-            printf '@ unblock%s %s\n' "$owner" "$family" >> "$work/answers" || exit 1
-            dig +time=2 +tries=1 +short "$family" "$priority_domain" @"$DNS_HOST" -p "$DNS_PORT" \
-                >> "$work/answers" 2>/dev/null || incomplete=1
+            printf '@ unblock%s %s %s\n' "$owner" "$family" "$priority_domain" >> "$work/answers" || exit 1
+            [ -z "$priority_batch" ] || continue
+            dig +time=2 +tries=1 +noall "$family" "$priority_domain" @"$DNS_HOST" -p "$DNS_PORT" +comments +answer \
+                >> "$work/answers" 2>/dev/null || exit 1
         done
     done
     [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
     priority_delta || exit 1
     [ "$initial" = "$(priority_refresh_signature)" ] || exit 1
     if [ -s "$work/delta" ]; then
+        [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
         ipset restore -exist < "$work/delta" >/dev/null 2>&1 || exit 1
         priority_delta && [ ! -s "$work/delta" ] || exit 1
     fi
     [ "$initial" = "$(priority_refresh_signature)" ]
 )
 
+# Use the dump only to exclude impossible overlaps. Let the kernel handle
+# CIDRs, nomatch, and final ownership immediately before each removal.
 remove_runtime_overlap_from_set() {
-    loser_set="$1"
-    winner_set="$2"
-    [ -n "$loser_set" ] && [ -n "$winner_set" ] || return 0
-    ipset list "$loser_set" >/dev/null 2>&1 || return 0
-    ipset list "$winner_set" >/dev/null 2>&1 || return 0
-    ipset list "$loser_set" 2>/dev/null | awk '
-        /^Members:/ { members=1; next }
-        members && NF { print $1 }
-    ' | while IFS= read -r member; do
-        [ -n "$member" ] || continue
-        if ipset test "$winner_set" "$member" >/dev/null 2>&1; then
-            ipset del "$loser_set" "$member" >/dev/null 2>&1 || true
-        fi
-    done
+    awk -v loser="$1" -v winners="$2" '
+        function v4(ip, oct) {
+            if (split(ip,oct,".")!=4) return -1
+            return ((oct[1]*256+oct[2])*256+oct[3])*256+oct[4]
+        }
+        function possible(name,ip, x,bits) {
+            if (complex[name] || ((name SUBSEP ip) in present) || index(ip,"/")) return 1
+            if (!(name in ranges)) return 0
+            x=v4(ip)
+            if (x<0) return 1
+            for (bits in step)
+                if ((name SUBSEP bits SUBSEP int(x/step[bits])) in network) return 1
+            return 0
+        }
+        BEGIN { n=split(winners, a, " "); for (i=1;i<=n;i++) win[a[i]]=1 }
+        $1=="create" && NF>=3 { if (seen[$2]++) exit 1; next }
+        $1!="add" || NF<3 || !seen[$2] { exit 1 }
+        $2==loser { hosts[$3]=1 }
+        $2 in win {
+            if (!index($3,"/")) present[$2 SUBSEP $3]=1
+            else if (split($3,c,"/")==2 && c[2] ~ /^[0-9]+$/ && c[2]<=32 && (x=v4(c[1]))>=0) {
+                ranges[$2]=1
+                step[c[2]]=2^(32-c[2])
+                network[$2 SUBSEP c[2] SUBSEP int(x/step[c[2]])]=1
+            } else complex[$2]=1
+        }
+        END {
+            if (!seen[loser] || !seen[a[1]]) exit 1
+            for (ip in hosts) for (i=1;i<=n;i++)
+                if (possible(a[i],ip))
+                    print loser,a[i],ip
+        }
+    ' "$scan" >> "$pairs"
 }
 
-dedupe_vless_priority_overlaps() {
+dedupe_vless_priority_overlaps() (
     case "$(youtube_route_protocol)" in
-        vless2)
-            remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2"
-            remove_runtime_overlap_from_set "unblockvlesspriority" "unblockvless2udp"
-            remove_runtime_overlap_from_set "unblockvlesspriority6" "unblockvless2v6"
-            ;;
-        vless)
-            remove_runtime_overlap_from_set "unblockvless2priority" "unblockvless"
-            remove_runtime_overlap_from_set "unblockvless2priority" "unblockvlessudp"
-            remove_runtime_overlap_from_set "unblockvless2priority6" "unblockvless6"
-            ;;
-        *)
-            ;;
+        vless2) loser=unblockvlesspriority; winner=unblockvless2; v6=unblockvless2v6 ;;
+        vless) loser=unblockvless2priority; winner=unblockvless; v6=unblockvless6 ;;
+        *) exit 0 ;;
     esac
-}
+    umask 077
+    scan="$RUNTIME_DEDUPE_LOCK_DIR/priority.save"
+    pairs="$RUNTIME_DEDUPE_LOCK_DIR/priority.pairs"
+    trap 'rm -f "$scan" "$pairs"' EXIT
+    ipset save > "$scan" 2>/dev/null || exit 1
+    : > "$pairs" || exit 1
+    remove_runtime_overlap_from_set "$loser" "$winner ${winner}udp" || exit 1
+    if grep -q "^create $v6 " "$scan"; then
+        remove_runtime_overlap_from_set "$loser"6 "$v6" || exit 1
+    fi
+    [ -s "$pairs" ] || exit 0
+    [ "$priority_expected" = "$(priority_refresh_signature)" ] || exit 1
+    while read -r name target member; do
+        [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
+        if ipset test "$target" "$member" >/dev/null 2>&1; then
+            ipset del "$name" "$member" -exist >/dev/null 2>&1 || exit 1
+        else
+            [ "$?" = 1 ] || exit 1
+        fi
+    done < "$pairs"
+)
 
 route_file_signature() {
     route_file="$1"
@@ -721,14 +771,6 @@ EOF
     for path in "$@"; do
         printf ';%s' "$(route_file_signature "$path")"
     done
-}
-
-ipset_members_signature() {
-    set_name="$1"
-    ipset list "$set_name" 2>/dev/null | awk '
-        $0 == "Members:" { members = 1; next }
-        members && NF { print $1 }
-    ' | sort -u | portable_stream_signature
 }
 
 runtime_ipset_save_signature() (
@@ -846,8 +888,7 @@ runtime_ipset_signature() {
     fi
     # Only the lock owner may use this bounded, private tmpfs scratch file.
     # Keep every definition, every routing member and their original order.
-    # Exclude bypass_* members only when no configured set can use them. Custom
-    # names and shells without pipeline status use the original raw stream.
+    # Include all configured names (including aliases), never unrelated members.
     # The cache never acknowledges a worker run or changes the forced deadline.
     scan="$RUNTIME_DEDUPE_LOCK_DIR/scan"
     cache="$RUNTIME_DEDUPE_STATE_FILE.input"
@@ -857,7 +898,7 @@ runtime_ipset_signature() {
         return
     fi
     raw=$(sha256sum "$scan") || { rm -f "$scan"; return 1; }
-    prefix="v6:${BYPASS_RUNTIME_DEDUPE_FAST:-1}:$ROUTE_IPSET_SIGNATURE_SETS"
+    prefix="v7:${BYPASS_RUNTIME_DEDUPE_FAST:-1}:$ROUTE_IPSET_SIGNATURE_SETS"
     raw="${raw%% *}"
     [ "${#raw}" = 64 ] || return 1
     if [ -r "$cache" ] && {
@@ -871,16 +912,15 @@ runtime_ipset_signature() {
     else
         subset=-
     fi
-    filtered=-
-    case " $ROUTE_IPSET_SIGNATURE_SETS " in
-        *bypass_*) : ;;
-        *)
-            filtered=$(
-                set -o pipefail 2>/dev/null || exit 1
-                LC_ALL=C grep -v '^add bypass_' "$scan" | sha256sum
-            ) || filtered=-
-            filtered="${filtered%% *}" ;;
-    esac
+    filtered=$(
+        set -o pipefail 2>/dev/null || exit 1
+        awk -v sets="$ROUTE_IPSET_SIGNATURE_SETS" '
+            BEGIN {n=split(sets,a," ");for (i=1;i<=n;i++) wanted[a[i]]=1}
+            NF && (NF<3 || ($1!="create" && $1!="add")) {exit 1}
+            $1!="add" || ($2 in wanted)
+        ' "$scan" | sha256sum
+    ) || filtered=-
+    filtered="${filtered%% *}"
     if [ "${#filtered}" = 64 ] && [ "$filtered" = "$subset" ]; then
         rm -f "$scan"
         printf '%s\n' "$saved"
@@ -906,14 +946,20 @@ route_content_signature() {
 }
 
 priority_refresh_signature() {
-    signature="domains=$VLESS_PRIORITY_DOMAINS;contents=$(route_content_signature "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt")"
-    signature="$signature$(route_files_signature "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt")"
-    printf '%s\n' "$signature"
+    set -- "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt"
+    for path in "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" "$UNBLOCK_DIR/trojan.txt" \
+                "$UNBLOCK_DIR/hysteria2.txt" "$YOUTUBE_ROUTE_OWNER_STATE_FILE"; do
+        [ ! -f "$path" ] || set -- "$@" "$path"
+    done
+    contents=$(route_content_signature "$@") || return 1
+    [ -n "$contents" ] || return 1
+    printf 'domains=%s;youtube=%s;contents=%s\n' "$VLESS_PRIORITY_DOMAINS" "$YOUTUBE_ROUTE_PRIORITY_DOMAINS" "$contents"
 }
 
 priority_refresh_due() {
     now="$(date +%s 2>/dev/null || echo 0)"
-    signature="$(priority_refresh_signature)"
+    priority_expected="$(priority_refresh_signature)" || { priority_expected=""; return 0; }
+    signature="$priority_expected"
     last_signature=""
     last_run_at=0
     if [ -r "$PRIORITY_REFRESH_STATE_FILE" ]; then
@@ -927,17 +973,16 @@ priority_refresh_due() {
     case "$now:$last_run_at:$PRIORITY_REFRESH_INTERVAL_SECONDS" in
         *[!0-9:]*|0:*|*:0) return 0 ;;
     esac
+    [ "$now" -ge "$last_run_at" ] 2>/dev/null || return 0
     [ $((now - last_run_at)) -ge "$PRIORITY_REFRESH_INTERVAL_SECONDS" ] 2>/dev/null
 }
 
 mark_priority_refresh_done() {
     now="$(date +%s 2>/dev/null || echo 0)"
-    signature="$(priority_refresh_signature)"
-    mkdir -p "$(dirname "$PRIORITY_REFRESH_STATE_FILE")" 2>/dev/null || true
-    {
-        printf '%s\n' "$signature"
-        printf '%s\n' "$now"
-    } > "$PRIORITY_REFRESH_STATE_FILE" 2>/dev/null || true
+    signature="$(priority_refresh_signature)" || return 1
+    [ -n "$signature" ] && [ "$signature" = "$priority_expected" ] || return 1
+    (umask 077; printf '%s\n%s\n' "$signature" "$now" > "$PRIORITY_REFRESH_STATE_FILE.$$") &&
+        mv -f "$PRIORITY_REFRESH_STATE_FILE.$$" "$PRIORITY_REFRESH_STATE_FILE" || return 1
 }
 
 runtime_dedupe_signature() {
@@ -986,14 +1031,21 @@ mark_runtime_dedupe_done() {
 }
 
 apply_vless_priority_domain_ips_if_due() {
-    priority_refresh_due || return 0
+    if [ "$1" = force ]; then
+        # An old timestamp cannot acknowledge a new generation of base sets.
+        rm -f "$PRIORITY_REFRESH_STATE_FILE" || return 1
+        priority_expected=$(priority_refresh_signature) || return 1
+    else
+        priority_refresh_due || return 0
+    fi
+    [ -n "$priority_expected" ] || return 1
     # Command substitutions cannot retain assignments in the parent shell.
     # Resolve once for this due pass, never cache across scheduler cycles.
     YOUTUBE_ROUTE_PROTOCOL_CACHE="$(youtube_route_protocol)"
     YOUTUBE_ROUTE_PROTOCOL_CACHE_READY=1
     refresh_ok=0
-    if apply_vless_priority_domain_ips; then
-        dedupe_vless_priority_overlaps
+    if apply_vless_priority_domain_ips &&
+       { [ "$RUNTIME_IPSET_DEDUPE_ENABLED" = 0 ] || dedupe_vless_priority_overlaps; }; then
         refresh_ok=1
     fi
     YOUTUBE_ROUTE_PROTOCOL_CACHE=""
@@ -1175,6 +1227,14 @@ stop_scheduler() {
 }
 
 case "$1" in
+    priority)
+        # Child of the full ipset refresh. No scheduler start or recursion.
+        acquire_runtime_dedupe_lock || exit 1
+        trap cleanup_runtime_dedupe_lock EXIT
+        trap 'exit 1' INT TERM
+        priority_batch="$2"
+        apply_vless_priority_domain_ips_if_due force || exit 1
+        ;;
     scheduler)
         run_scheduler_loop
         ;;
@@ -1206,7 +1266,7 @@ case "$1" in
         fi
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|refresh|tick|status}"
+        echo "Usage: $0 {start|stop|restart|refresh|tick|status|priority}"
         exit 1
         ;;
 esac

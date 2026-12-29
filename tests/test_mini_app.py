@@ -1199,3 +1199,37 @@ def test_expired_worker_only_reports_a_short_result(outcome, expected):
     assert access.last_result() is None
     access.revoke()
     assert access.recent is None
+
+
+@pytest.mark.parametrize("total", [0, 1, 25, 128, 129, 501, 1001])
+def test_pool_pages_only_format_visible_rows(monkeypatch, total):
+    import bk_mini.bridge as bridge
+    b, _, api = fixture()
+    b.keys[:] = ["fixture-" + str(i) for i in range(total)]
+    b.current = {"vless": b.keys[total // 2]} if total else {}
+    if not total:
+        monkeypatch.setattr(b, "_load_key_probe_cache", lambda: {})
+    calls = []
+    monkeypatch.setattr(bridge, "key_name", lambda _, v: calls.append(1) or ("Ю" * 48 + v[-2:]))
+    query = {"batch": "1", "type": "vless", "sort": "original"}
+    indexes = []
+    seq = set()
+    while True:
+        calls.clear()
+        page = api.snapshot("pools", dict(query, offset=str(len(indexes))))
+        assert page["count"] == max(0, total - 1)
+        assert len(calls) <= len(page["rows"]) + bool(total) + 1
+        assert not total or page["current"]["index"] == total // 2 + 1
+        assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
+        seq.add(page["sequence"])
+        indexes.extend(item["index"] for item in page["rows"])
+        if len(indexes) >= page["count"]:
+            break
+        assert page["rows"]
+    assert indexes == [i + 1 for i in range(total) if i != total // 2]
+    assert len(seq) == 1
+    if total >= 25:
+        b.current = {"vless": b.keys[0]}
+        assert api.snapshot("pools", query)["sequence"] not in seq
+        assert api.snapshot("pools", dict(query, q="missing"))["count"] == 0
+        assert api.snapshot("pools", dict(query, filter="unknown"))["count"] <= total - 1
