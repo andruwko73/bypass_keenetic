@@ -253,3 +253,67 @@ def test_invalid_route_does_not_replace_output(environment):
     with pytest.raises(ValueError):
         dns.generate(environment)
     assert (root / 'out').read_bytes() == old
+
+
+@pytest.mark.parametrize('suffix', dns.CALLS)
+def test_signal_policy_replaces_only_losing_owner_and_revalidates_shared_name(monkeypatch, suffix):
+    source = 'bypass_call_signal_' + suffix
+    target = 'bypass_call_signal_' + ('vless2' if suffix != 'vless2' else 'vless')
+    shared = '192.0.2.15'
+    expired = '192.0.2.16'
+    saved = set(dns.SIGNAL_PREFIXES) | {shared, expired}
+    sets = {source: saved.copy(), target: {'192.0.2.35'}, 'other': {'192.0.2.77'}}
+    calls = []
+
+    def ipset(op, name, *args):
+        calls.append(op)
+        if op == 'save':
+            return f'create {name} hash:net family inet\n' + ''.join(
+                f'add {name} {addr}\n' for addr in sets[name])
+        if op == 'create':
+            assert name not in sets
+            sets[name] = set()
+        elif op == 'add':
+            assert args[0] in dns.SIGNAL_PREFIXES
+            sets[name].add(args[0])
+        elif op == 'swap':
+            sets[name], sets[args[0]] = sets[args[0]], sets[name]
+        elif op == 'destroy':
+            assert name not in dns.SIGNAL_SETS
+            del sets[name]
+        else:
+            pytest.fail('unexpected set operation')
+
+    def policy(owner):
+        return dns.signal_policy((f'ipset=/kept.example/other,{source}\n'
+                                  f'ipset=/moves.example/{owner}\nipset=/base.example/{target}\n').encode())
+
+    def local_dns(owners):
+        assert owners[source] == {'kept.example'}
+        assert owners[target] == {'moves.example', 'base.example'}
+        sets[source].add(shared)
+        sets[target].update({'192.0.2.35', expired})
+
+    monkeypatch.setattr(dns, 'signal_ipset', ipset)
+    monkeypatch.setattr(dns, 'warm_signals', local_dns)
+    a, b = policy(source), policy(target)
+    with dns.rotate_signals(a, a, lambda: None):
+        pass
+    assert not calls
+    with pytest.raises(RuntimeError):
+        with dns.rotate_signals(a, b, lambda: None):
+            raise RuntimeError('input changed')
+    assert sets == {source: saved, target: {'192.0.2.35'}, 'other': {'192.0.2.77'}}
+    with dns.rotate_signals(a, b, lambda: None):
+        assert expired not in sets[source]
+    assert sets == {source: saved - {expired}, target: {'192.0.2.35', expired}, 'other': {'192.0.2.77'}}
+    assert calls.count('swap') == 6
+
+
+@pytest.mark.parametrize('dump', ['', 'create test hash:ip', 'create test hash:net family inet6',
+                                 'create test hash:net\nadd test 192.0.2.0/24',
+                                 'create test hash:net\nadd test 192.0.2.33 nomatch'])
+def test_unrecognized_signal_schema_never_replaced(monkeypatch, dump):
+    monkeypatch.setattr(dns, 'signal_ipset', lambda *args: dump)
+    with pytest.raises((RuntimeError, ValueError)):
+        dns.signal_snapshot('test')

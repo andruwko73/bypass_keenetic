@@ -14,12 +14,12 @@ ipset create unblocktroj hash:net -exist
 ipset create unblocktrojudp hash:net -exist
 ipset create unblockhy2 hash:net -exist
 ipset create unblockhy2udp hash:net -exist
-ipset create bypass_call_signal_sh hash:net -exist
-ipset create bypass_call_signal_vmess hash:net -exist
-ipset create bypass_call_signal_vless hash:net -exist
-ipset create bypass_call_signal_vless2 hash:net -exist
-ipset create bypass_call_signal_troj hash:net -exist
-ipset create bypass_call_signal_hy2 hash:net -exist
+ipset create bypass_call_signal_sh hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_sh hash:net -exist
+ipset create bypass_call_signal_vmess hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_vmess hash:net -exist
+ipset create bypass_call_signal_vless hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_vless hash:net -exist
+ipset create bypass_call_signal_vless2 hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_vless2 hash:net -exist
+ipset create bypass_call_signal_troj hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_troj hash:net -exist
+ipset create bypass_call_signal_hy2 hash:net timeout 14400 -exist 2>/dev/null || ipset create bypass_call_signal_hy2 hash:net -exist
 ipset create unblocksh6 hash:net family inet6 -exist
 ipset create unblockvmess6 hash:net family inet6 -exist
 ipset create unblockvless6 hash:net family inet6 -exist

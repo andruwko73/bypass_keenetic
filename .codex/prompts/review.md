@@ -13,3 +13,5 @@
 - Client refresh must distinguish bot readiness from polling. Test healthy API with polling false or missing; do not let JavaScript replace the server's cautious status with a false working-bot claim.
 
 - After a successful hot apply, verify subsequent controlled-load confirmation uses the committed logical config. Test stale/missing/corrupt receipts, PID reuse, API/I/O failure, pending transactions, manual supersession and bounded rollback. Never adopt unknown runtime from tags alone or require Telegram reachability for manual intent. Recovery must not run from GET or automatic failure fallback.
+
+- Check call signalling with real DNS answers retained through a full repair, a mangle reset and a repeat without another lookup. Verify owner changes separately. Never flush mixed signal sets or let a refreshed clock hide a changed route.

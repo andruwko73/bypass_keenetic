@@ -663,13 +663,16 @@ def test_dedupe_cheap_check_same_size_change_and_failure(tmp_path):
     b = a.replace('198.51.100.2', '198.51.100.1')
     (tmp_path / 'a').write_text(a)
     (tmp_path / 'b').write_text(b)
+    calls = 'create bypass_call_signal_vless hash:net timeout 14400\nadd bypass_call_signal_vless 192.0.2.1 timeout '
+    for fname, data, timeout in [('a', a, '99'), ('c', a, '98'), ('b', b, '97')]:
+        (tmp_path / fname).write_text(data + calls + timeout + '\n')
     (tmp_path / 'private').mkdir()
     result = run(tmp_path, sched().replace('ulimit -f 1024', ':').replace(
         'runtime_ipset_save_signature() (', 'runtime_ipset_save_signature() (\n    echo run >> analysis'
     ) + """
 dedupe_locked=1
 RUNTIME_DEDUPE_LOCK_DIR=private
-for data in a a b b; do
+for data in a c b b; do
     value=$(runtime_ipset_signature) || exit 1
     echo "$value"
 done
@@ -721,6 +724,7 @@ BYPASS_TELEGRAM_CALL_LEARNING_ENABLED=1
 BYPASS_TELEGRAM_CALL_TPROXY_ENABLED=1
 BYPASS_TELEGRAM_CALL_ROUTE_VLESS=1
 BYPASS_CHROME_REMOTE_DESKTOP_TPROXY_ENABLED=0
+DNSMASQ_OUTPUT_FILE=generated
 ip() {
     case "$1" in
         -4) echo "inet 192.0.2.1/24" ;;
@@ -735,9 +739,26 @@ ipset() {
             echo 'create unblockvless6 hash:net family inet6'
             echo 'create unblockvlesspriority hash:net'
             echo 'create bypass_call_clients_vless hash:ip'
-            echo 'create bypass_call_signal_vless hash:net'
+            for name in bypass_tg_call_signal sh vmess vless vless2 troj hy2; do
+                [ "$name" = bypass_tg_call_signal ] || name=bypass_call_signal_$name
+                echo "create $name hash:net"
+                case "$name" in
+                    bypass_tg_call_signal|bypass_call_signal_vless)
+                        for prefix in 91.108.0.0/16 149.154.160.0/20 95.161.64.0/20; do
+                            echo "add $name $prefix"
+                        done ;;
+                esac
+            done
+            echo 'create indirect hash:net'
+            if [ -e reversed ]; then
+                echo 'add indirect 192.0.2.9'
+                echo 'add indirect 192.0.2.6'
+            else
+                echo 'add indirect 192.0.2.6'
+                echo 'add indirect 192.0.2.9'
+            fi
             if [ -f current ]; then cat current; fi
-            if [ -f policy_edit ]; then echo 'add bypass_call_signal_vless 192.0.2.4'; fi
+            if [ -f policy_edit ]; then echo 'add bypass_call_signal_vless 192.0.2.0/25'; fi
             ;;
         list) echo 'Number of entries: 1' ;;
         *) echo set >>operations ;;
@@ -787,11 +808,15 @@ insmod() { return 1; }
         assert not (tmp_path / 'lock').exists()
         return set(actions.read_text().splitlines())
     state.write_text('ready')
+    (tmp_path / 'generated').write_text('ipset=/calls.example/unblockvless,bypass_call_signal_vless\n')
     assert 'other' in check(100)
     assert not check(101)
     (tmp_path / 'current').write_text(
         'add unblockvless6 2001:db8::1\nadd unblockvlesspriority 192.0.2.3\n'
         'add bypass_call_clients_vless 192.0.2.5\n')
+    with (tmp_path / 'current').open('a') as f:
+        f.write('add bypass_call_signal_vless 192.0.2.66\n')
+    (tmp_path / 'reversed').touch()
     assert check(399, True) == {'mangle'}
     assert not check(403)
     assert check(404, True) == {'mangle'}
@@ -808,3 +833,67 @@ insmod() { return 1; }
     assert 'other' in check(409)
     (tmp_path / 'reorder').touch()
     assert 'other' in check(410, True)
+
+
+def test_signal_refresh_retains_dns_on_full_repair_and_disable(tmp_path):
+    block = HOOK[HOOK.index('refresh_telegram_call_signal_set() {'):HOOK.index('reset_iptables_chain() {')]
+    cleanup = HOOK[HOOK.index('cleanup_telegram_call_learning_rules() {'):HOOK.index('telegram_call_active_protocols() {')]
+    # Stateful double: an ipset flush/destroy really removes the DNS host.
+    out = run(tmp_path, r"""
+TELEGRAM_CALL_SIGNAL_SET=static
+for name in static shadowsocks vmess vless vless2 trojan hysteria2; do
+    echo 192.0.2.99 > "$name"
+done
+telegram_call_signal_set() { echo "$1"; }
+telegram_call_telegram_route_enabled() { [ "$1" = "$owner" ]; }
+telegram_call_all_signal_sets() { echo 'static shadowsocks vmess vless vless2 trojan hysteria2'; }
+telegram_call_all_client_sets() { :; }
+remove_iptables_chain() { :; }
+ipset() {
+    case "$1" in
+        save) for name in static shadowsocks vmess vless vless2 trojan hysteria2; do
+                  echo "create $name hash:net family inet"
+                  while read -r ip; do echo "add $name $ip"; done < "$name"
+              done ;;
+        flush|destroy) [ ! -f "$2" ] || : > "$2" ;;
+        create) : ;;
+        add) if [ "$fail" = 1 ]; then return 1; fi
+             grep -Fxq "$3" "$2" || echo "$3" >> "$2" ;;
+        del) grep -Fxv "$3" "$2" > next; mv next "$2" ;;
+        *) return 1 ;;
+    esac
+}
+""" + block + cleanup + r"""
+for owner in vless vless vless2; do
+    refresh_telegram_call_signal_set || exit 2
+    for name in shadowsocks vmess vless vless2 trojan hysteria2; do
+        grep -Fxq 192.0.2.99 "$name" || echo lost
+    done
+done
+grep -c '/' vless || :
+grep -c '/' vless2
+cleanup_telegram_call_learning_rules
+grep -Fxq 192.0.2.99 vless2 || echo lost
+owner=vless
+fail=1
+if refresh_telegram_call_signal_set; then echo false_success; fi
+echo done
+""")
+    assert out == ['0', '3', 'done']
+
+def test_streaming_fallback_ignores_refresh_clock_and_sees_real_edits(tmp_path):
+    a = dump({'unblockvless': ['198.51.100.1'], 'unblockvless2': ['198.51.100.2']})
+    (tmp_path / 'a').write_text(a)
+    (tmp_path / 'b').write_text(a.replace('198.51.100.2', '198.51.100.1'))
+    result = run(tmp_path, sched() + """
+dedupe_locked=1
+BYPASS_RUNTIME_DEDUPE_INPUT_CACHE=0
+status_updated_at() { echo "$clock"; }
+data=a
+for clock in 1000 1060 1120 1180 1240 1300 2200; do
+    case "$clock" in 1120) data=b;; 1180) cfg=other;; 1240) rc=1;; 1300) rc=0;; esac
+    if runtime_dedupe_due; then echo "$clock"; mark_runtime_dedupe_done; fi
+done
+""")
+    assert result == ['1000', '1120', '1180', '2200']
+    assert not (tmp_path / 'state.input').exists()

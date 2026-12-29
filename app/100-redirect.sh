@@ -223,11 +223,25 @@ redirect_signature() (
     ') || exit 1
     # DNS, priority and learned sets are referenced by name. Keep both
     # their live contents and their shape. A reset may reuse a known chain
-    # layout, never historical membership. Policy-owned signals stay exact.
-    sets=$(ipset save 2>/dev/null | awk -v dynamic="${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" \
+    # layout, never historical membership. Reserved prefixes stay exact.
+    # Decide which managed names dnsmasq actually populates. No lookup of
+    # host addresses, and no source inference for undeclared/aliased sets.
+    dns_file="${DNSMASQ_OUTPUT_FILE:-/opt/etc/unblock.dnsmasq}"
+    dns_sets=""
+    if [ -r "$dns_file" ]; then
+        dns_sets=$(awk -F/ '
+            /^ipset=\// {
+                n=split($NF,a,",")
+                for (i=1;i<=n;i++) if (a[i] ~ /^bypass_call_signal_(sh|vmess|vless|vless2|troj|hy2)$/) seen[a[i]]=1
+            }
+            END {for (k in seen) print k}' "$dns_file") || exit 1
+    fi
+    sets=$(ipset save 2>/dev/null | awk -v dns="$dns_sets" -v dynamic="${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" \
         -v signals="$TELEGRAM_CALL_SIGNAL_SET $CALL_SIGNAL_SET_SHADOWSOCKS $CALL_SIGNAL_SET_VMESS $CALL_SIGNAL_SET_VLESS $CALL_SIGNAL_SET_VLESS2 $CALL_SIGNAL_SET_TROJAN $CALL_SIGNAL_SET_HYSTERIA2" \
         -v clients="$TELEGRAM_CALL_CLIENT_SET $CALL_CLIENT_SET_SHADOWSOCKS $CALL_CLIENT_SET_VMESS $CALL_CLIENT_SET_VLESS $CALL_CLIENT_SET_VLESS2 $CALL_CLIENT_SET_TROJAN $CALL_CLIENT_SET_HYSTERIA2" '
         BEGIN {
+            n=split(dns, names, " ")
+            for (i=1;i<=n;i++) managed[names[i]]=1
             n=split(signals, names, " ")
             for (i=1;i<=n;i++) exact[names[i]]=1
             n=split(clients, names, " ")
@@ -235,6 +249,9 @@ redirect_signature() (
         }
         $1=="create" && NF>=3 {
             if (created[$2]++ || (size+=length($0)+1)>524288) exit 1
+            if ($3=="hash:net" || $3=="hash:ip") unordered[$2]=1
+            if (dynamic==1 && ($2 in exact) && ($2 in managed) &&
+                $3=="hash:net" && $0 !~ /family inet6/) signal[$2]=1
             if (dynamic==1 && !($2 in exact)) {
                 if ($3=="hash:ip" && ($2 in client ||
                     $2 ~ /^bypass_tg_call_(sh|vmess|vless|vless2|troj|hy2)$/)) live[$2]=1
@@ -253,7 +270,12 @@ redirect_signature() (
                 if (!used[$2]++) print "nonempty", $2
             } else {
                 if ((size+=length($0)+2)>524288) exit 1
-                print (live[$2] ? "live" : "add"),$2,$3
+                # Prefixes belong to the installer. DNS host records in
+                # declared targets never change the installed rule layout.
+                if (live[$2] || (signal[$2] && $3 ~ /^[0-9.]+$/ && $0 !~ / nomatch/))
+                    print "live",$2,$3
+                else if (unordered[$2]) print "add",$2,$3,($0 ~ / nomatch/)
+                else print "ordered",$2,++seq[$2],$3
             }
             next
         }
@@ -270,6 +292,7 @@ redirect_signature() (
             printf '\n%s\n' "$input"
             if [ -e "$input" ]; then set -- "$@" "$input"; else echo missing; fi
         done
+        if [ -r "$dns_file" ]; then set -- "$@" "$dns_file"; fi
         sha256sum "$@" || exit 1
         for key in /opt/etc/xray/vless2.key /opt/etc/v2ray/vless2.key /opt/etc/xray/hysteria2.key /opt/etc/v2ray/hysteria2.key; do
             if [ -s "$key" ]; then echo "$key"; fi
@@ -295,7 +318,9 @@ redirect_signature() (
                 END {if (!start || !done) exit 1}
             ' || exit 1
         fi
-        printf '%s\n' "$sets" | awk '$1!="live"' || exit 1
+        # Only sets are canonicalised. Rule order and list:set indexes
+        # remain significant. Host/timeout churn does not rearrange chains.
+        printf '%s\n' "$sets" | awk '$1!="live"' | LC_ALL=C sort || exit 1
     } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
     ) || exit 1
     [ "${#common}" = 64 ] || exit 1
@@ -306,17 +331,33 @@ redirect_signature() (
 redirect_note() {
     [ -n "${redirect_now:-}" ] && [ "${REDIRECT_LOCK_DIR:-}" != "." ] || return 0
     full=0 repaired=0 unchanged=0 retries=0
+    cold=0 expired=0 policy=0 order=0 incomplete=0 unreadable=0
     if [ -f "$REDIRECT_LOCK_DIR.stats" ]; then
-        read -r full repaired unchanged retries _ < "$REDIRECT_LOCK_DIR.stats" || return 0
+        read -r full repaired unchanged retries _ cold expired policy order incomplete unreadable _ < "$REDIRECT_LOCK_DIR.stats" || return 0
         case "$full$repaired$unchanged$retries" in *[!0-9]*|????????????????????????????????????*) return 0 ;; esac
     fi
+    case "$cold$expired$policy$order$incomplete$unreadable" in
+        *[!0-9]*|????????????????????????????????????????????????????????????*) return 0 ;;
+    esac
     case "$1" in
-        full) full=$((full+1)) ;;
+        full)
+            full=$((full+1))
+            if [ -z "$redirect_before" ]; then
+                unreadable=$((unreadable+1))
+            elif [ -z "${age:-}" ]; then
+                cold=$((cold+1))
+            else
+                [ "$age" -lt 900 ] || expired=$((expired+1))
+                [ "${redirect_before%%:*}" = "${last_digest%%:*}" ] || policy=$((policy+1))
+                [ "${redirect_before#*:*:}" = "${last_digest#*:*:}" ] || order=$((order+1))
+                [ "${redirect_before##*:}" != other ] || incomplete=$((incomplete+1))
+            fi ;;
         repair) repaired=$((repaired+1)) ;;
         skip) unchanged=$((unchanged+1)) ;;
         retry) retries=$((retries+1)) ;;
     esac
-    (umask 077; printf '%s %s %s %s %s\n' "$full" "$repaired" "$unchanged" "$retries" "$redirect_now" > "$REDIRECT_LOCK_DIR/counts") &&
+    (umask 077; printf '%s %s %s %s %s %s %s %s %s %s %s\n' "$full" "$repaired" "$unchanged" "$retries" "$redirect_now" \
+        "${cold:-0}" "${expired:-0}" "${policy:-0}" "${order:-0}" "${incomplete:-0}" "${unreadable:-0}" > "$REDIRECT_LOCK_DIR/counts") &&
         mv -f "$REDIRECT_LOCK_DIR/counts" "$REDIRECT_LOCK_DIR.stats" || rm -f "$REDIRECT_LOCK_DIR/counts"
 }
 
@@ -326,6 +367,7 @@ redirect_commit() {
 }
 
 redirect_before=""
+age=""
 repair_target=""
 mangle_only=0
 if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
@@ -341,11 +383,11 @@ if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
             fi
             # A previous fixed point is a target, never permission to
             # skip a reset. Only a completely detached call graph qualifies.
-            if [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
+            if [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] && [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
                [ "${redirect_before%%:*}" = "${last_digest%%:*}" ] &&
                [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = 1 ] &&
                [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ]; then
-                if [ "$redirect_before" = "$last_digest" ]; then
+                if [ "${redirect_before#*:*:}" = "${last_digest#*:*:}" ]; then
                     redirect_note skip
                     exit 0
                 fi
@@ -714,28 +756,88 @@ ensure_timeout_ipset() {
 			| awk '/^Header:/ { for (i = 1; i <= NF; i++) if ($i == "timeout") { print $(i + 1); exit } }'
 	)"
 	if [ -n "$current_timeout" ] && [ "$current_timeout" != "$timeout_value" ]; then
-		ipset destroy "$set_name" >/dev/null 2>&1 || true
+		# Only a configured timeout change permits replacing a client set.
+		ipset destroy "$set_name" >/dev/null 2>&1 || return 1
 	fi
-	ipset create "$set_name" hash:ip timeout "$timeout_value" maxelem "$maxelem" -exist >/dev/null 2>&1 && return 0
-	ipset destroy "$set_name" >/dev/null 2>&1 || true
 	ipset create "$set_name" hash:ip timeout "$timeout_value" maxelem "$maxelem" -exist >/dev/null 2>&1
 }
 
 refresh_telegram_call_signal_set() {
-	ipset create "$TELEGRAM_CALL_SIGNAL_SET" hash:net -exist >/dev/null 2>&1 || return 1
-	ipset flush "$TELEGRAM_CALL_SIGNAL_SET" >/dev/null 2>&1 || true
+	# The six per-protocol sets also receive dnsmasq answers. Only these
+	# three exact prefixes belong to the rule installer. Never flush a
+	# mixed set, even on the slow path or while disabling learning.
+	local fixed names enabled proto signal_set current changes op network timed
+	fixed="91.108.0.0/16 149.154.160.0/20 95.161.64.0/20"
+	case "$TELEGRAM_CALL_SIGNAL_SET" in ""|*[!A-Za-z0-9_.-]*|unblock*|bypass_call_clients_*) return 1 ;; esac
+	names="$TELEGRAM_CALL_SIGNAL_SET"
+	enabled=""
 	for proto in shadowsocks vmess vless vless2 trojan hysteria2; do
-		signal_set="$(telegram_call_signal_set "$proto")"
-		[ -n "$signal_set" ] || continue
-		ipset create "$signal_set" hash:net -exist >/dev/null 2>&1 || continue
-		ipset flush "$signal_set" >/dev/null 2>&1 || true
-		telegram_call_telegram_route_enabled "$proto" || continue
-		for telegram_network in 91.108.0.0/16 149.154.160.0/20 95.161.64.0/20; do
-			ipset add "$signal_set" "$telegram_network" -exist >/dev/null 2>&1 || true
-			ipset add "$TELEGRAM_CALL_SIGNAL_SET" "$telegram_network" -exist >/dev/null 2>&1 || true
-		done
+		signal_set="$(telegram_call_signal_set "$proto")" || return 1
+		case "$signal_set" in ""|*[!A-Za-z0-9_.-]*|unblock*|bypass_call_clients_*|bypass_tg_call_*) return 1 ;; esac
+		case " $names " in *" $signal_set "*) return 1 ;; esac
+		names="$names $signal_set"
+		if telegram_call_telegram_route_enabled "$proto"; then
+			enabled="$enabled $signal_set"
+		fi
 	done
+	[ -z "$enabled" ] || enabled="$TELEGRAM_CALL_SIGNAL_SET$enabled"
+	signal_delta() (
+		set -o pipefail 2>/dev/null || exit 1
+		ipset save 2>/dev/null | awk -v names="$names" -v enabled="$enabled" -v fixed="$fixed" '
+			BEGIN {
+				n=split(names,list," "); for(i=1;i<=n;i++) wanted[list[i]]=1
+				n=split(enabled,list," "); for(i=1;i<=n;i++) active[list[i]]=1
+				n=split(fixed,list," "); for(i=1;i<=n;i++) prefix[list[i]]=1
+			}
+			!($2 in wanted) {next}
+			$1=="create" && $3=="hash:net" && !/family inet6/ && !seen[$2]++ {
+				if (/ timeout [0-9]+/) timed[$2]=1
+				next
+			}
+			$1=="add" && seen[$2] && NF>=3 {
+				if ($3 in prefix) {
+					if (/ nomatch/) bad=1
+					if ($0 !~ / timeout [1-9]/) present[$2 SUBSEP $3]=1
+					else expiring[$2 SUBSEP $3]=1
+				}
+				next
+			}
+			{bad=1}
+			END {
+				if (bad || !NR) exit 1
+				for (name in wanted) {
+					if (!seen[name]) print "create",name,"-",0
+					for (net in prefix) {
+						have=((name SUBSEP net) in present || (!(name in active) && (name SUBSEP net) in expiring))
+						if (have!=(name in active)) print (have?"del":"add"),name,net,(timed[name] || !seen[name])
+					}
+				}
+			}'
+	)
+	changes=$(signal_delta) || return 1
+	[ -n "$changes" ] || return 0
+	while read -r op signal_set network timed; do
+		case "$op" in
+			create)
+				if [ "$signal_set" = "$TELEGRAM_CALL_SIGNAL_SET" ]; then
+					ipset create "$TELEGRAM_CALL_SIGNAL_SET" hash:net -exist || return 1
+				else
+					ipset create "$signal_set" hash:net timeout 14400 -exist || return 1
+				fi ;;
+			add|del)
+				set -- "$op" "$signal_set" "$network"
+				if [ "$op" = add ] && [ "$timed" = 1 ] && [ "$signal_set" != "$TELEGRAM_CALL_SIGNAL_SET" ]; then
+					set -- "$@" timeout 0
+				fi
+				ipset "$@" -exist >/dev/null 2>&1 || return 1 ;;
+			*) return 1 ;;
+		esac
+	done <<EOF
+$changes
+EOF
+	current=$(signal_delta) && [ -z "$current" ]
 }
+
 
 reset_iptables_chain() {
 	table_name="$1"
@@ -956,9 +1058,7 @@ cleanup_telegram_call_learning_rules() {
 	for client_set in $(telegram_call_all_client_sets); do
 		ipset destroy "$client_set" >/dev/null 2>&1 || true
 	done
-	for signal_set in $(telegram_call_all_signal_sets); do
-		ipset destroy "$signal_set" >/dev/null 2>&1 || true
-	done
+	# Per-protocol signal sets are still referenced by dnsmasq.
 	ipset destroy "$TELEGRAM_CALL_SIGNAL_SET" >/dev/null 2>&1 || true
 	ipset destroy "$TELEGRAM_CALL_CLIENT_SET" >/dev/null 2>&1 || true
 }
@@ -984,16 +1084,19 @@ refresh_telegram_call_learning_rules() {
 		return
 	fi
 
+	if [ "$mangle_only" != 1 ] && ! refresh_telegram_call_signal_set; then
+		redirect_failed=1
+		return 1
+	fi
 	reset_iptables_chain mangle "$TELEGRAM_CALL_LEARN_CHAIN"
 	reset_iptables_chain mangle "$TELEGRAM_CALL_TPROXY_CHAIN"
 	if [ "$mangle_only" != 1 ]; then
 		reset_iptables_chain nat "$TELEGRAM_CALL_ROUTE_CHAIN"
-		ensure_timeout_ipset "$TELEGRAM_CALL_CLIENT_SET" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
-		refresh_telegram_call_signal_set || return 0
+		ensure_timeout_ipset "$TELEGRAM_CALL_CLIENT_SET" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || { redirect_failed=1; return 1; }
 		for proto in $active_protocols; do
 			client_set="$(telegram_call_client_set "$proto")"
 			[ -n "$client_set" ] || continue
-			ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
+			ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || { redirect_failed=1; return 1; }
 		done
 	fi
 	telegram_call_tproxy_ready=0
@@ -1448,7 +1551,8 @@ if [ -n "$repair_target" ]; then
     if refresh_telegram_call_learning_rules && refresh_chrome_remote_desktop_tproxy &&
        [ "$redirect_failed" = 0 ] && repaired_signature=$(redirect_signature) &&
        [ "$repaired_signature" = "$repair_target" ]; then
-        redirect_commit "$repaired_signature"
+        # A repair must not postpone the forced full check indefinitely.
+        redirect_now="$last_second" redirect_commit "$repaired_signature"
         redirect_note repair
         exit 0
     fi

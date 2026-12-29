@@ -6508,7 +6508,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'ipset create "$set_name" hash:ip timeout "$timeout_value" maxelem "$maxelem" -exist' in redirect_script
     assert 'current_timeout="$(' in redirect_script
     assert 'ipset create "$TELEGRAM_CALL_SIGNAL_SET" hash:net -exist' in redirect_script
-    assert 'ipset create "$signal_set" hash:net -exist' in redirect_script
+    assert 'ipset create "$signal_set" hash:net timeout 14400 -exist' in redirect_script
     assert 'ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64' in redirect_script
     assert '149.154.160.0/20' in redirect_script
     assert '--match-set "$signal_set" dst --dport "$signal_port"' in redirect_script

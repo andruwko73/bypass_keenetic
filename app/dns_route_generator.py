@@ -258,6 +258,140 @@ def restart():
     raise RuntimeError('DNS service did not recover')
 
 
+SIGNAL_SETS = frozenset('bypass_call_signal_' + suffix for suffix in CALLS)
+SIGNAL_PREFIXES = frozenset(('91.108.0.0/16', '149.154.160.0/20', '95.161.64.0/20'))
+
+
+def signal_policy(raw):
+    """Use actual DNS destinations, never infer domain ownership from an IP."""
+    owners = {name: set() for name in SIGNAL_SETS}
+    for line in (raw or b'').decode('utf-8').splitlines():
+        if not line.startswith('ipset=/'):
+            continue
+        domains, _, targets = line[7:].rpartition('/')
+        for target in SIGNAL_SETS.intersection(targets.split(',')):
+            owners[target].update(domains.lower().split('/'))
+    return owners
+
+
+def signal_ipset(*args):
+    return subprocess.run(['ipset', *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=4, check=True, text=True).stdout
+
+
+def signal_snapshot(name):
+    lines = signal_ipset('save', name).splitlines()
+    fields = lines[0].split() if lines else []
+    if (fields[:3] != ['create', name, 'hash:net'] or 'inet6' in fields
+            or 'counters' in fields or 'comment' in fields or 'skbinfo' in fields):
+        raise RuntimeError('Unsupported signal set')
+    members = set()
+    for line in lines[1:]:
+        row = line.split()
+        if (row[:2] != ['add', name] or len(row) not in (3, 5)
+                or (len(row) == 5 and (row[3] != 'timeout' or not row[4].isdigit()))):
+            raise RuntimeError('Incomplete signal set')
+        if row[2] not in SIGNAL_PREFIXES:
+            ipaddress.IPv4Address(row[2])
+        members.add(row[2])
+    return members
+
+
+@contextlib.contextmanager
+def rotate_signals(before, after, verify):
+    """Rotate only superseded DNS generations and their new destinations.
+
+    Names stay stable for existing packet rules. Swap retains an undo copy
+    until the DNS file, kernel state and input identity have all been checked.
+    """
+    staged = {}
+    swapped = []
+    try:
+        removed = set().union(*(before[n] - after[n] for n in SIGNAL_SETS))
+        for name in sorted(SIGNAL_SETS):
+            if not (before[name] - after[name] or (after[name] - before[name]) & removed):
+                continue
+            previous = signal_snapshot(name)
+            reserved = previous & SIGNAL_PREFIXES
+            scratch = 'bk_signal_' + os.urandom(8).hex()
+            signal_ipset('create', scratch, 'hash:net', 'timeout', '14400')
+            staged[name] = scratch
+            for prefix in sorted(reserved):
+                signal_ipset('add', scratch, prefix, 'timeout', '0')
+            if signal_snapshot(scratch) != reserved:
+                raise RuntimeError('Incomplete staged signal set')
+        if not staged:
+            yield
+            return
+        verify()
+        for name, scratch in staged.items():
+            expected = signal_snapshot(scratch)
+            if signal_snapshot(name) & SIGNAL_PREFIXES != expected:
+                raise RuntimeError('Signal policy changed')
+            signal_ipset('swap', scratch, name)
+            swapped.append(name)
+            if signal_snapshot(name) & SIGNAL_PREFIXES != expected:
+                raise RuntimeError('Signal swap failed')
+        warm_signals({name: after[name] for name in staged})
+        verify()
+        yield
+    except BaseException:
+        failed = False
+        for name in reversed(swapped):
+            try:
+                signal_ipset('swap', staged[name], name)
+            except Exception:
+                del staged[name]  # Keep the old data for recovery.
+                failed = True
+        if failed:
+            raise RuntimeError('Could not restore signal policy')
+        raise
+    finally:
+        for scratch in staged.values():
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                signal_ipset('destroy', scratch)
+
+
+def warm_signals(owners):
+    """Only ask the local resolver, only after an owner was removed.
+
+    Never write response bytes to a set. dnsmasq applies the active suffix
+    policy (including CNAME handling) and remains the only DNS writer.
+    """
+    pending = {domain for domains in owners.values() for domain in domains}
+    if not pending:
+        return
+    if len(pending) > 96:
+        raise RuntimeError('Signal policy too large for bounded revalidation')
+    deadline = time.monotonic() + 5
+    positive = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(('127.0.0.1', 53))
+        queries = {}
+        for domain in sorted(pending):
+            labels = domain.rstrip('.').split('.')
+            if len(domain) > 253 or any(not re.fullmatch('[a-z0-9_-]{1,63}', x) for x in labels):
+                raise ValueError('Invalid call domain')
+            q = b''.join(bytes([len(x)]) + x.encode('ascii') for x in labels) + b'\0\0\1\0\1'
+            ident = len(queries).to_bytes(2, 'big')
+            queries[ident] = (domain, q)
+            sock.send(ident + b'\x01\x00\x00\x01' + bytes(6) + q)
+        while queries:
+            sock.settimeout(max(.01, deadline - time.monotonic()))
+            reply = sock.recv(4096)
+            if len(reply) < 12 or reply[:2] not in queries or time.monotonic() > deadline:
+                raise RuntimeError('Incomplete DNS revalidation')
+            domain, question = queries.pop(reply[:2])
+            if (reply[2] & 0x82 != 0x80 or reply[3] & 15 not in (0, 3)
+                    or not reply[12:].startswith(question)):
+                raise RuntimeError('Local resolver did not confirm signal policy')
+            if reply[3] & 15 == 0 and reply[6:8] != b'\0\0':
+                positive.add(domain)
+    for name, domains in owners.items():
+        if domains & positive and not (signal_snapshot(name) - SIGNAL_PREFIXES):
+            raise RuntimeError('DNS did not populate call signals')
+
+
 def generate(env=None, *, refresh=False):
     env = os.environ if env is None else env
     output = Path(env.get('DNSMASQ_OUTPUT_FILE', '/opt/etc/unblock.dnsmasq'))
@@ -294,6 +428,20 @@ def generate(env=None, *, refresh=False):
         restart_needed = refresh and (changed or state.get('applied') != json.loads(json.dumps(apply_identity(output_hash))) or not dns_healthy())
         if changed and snapshot(env)[0] != signature:
             raise RuntimeError('Route inputs changed before DNS publication')
+        # Rendering a standalone fixture must never touch the running router.
+        # At boot, sets may not yet exist. There is no old DNS writer then.
+        before = after = {}
+        if changed and old and validator.is_file() and (refresh or output == Path('/opt/etc/unblock.dnsmasq')):
+            before, after = signal_policy(old), signal_policy(rendered)
+        rotate = any(before[name] - after[name] for name in before)
+        if rotate:
+            rotate = bool(daemon_identity())
+            restart_needed = restart_needed or rotate
+
+        def verify_inputs():
+            if snapshot(env)[0] != signature or output.read_bytes() != rendered:
+                raise RuntimeError('Route inputs changed during signal cutover')
+
         published = False
         try:
             if changed:
@@ -301,15 +449,17 @@ def generate(env=None, *, refresh=False):
                 published = True
             if restart_needed:
                 restart()
-            applied = apply_identity(output_hash) if refresh else (state.get('applied') if not changed else None)
-            atomic_write(cache, json.dumps({'input': signature, 'output': output_hash, 'applied': applied}).encode())
+            transaction = rotate_signals(before, after, verify_inputs) if rotate else contextlib.nullcontext()
+            with transaction:
+                applied = apply_identity(output_hash) if refresh else (state.get('applied') if not changed else None)
+                atomic_write(cache, json.dumps({'input': signature, 'output': output_hash, 'applied': applied}).encode())
         except BaseException:
             if published:
                 if old is None:
                     output.unlink(missing_ok=True)
                 else:
                     atomic_write(output, old, 0o644)
-                if refresh:
+                if restart_needed:
                     restart()
             raise
         result = {'changed': changed, 'cached': cached, 'restarted': bool(restart_needed),

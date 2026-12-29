@@ -741,7 +741,7 @@ runtime_ipset_save_signature() (
         function remember_network(group, value, owner, cidr, oct, bits, k) {
             if (split(value, cidr, "/") != 2 || !hosts_only(cidr[1]) ||
                 cidr[2] !~ /^([89]|[12][0-9]|3[0-2])$/) return 0
-            split(cidr[1], oct, "[.]")
+            split(cidr[1], oct, ".")
             bits=cidr[2]+0
             k=group SUBSEP oct[1]
             if (bits >= 16) k=k SUBSEP oct[2]
@@ -757,7 +757,7 @@ runtime_ipset_save_signature() (
         function possible_match(group, addr, owner, oct, k) {
             if ((group SUBSEP addr) in shared) return 1
             if (!(group in ranged)) return 0
-            split(addr, oct, "[.]")
+            split(addr, oct, ".")
             k=group SUBSEP oct[1]
             if (foreign_bucket(k, owner)) return 1
             k=k SUBSEP oct[2]
@@ -825,12 +825,16 @@ runtime_ipset_save_signature() (
 
 runtime_ipset_signature() {
     command -v ipset >/dev/null 2>&1 || return 1
-    if [ "${dedupe_locked:-0}" != 1 ] || ! command -v sha256sum >/dev/null 2>&1; then
+    # A repeated snapshot is much cheaper than a full parse on BusyBox.
+    if [ "${BYPASS_RUNTIME_DEDUPE_INPUT_CACHE:-1}" != 1 ] ||
+       [ "${dedupe_locked:-0}" != 1 ] || ! command -v sha256sum >/dev/null 2>&1; then
         runtime_ipset_save_signature
         return
     fi
     # Only the lock owner may use this bounded, private tmpfs scratch file.
-    # Fingerprint the exact stream before doing subnet and ownership analysis.
+    # Keep every definition, every routing member and their original order.
+    # Exclude bypass_* members only when no configured set can use them. Custom
+    # names and shells without pipeline status use the original raw stream.
     # The cache never acknowledges a worker run or changes the forced deadline.
     scan="$RUNTIME_DEDUPE_LOCK_DIR/scan"
     cache="$RUNTIME_DEDUPE_STATE_FILE.input"
@@ -839,13 +843,32 @@ runtime_ipset_signature() {
         runtime_ipset_save_signature
         return
     fi
-    raw=$(sha256sum "$scan") || return 1
+    raw=$(sha256sum "$scan") || { rm -f "$scan"; return 1; }
+    prefix="v6:${BYPASS_RUNTIME_DEDUPE_FAST:-1}:$ROUTE_IPSET_SIGNATURE_SETS"
     raw="${raw%% *}"
     [ "${#raw}" = 64 ] || return 1
-    prefix="v4:${BYPASS_RUNTIME_DEDUPE_FAST:-1}:$raw:$ROUTE_IPSET_SIGNATURE_SETS"
     if [ -r "$cache" ] && {
-        IFS= read -r previous && IFS= read -r saved
+        IFS= read -r previous && read -r prior subset saved
     } < "$cache" && [ "$prefix" = "$previous" ] && [ "${#saved}" = 64 ]; then
+        if [ "$raw" = "$prior" ]; then
+            rm -f "$scan"
+            printf '%s\n' "$saved"
+            return
+        fi
+    else
+        subset=-
+    fi
+    filtered=-
+    case " $ROUTE_IPSET_SIGNATURE_SETS " in
+        *bypass_*) : ;;
+        *)
+            filtered=$(
+                set -o pipefail 2>/dev/null || exit 1
+                LC_ALL=C grep -v '^add bypass_' "$scan" | sha256sum
+            ) || filtered=-
+            filtered="${filtered%% *}" ;;
+    esac
+    if [ "${#filtered}" = 64 ] && [ "$filtered" = "$subset" ]; then
         rm -f "$scan"
         printf '%s\n' "$saved"
         return
@@ -856,7 +879,7 @@ runtime_ipset_signature() {
     ) || return 1
     rm -f "$scan"
     if [ "${#derived}" = 64 ]; then
-        (umask 077; printf '%s\n%s\n' "$prefix" "$derived" > "$RUNTIME_DEDUPE_LOCK_DIR/input") &&
+        (umask 077; printf '%s\n%s\n' "$prefix" "$raw $filtered $derived" > "$RUNTIME_DEDUPE_LOCK_DIR/input") &&
             mv -f "$RUNTIME_DEDUPE_LOCK_DIR/input" "$cache" || rm -f "$RUNTIME_DEDUPE_LOCK_DIR/input"
     fi
     printf '%s\n' "$derived"
@@ -864,8 +887,9 @@ runtime_ipset_signature() {
 
 route_content_signature() {
     # Catch rapid edits of equal length on coarse timestamp filesystems.
-    command -v sha256sum >/dev/null 2>&1 || return 0
-    sha256sum "$@" 2>/dev/null | portable_stream_signature
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    route_hashes=$(sha256sum "$@" 2>/dev/null) || return 1
+    printf '%s\n' "$route_hashes" | portable_stream_signature
 }
 
 priority_refresh_signature() {
@@ -904,23 +928,20 @@ mark_priority_refresh_done() {
 }
 
 runtime_dedupe_signature() {
-    signature="status_updated_at=$(status_updated_at)"
-    signature="$signature$(route_files_signature \
-        "$UNBLOCK_DIR/shadowsocks.txt" \
-        "$UNBLOCK_DIR/vmess.txt" \
-        "$UNBLOCK_DIR/vless.txt" \
-        "$UNBLOCK_DIR/vless-2.txt" \
-        "$UNBLOCK_DIR/trojan.txt" \
-        "$UNBLOCK_DIR/hysteria2.txt")"
+    # A refresh timestamp is not a route. Both effective contents and
+    # potentially conflicting kernel members are checked on every tick.
+    # The separate updater still consumes status_updated_at for liveness.
     runtime_ipsets=$(runtime_ipset_signature) || return 1
     [ -n "$runtime_ipsets" ] || return 1
-    content=$(route_content_signature "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" "$UNBLOCK_DIR/trojan.txt" "$UNBLOCK_DIR/hysteria2.txt")
-    signature="$signature;contents=$content;runtime_ipsets=$runtime_ipsets"
+    content=$(route_content_signature "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" "$UNBLOCK_DIR/trojan.txt" "$UNBLOCK_DIR/hysteria2.txt") || return 1
+    [ -n "$content" ] || return 1
+    signature="v5;contents=$content;runtime_ipsets=$runtime_ipsets"
     printf '%s\n' "$signature"
 }
 
 runtime_dedupe_due() {
     now="$(date +%s 2>/dev/null || echo 0)"
+    dedupe_input=""
     signature="$(runtime_dedupe_signature)" || return 1
     dedupe_input="$signature"
     last_signature=""
@@ -1063,8 +1084,8 @@ acquire_runtime_dedupe_lock() {
 run_runtime_dedupe() {
     [ "${DEDUP_INTERVAL_SECONDS:-0}" -gt 0 ] 2>/dev/null || return 0
     # Yield to a network repair. Never take its lock or wait indefinitely.
+    delay=0
     yield_to_redirect() {
-        delay=0
         while [ -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; do
             [ "$delay" -lt 8 ] || return 1
             sleep 1
@@ -1075,7 +1096,9 @@ run_runtime_dedupe() {
     acquire_runtime_dedupe_lock || return 0
     trap cleanup_runtime_dedupe_lock EXIT INT TERM
     dedupe_locked=1
-    if runtime_dedupe_due && yield_to_redirect; then
+    # Do not hold the dedupe lock while sleeping. A newly arrived
+    # network event takes precedence. Retry with fresh inputs next tick.
+    if runtime_dedupe_due && [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
         # The scheduler interval bounds retries. Changed input is never skipped.
         if run_service_runtime_dedupe; then
             mark_runtime_dedupe_done || true
@@ -1083,7 +1106,7 @@ run_runtime_dedupe() {
             rm -f "$RUNTIME_DEDUPE_STATE_FILE" || true
         fi
     fi
-    if yield_to_redirect; then
+    if [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
         apply_vless_priority_domain_ips_if_due
     fi
     cleanup_runtime_dedupe_lock
