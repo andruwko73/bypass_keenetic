@@ -394,7 +394,7 @@ done
 
 def test_cleanup_of_legacy_hysteria2_port_is_scoped(tmp_path):
     fragment = HOOK[HOOK.index('ipset create unblockhy2 hash:net'):
-                    HOOK.index('remove_vless_priority_redirect_rules()')]
+                    HOOK.index('\n}', HOOK.index('ipset create unblockhy2 hash:net'))]
     shell = """
 ipset() { :; }
 refresh_transparent_udp_quic_reject() { :; }
@@ -656,3 +656,141 @@ echo finished
     for sample in (rules, rules[::-1], rules + rules[:1], rules[1:], [shadow] + rules):
         (tmp_path / 'snapshot').write_text(header + '\n'.join(sample) + '\nCOMMIT\n')
         assert (run(tmp_path, source) == ['finished']) == (sample == rules)
+
+
+def test_dedupe_cheap_check_same_size_change_and_failure(tmp_path):
+    a = dump({'unblockvless': ['198.51.100.1'], 'unblockvless2': ['198.51.100.2']})
+    b = a.replace('198.51.100.2', '198.51.100.1')
+    (tmp_path / 'a').write_text(a)
+    (tmp_path / 'b').write_text(b)
+    (tmp_path / 'private').mkdir()
+    result = run(tmp_path, sched().replace('ulimit -f 1024', ':').replace(
+        'runtime_ipset_save_signature() (', 'runtime_ipset_save_signature() (\n    echo run >> analysis'
+    ) + """
+dedupe_locked=1
+RUNTIME_DEDUPE_LOCK_DIR=private
+for data in a a b b; do
+    value=$(runtime_ipset_signature) || exit 1
+    echo "$value"
+done
+rc=1
+value=$(runtime_ipset_signature) && exit 2
+echo rejected
+""")
+    assert result[0] == result[1] != result[2] == result[3]
+    assert result[4] == 'rejected'
+    assert len((tmp_path / 'analysis').read_text().splitlines()) == 3
+    assert '198.51.100' not in (tmp_path / 'state.input').read_text()
+    assert not list((tmp_path / 'private').iterdir())
+
+
+def test_scheduler_yields_but_never_owns_network_lock(tmp_path):
+    block = SCHED[SCHED.index('run_runtime_dedupe() {'):SCHED.index('run_scheduler_loop() {')]
+    result = run(tmp_path, block + """
+REDIRECT_LOCK_DIR=network
+DEDUP_INTERVAL_SECONDS=60
+acquire_runtime_dedupe_lock() { echo acquired; }
+cleanup_runtime_dedupe_lock() { echo released; }
+runtime_dedupe_due() { return 0; }
+run_service_runtime_dedupe() { echo worker; }
+mark_runtime_dedupe_done() { echo done; }
+apply_vless_priority_domain_ips_if_due() { :; }
+sleep() { echo wait; }
+mkdir network
+run_runtime_dedupe
+rmdir network || exit 2
+run_runtime_dedupe
+""")
+    assert result == ['wait'] * 8 + ['acquired', 'worker', 'done', 'released']
+
+
+def test_mangle_reset_duplicate_and_real_damage(tmp_path):
+    # Invoke the actual dispatcher, including lock and signature code. Only
+    # the network tools are doubles. The fixture models the postimage after
+    # the last required mangle jump, not a blanket success on command return.
+    source = HOOK.replace('ip6tables-save', 'dump6').replace('iptables-save', 'dump4')
+    source = source.replace('/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established',
+                            'timeout').replace('/proc/uptime', 'clock')
+    source = source.replace('/opt/', './opt/').replace('/proc/net/', './proc_net/')
+    fixture = r"""
+export REDIRECT_LOCK_DIR=lock
+UNBLOCK_DIR=.
+type=iptables
+table=mangle
+BYPASS_TELEGRAM_CALL_LEARNING_ENABLED=1
+BYPASS_TELEGRAM_CALL_TPROXY_ENABLED=1
+BYPASS_TELEGRAM_CALL_ROUTE_VLESS=1
+BYPASS_CHROME_REMOTE_DESKTOP_TPROXY_ENABLED=0
+ip() {
+    case "$1" in
+        -4) echo "inet 192.0.2.1/24" ;;
+        rule) echo 'fwmark 0x71 lookup 100' ;;
+        route) echo 'local default dev lo' ;;
+    esac
+}
+ipset() {
+    case "$1" in
+        save) echo 'create unblockvless hash:net' ;;
+        list) echo 'Number of entries: 1' ;;
+        *) echo set >>operations ;;
+    esac
+}
+iptables() {
+    case " $* " in
+        *" -C "*) return 1 ;;
+        *" -t mangle "*)
+            echo mangle >>operations
+            case "$*" in
+                *"-I PREROUTING "*" -j BYPASS_TG_CALL_TPROXY")
+                    [ -e broken ] || echo ready >state ;;
+            esac ;;
+        *) echo other >>operations ;;
+    esac
+}
+ip6tables() { case " $* " in *" -C "*) return 1 ;; esac; echo other >>operations; }
+dump6() { printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n'; }
+dump4() {
+    printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n'
+    printf '*nat\n:PREROUTING ACCEPT [0:0]\n'
+    if [ -f reorder ]; then echo '-A PREROUTING -p tcp -j RETURN'; fi
+    printf 'COMMIT\n*mangle\n:PREROUTING ACCEPT [0:0]\n'
+    if grep -q ready state; then
+        echo '-A PREROUTING -p tcp -j BYPASS_TG_CALL_LEARN'
+        echo '-A PREROUTING -p udp -j BYPASS_TG_CALL_TPROXY'
+        echo '-A BYPASS_TG_CALL_TPROXY -p udp -j TPROXY --on-port 11812'
+    fi
+    echo COMMIT
+}
+modprobe() { return 1; }
+insmod() { return 1; }
+"""
+    (tmp_path / 'timeout').write_text('3600')
+    (tmp_path / 'proc_net').mkdir()
+    (tmp_path / 'proc_net/ip_tables_matches').write_text('socket\n')
+    (tmp_path / 'proc_net/ip_tables_targets').write_text('TPROXY\n')
+    state = tmp_path / 'state'
+    def check(clock, reset=False):
+        if reset:
+            state.write_text('reset')
+        actions = tmp_path / 'operations'
+        actions.write_text('')
+        (tmp_path / 'clock').write_text(f'{clock}.0 0\n')
+        run(tmp_path, fixture + source)
+        assert not (tmp_path / 'lock').exists()
+        return set(actions.read_text().splitlines())
+    state.write_text('ready')
+    assert 'other' in check(100)
+    assert not check(101)
+    assert check(399, True) == {'mangle'}
+    assert not check(403)
+    assert check(404, True) == {'mangle'}
+    assert not check(405)
+    assert (tmp_path / 'lock.stats').read_text().split()[:4] == ['1', '2', '3', '0']
+    (tmp_path / 'broken').touch()
+    assert 'other' in check(406, True)
+    assert not (tmp_path / 'lock.state').exists()
+    (tmp_path / 'broken').unlink()
+    state.write_text('ready')
+    assert 'other' in check(409)
+    (tmp_path / 'reorder').touch()
+    assert 'other' in check(410, True)

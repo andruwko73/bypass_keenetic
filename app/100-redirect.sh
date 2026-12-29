@@ -176,6 +176,52 @@ fi
 # and the kernel still has the same ordered rules. A partial read is a miss.
 redirect_signature() (
     set -o pipefail 2>/dev/null || exit 1
+    # One ordered read. Keep the mangle digest separate so a Keenetic reset
+    # does not invalidate a previously verified NAT and policy configuration.
+    # These lines are data for comparison only, never replayed as commands.
+    tables=$(iptables-save 2>/dev/null | awk '
+        /^#/ || !NF { next }
+        /^\*/ { if (opened || seen[$0]++) exit 1; opened=1; n++ }
+        !opened { exit 1 }
+        /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
+        /^COMMIT$/ { opened=0 }
+        { print }
+        END { if (!n || opened) exit 1 }
+    ') || exit 1
+    mangle=$(printf '%s\n' "$tables" | awk '
+        /^\*mangle$/ { on=1 }
+        on { print }
+        /^COMMIT$/ { on=0 }
+    ') || exit 1
+    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
+    shape=$(printf '%s\n' "$tables" | awk \
+        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
+        /^\*/ { section=$1; next }
+        /^COMMIT$/ { section=""; next }
+        $1==":PREROUTING" {
+            if (section=="*nat") nat=1
+            if (section=="*mangle") mangle=1
+        }
+        section=="*filter" && $1==":FORWARD" { filter=1 }
+        section=="*mangle" && $1=="-A" {
+            for (i=3;i<NF;i++) {
+                if ($i!="-j" && $i!="-g") continue
+                dst=$(i+1)
+                if (dst=="TPROXY") { any=1; if ($2==proxy) target=1 }
+                if (dst==learn || dst==proxy) {
+                    any=1
+                    if ($2=="PREROUTING" && $i=="-j") jump[dst]=1
+                }
+            }
+        }
+        END {
+            if (!nat || !filter || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
+            else if (!any) print "reset"
+            else if (target && jump[learn] && jump[proxy]) print "ready"
+            else print "other"
+        }
+    ') || exit 1
+    common=$(
     {
         set -- "$0"
         for input in "$UDP_POLICY_CONFIG" "$UNBLOCK_DIR"/shadowsocks.txt "$UNBLOCK_DIR"/vmess.txt \
@@ -193,14 +239,21 @@ redirect_signature() (
         ip rule show || exit 1
         ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
         cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
-        iptables-save | awk '
-            /^#/ {next}
-            /^\*/ {if (opened) exit 1; opened=1; tables++}
-            /^:/ {sub(/\[[0-9]+:[0-9]+\]$/, "")}
-            /^COMMIT$/ {if (!opened) exit 1; opened=0}
-            {print}
-            END {if (!tables || opened) exit 1}
+        printf '%s\n' "$tables" | awk '
+            /^\*mangle$/ { hidden=1 }
+            !hidden { print }
+            /^COMMIT$/ { hidden=0 }
         ' || exit 1
+        if [ -n "$TELEGRAM_CALL_LEARN_CHAIN" ] && command -v ip6tables >/dev/null 2>&1; then
+            ip6tables-save -t filter | awk '
+                /^#/ {next}
+                /^\*filter$/ {start=1}
+                /^:/ {sub(/\[[0-9]+:[0-9]+\]$/, "")}
+                /^COMMIT$/ {done=1}
+                {print}
+                END {if (!start || !done) exit 1}
+            ' || exit 1
+        fi
         # IPv4 route sets are matched by name in kernel rules. Keep their
         # shape and empty transitions, plus exact data for all other sets
         # (notably signal, learned and priority sets, including aliases).
@@ -227,17 +280,62 @@ redirect_signature() (
             END { if (!NR) exit 1 }
         ' || exit 1
     } 2>/dev/null | sha256sum | awk 'length($1)==64 {print $1}'
+    ) || exit 1
+    [ "${#common}" = 64 ] || exit 1
+    printf '%s:%s:%s\n' "$common" "${digest%% *}" "$shape"
 )
 
+# Only aggregate counts in tmpfs. The event lock serializes writers.
+redirect_note() {
+    [ -n "${redirect_now:-}" ] && [ "${REDIRECT_LOCK_DIR:-}" != "." ] || return 0
+    full=0 repaired=0 unchanged=0 retries=0
+    if [ -f "$REDIRECT_LOCK_DIR.stats" ]; then
+        read -r full repaired unchanged retries _ < "$REDIRECT_LOCK_DIR.stats" || return 0
+        case "$full$repaired$unchanged$retries" in *[!0-9]*|????????????????????????????????????*) return 0 ;; esac
+    fi
+    case "$1" in
+        full) full=$((full+1)) ;;
+        repair) repaired=$((repaired+1)) ;;
+        skip) unchanged=$((unchanged+1)) ;;
+        retry) retries=$((retries+1)) ;;
+    esac
+    (umask 077; printf '%s %s %s %s %s\n' "$full" "$repaired" "$unchanged" "$retries" "$redirect_now" > "$REDIRECT_LOCK_DIR/counts") &&
+        mv -f "$REDIRECT_LOCK_DIR/counts" "$REDIRECT_LOCK_DIR.stats" || rm -f "$REDIRECT_LOCK_DIR/counts"
+}
+
+redirect_commit() {
+    (umask 077; printf '%s %s\n' "$1" "$redirect_now" > "$REDIRECT_LOCK_DIR/verified") &&
+        mv -f "$REDIRECT_LOCK_DIR/verified" "$redirect_state" || rm -f "$REDIRECT_LOCK_DIR/verified"
+}
+
 redirect_before=""
+repair_target=""
+mangle_only=0
 if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
     read -r redirect_now _ < /proc/uptime
     redirect_now=${redirect_now%%.*}
     if redirect_before=$(redirect_signature) && [ -n "$redirect_before" ]; then
         if [ -f "$redirect_state" ] && read -r last_digest last_second < "$redirect_state" &&
-           [ "$last_digest" = "$redirect_before" ] && [ "$redirect_now" -ge "$last_second" ] &&
-           [ $((redirect_now - last_second)) -lt 30 ]; then
-            exit 0
+           [ "$redirect_now" -ge "$last_second" ] 2>/dev/null; then
+            age=$((redirect_now - last_second))
+            if [ "$last_digest" = "$redirect_before" ] && [ "$age" -lt 30 ]; then
+                redirect_note skip
+                exit 0
+            fi
+            # A previous fixed point is a target, never permission to
+            # skip a reset. Only a completely detached call graph qualifies.
+            if [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
+               [ "${redirect_before%%:*}" = "${last_digest%%:*}" ] &&
+               [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = 1 ] &&
+               [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ]; then
+                if [ "$redirect_before" = "$last_digest" ]; then
+                    redirect_note skip
+                    exit 0
+                fi
+                if [ "${redirect_before##*:}" = reset ]; then
+                    repair_target=$last_digest
+                fi
+            fi
         fi
     else
         redirect_before=""
@@ -256,6 +354,7 @@ cleanup_legacy_redirect_set() {
 	ipset destroy "$set_name" 2>/dev/null || true
 }
 
+refresh_legacy_and_dns() {
 cleanup_legacy_redirect_set unblocktor 9141
 ipset destroy unblockvpn 2>/dev/null || true
 
@@ -270,6 +369,7 @@ for protocol in udp tcp; do
 	if [ -z "$(iptables-save 2>/dev/null | grep "$protocol --dport 53 -j DNAT")" ]; then
 	iptables -I PREROUTING -w -t nat -p "$protocol" --dport 53 -j DNAT --to "$local_ip"; fi
 done
+}
 
 refresh_transparent_udp_quic_reject() {
 	reject_port="$1"
@@ -745,6 +845,7 @@ install_telegram_call_prerouting_jumps() {
 		ipset list "$learned_set" >/dev/null 2>&1 || continue
 		iptables -t mangle -I PREROUTING -p udp -m set --match-set "$learned_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"
 	done
+	[ "$mangle_only" = 1 ] && return 0
 	if [ "$BYPASS_TELEGRAM_CALL_UDP_REDIRECT_ENABLED" != "0" ]; then
 		for proto in shadowsocks vmess vless vless2 trojan hysteria2; do
 			telegram_call_route_enabled "$proto" || continue
@@ -793,7 +894,8 @@ telegram_call_mangle_tproxy_insert_index() {
 }
 
 install_telegram_call_tproxy_prerouting_rule() {
-	insert_index="$(telegram_call_mangle_tproxy_insert_index)"
+	# All TPROXY jumps follow the same, now fixed, block of learning jumps.
+	[ -n "$insert_index" ] || insert_index="$(telegram_call_mangle_tproxy_insert_index)"
 	iptables -t mangle -I PREROUTING "$insert_index" "$@"
 }
 
@@ -815,10 +917,13 @@ install_telegram_call_tproxy_prerouting_jumps() {
 }
 
 refresh_telegram_call_prerouting_jumps() {
-	table_name=mangle chain_name="$TELEGRAM_CALL_LEARN_CHAIN" remove_telegram_call_prerouting_jumps
-	table_name=mangle chain_name="$TELEGRAM_CALL_TPROXY_CHAIN" remove_telegram_call_prerouting_jumps
-	table_name=nat chain_name="$TELEGRAM_CALL_ROUTE_CHAIN" remove_telegram_call_prerouting_jumps
+	if [ "$mangle_only" != 1 ]; then
+		table_name=mangle chain_name="$TELEGRAM_CALL_LEARN_CHAIN" remove_telegram_call_prerouting_jumps
+		table_name=mangle chain_name="$TELEGRAM_CALL_TPROXY_CHAIN" remove_telegram_call_prerouting_jumps
+		table_name=nat chain_name="$TELEGRAM_CALL_ROUTE_CHAIN" remove_telegram_call_prerouting_jumps
+	fi
 	install_telegram_call_prerouting_jumps
+	insert_index=""
 	install_telegram_call_tproxy_prerouting_jumps
 }
 
@@ -846,6 +951,9 @@ telegram_call_active_protocols() {
 }
 
 refresh_telegram_call_learning_rules() {
+	if [ "$mangle_only" = 1 ]; then
+		[ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = 1 ] && [ -n "$(telegram_call_active_protocols)" ] || return 1
+	fi
 	if [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = "0" ]; then
 		cleanup_telegram_call_learning_rules
 		return
@@ -859,14 +967,16 @@ refresh_telegram_call_learning_rules() {
 
 	reset_iptables_chain mangle "$TELEGRAM_CALL_LEARN_CHAIN"
 	reset_iptables_chain mangle "$TELEGRAM_CALL_TPROXY_CHAIN"
-	reset_iptables_chain nat "$TELEGRAM_CALL_ROUTE_CHAIN"
-	ensure_timeout_ipset "$TELEGRAM_CALL_CLIENT_SET" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
-	refresh_telegram_call_signal_set || return 0
-	for proto in $active_protocols; do
-		client_set="$(telegram_call_client_set "$proto")"
-		[ -n "$client_set" ] || continue
-		ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
-	done
+	if [ "$mangle_only" != 1 ]; then
+		reset_iptables_chain nat "$TELEGRAM_CALL_ROUTE_CHAIN"
+		ensure_timeout_ipset "$TELEGRAM_CALL_CLIENT_SET" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
+		refresh_telegram_call_signal_set || return 0
+		for proto in $active_protocols; do
+			client_set="$(telegram_call_client_set "$proto")"
+			[ -n "$client_set" ] || continue
+			ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || return 0
+		done
+	fi
 	telegram_call_tproxy_ready=0
 	if ensure_telegram_call_tproxy_support; then
 		telegram_call_tproxy_ready=1
@@ -875,7 +985,7 @@ refresh_telegram_call_learning_rules() {
 	for excluded_destination in $(telegram_call_excluded_destinations); do
 		iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -d "$excluded_destination" -j RETURN
 		iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -d "$excluded_destination" -j RETURN
-		iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -d "$excluded_destination" -j RETURN
+		[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -d "$excluded_destination" -j RETURN
 	done
 
 	for proto in $active_protocols; do
@@ -908,7 +1018,7 @@ refresh_telegram_call_learning_rules() {
 		ipset list "$base_set" >/dev/null 2>&1 || continue
 		ipset list "$client_set" >/dev/null 2>&1 || continue
 		ipset list "$signal_set" >/dev/null 2>&1 || continue
-		ensure_timeout_ipset "$learned_set" "$BYPASS_TELEGRAM_CALL_ADDRESS_TIMEOUT" 256 || continue
+		[ "$mangle_only" = 1 ] || ensure_timeout_ipset "$learned_set" "$BYPASS_TELEGRAM_CALL_ADDRESS_TIMEOUT" 256 || continue
 		iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p udp -m set --match-set "$learned_set" dst \
 			-j SET --add-set "$client_set" src --exist --timeout "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT"
 		iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p udp -m set --match-set "$learned_set" dst \
@@ -920,14 +1030,14 @@ refresh_telegram_call_learning_rules() {
 		if [ "$BYPASS_TELEGRAM_CALL_SIGNAL_ROUTE_ENABLED" != "0" ]; then
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				if mobile_push_port_is_direct "$signal_port"; then
-					iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" -j RETURN
+					[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" -j RETURN
 				else
-					iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" \
+					[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" \
 						-j REDIRECT --to-ports "$target_port"
 				fi
 			done
 			if [ "$BYPASS_TELEGRAM_CALL_UDP_REDIRECT_ENABLED" != "0" ]; then
-				iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m udp -m set --match-set "$signal_set" dst --dport 1024:65535 \
+				[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m udp -m set --match-set "$signal_set" dst --dport 1024:65535 \
 					-j REDIRECT --to-ports "$target_port"
 			fi
 		fi
@@ -935,7 +1045,7 @@ refresh_telegram_call_learning_rules() {
 	for known_set in $(telegram_call_known_route_sets); do
 		ipset list "$known_set" >/dev/null 2>&1 || continue
 		iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
-		iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
+		[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
 	done
 	for proto in $active_protocols; do
 		learned_set="$(telegram_call_learned_set "$proto")"
@@ -948,7 +1058,7 @@ refresh_telegram_call_learning_rules() {
 				-j TPROXY --on-port "$tproxy_port" --tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK"
 		fi
 		if [ "$BYPASS_TELEGRAM_CALL_UDP_REDIRECT_ENABLED" != "0" ] && [ -n "$target_port" ]; then
-			iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"
+			[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"
 		fi
 	done
 	refresh_telegram_call_prerouting_jumps
@@ -966,6 +1076,7 @@ refresh_telegram_call_learning_rules() {
 #    iptables -w -t nat -I PREROUTING -i br0 -p tcp --dport 53 -j DNAT --to 192.168.1.1
 #fi
 
+refresh_protocol_redirects() {
 if [ -z "$(iptables-save 2>/dev/null | grep unblocksh)" ]; then
 	ipset create unblocksh hash:net -exist 2>/dev/null
 
@@ -1068,14 +1179,6 @@ while iptables -C FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m u
 	delete_redirect_rule -D FORWARD -w -p udp -m set --match-set unblockvless2udp dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable || break
 done
 
-vless2_key_path=""
-for candidate in /opt/etc/xray/vless2.key /opt/etc/v2ray/vless2.key; do
-	if [ -s "$candidate" ]; then
-		vless2_key_path="$candidate"
-		break
-	fi
-done
-
 if [ -n "$vless2_key_path" ]; then
 	if ! iptables -t nat -C PREROUTING -w -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814 2>/dev/null; then
 		iptables -I PREROUTING -w -t nat -p tcp -m set --match-set unblockvless2 dst -j REDIRECT --to-ports 10814
@@ -1085,14 +1188,6 @@ if [ -n "$vless2_key_path" ]; then
 	fi
 	refresh_transparent_udp_quic_reject 10814 "$BYPASS_UDP_QUIC_BLOCK_VLESS2"
 fi
-
-hysteria2_key_path=""
-for candidate in /opt/etc/xray/hysteria2.key /opt/etc/v2ray/hysteria2.key; do
-	if [ -s "$candidate" ]; then
-		hysteria2_key_path="$candidate"
-		break
-	fi
-done
 
 ipset create unblockhy2 hash:net -exist 2>/dev/null
 ipset create unblockhy2udp hash:net -exist 2>/dev/null
@@ -1111,6 +1206,7 @@ if [ -n "$hysteria2_key_path" ]; then
 	iptables -I PREROUTING -w -t nat -p udp -m set --match-set unblockhy2 dst -j REDIRECT --to-ports 10841
 	refresh_transparent_udp_quic_reject 10841 "$BYPASS_UDP_QUIC_BLOCK_HYSTERIA2"
 fi
+}
 
 remove_vless_priority_redirect_rules() {
 	for priority_set in unblockvlesspriority unblockvless2priority; do
@@ -1291,7 +1387,7 @@ remove_chrome_remote_desktop_tproxy_rules() {
 }
 
 refresh_chrome_remote_desktop_tproxy() {
-	remove_chrome_remote_desktop_tproxy_rules
+	[ "$mangle_only" = 1 ] || remove_chrome_remote_desktop_tproxy_rules
 	[ "$BYPASS_CHROME_REMOTE_DESKTOP_TPROXY_ENABLED" != "0" ] || return 0
 
 	chrome_remote_desktop_route="$(chrome_remote_desktop_route_protocol)"
@@ -1303,12 +1399,47 @@ refresh_chrome_remote_desktop_tproxy() {
 	iptables -t mangle -I PREROUTING 1 -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 		--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j TPROXY --on-port "$tproxy_port" \
 		--tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK" || return 0
+	[ "$mangle_only" = 1 ] && return 0
 	if ! iptables -t nat -I PREROUTING 1 -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 		--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j RETURN; then
 		remove_chrome_remote_desktop_tproxy_rules
 	fi
 }
 
+vless2_key_path=""
+for candidate in /opt/etc/xray/vless2.key /opt/etc/v2ray/vless2.key; do
+	if [ -s "$candidate" ]; then
+		vless2_key_path="$candidate"
+		break
+	fi
+done
+
+hysteria2_key_path=""
+for candidate in /opt/etc/xray/hysteria2.key /opt/etc/v2ray/hysteria2.key; do
+	if [ -s "$candidate" ]; then
+		hysteria2_key_path="$candidate"
+		break
+	fi
+done
+
+# Rebuild only the lost service chains from policy, never from saved commands.
+# Even a successful shell return must match the entire previous fixed point.
+if [ -n "$repair_target" ]; then
+    mangle_only=1
+    if refresh_telegram_call_learning_rules && refresh_chrome_remote_desktop_tproxy &&
+       [ "$redirect_failed" = 0 ] && repaired_signature=$(redirect_signature) &&
+       [ "$repaired_signature" = "$repair_target" ]; then
+        redirect_commit "$repaired_signature"
+        redirect_note repair
+        exit 0
+    fi
+    mangle_only=0
+    redirect_note retry
+fi
+
+redirect_note full
+refresh_legacy_and_dns
+refresh_protocol_redirects
 refresh_vless_tcp_priority
 refresh_vless_priority_redirects
 
@@ -1440,7 +1571,12 @@ refresh_chrome_remote_desktop_tproxy
 
 if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
    redirect_after=$(redirect_signature) && [ "$redirect_after" = "$redirect_before" ]; then
-    (umask 077; printf '%s %s\n' "$redirect_after" "$redirect_now" > "$REDIRECT_LOCK_DIR/verified") &&
-        mv -f "$REDIRECT_LOCK_DIR/verified" "$redirect_state" || rm -f "$REDIRECT_LOCK_DIR/verified"
+    # A failed restore can leave the same detached graph on both reads.
+    # Never certify a missing call graph just because the snapshot was stable.
+    if [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" != 1 ] ||
+       [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" != 1 ] ||
+       [ "${redirect_after##*:}" = ready ]; then
+        redirect_commit "$redirect_after"
+    fi
 fi
 exit "$redirect_failed"
