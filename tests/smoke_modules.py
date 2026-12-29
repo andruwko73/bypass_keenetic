@@ -6142,10 +6142,10 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'BYPASS_RUNTIME_DEDUPE_LOCK_STALE_SECONDS:-120' in s99unblock
     assert 'BYPASS_VLESS_PRIORITY_REFRESH_INTERVAL_SECONDS:-900' in s99unblock
     assert 'BYPASS_VLESS_PRIORITY_REFRESH_STATE_FILE' in s99unblock
-    scheduler_pids_block = s99unblock.split('scheduler_pids() {', 1)[1].split('\n}', 1)[0]
-    assert 'S99unblock scheduler' in scheduler_pids_block
-    assert 'S99unblock start' not in scheduler_pids_block
-    assert 'S99unblock restart' not in scheduler_pids_block
+    assert 'cleanup_orphan_schedulers' not in s99unblock
+    assert 'ps w ' not in s99unblock.split('is_running() {', 1)[1].split('run_refresh() {', 1)[0]
+    assert 'claim_workspace "$SCHEDULER_LOCK" scheduler' in s99unblock
+    assert 'process_stamp "$pid"' in s99unblock
     assert 'apply_vless_priority_domain_ips_if_due()' in s99unblock
     assert 'priority_refresh_due()' in s99unblock
     assert 'dedupe_vless_priority_overlaps()' in s99unblock
@@ -6155,8 +6155,8 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS="${YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS:-7200}"' in s99unblock
     assert 'YOUTUBE_EDGE_PREFETCH_RETRY_SECONDS="${YOUTUBE_EDGE_PREFETCH_RETRY_SECONDS:-180}"' in s99unblock
     assert 'APP_RUNTIME_MODE_FILE="${APP_RUNTIME_MODE_FILE:-/opt/etc/bot_app_mode}"' in s99unblock
-    assert 'dedupe_lock_pid_is_active()' in s99unblock
-    assert 'dedupe_lock_age_seconds()' in s99unblock
+    assert 'route_lock.py' in s99unblock and 'route_lock.py' in ipset_script
+    assert 'owns_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner"' in s99unblock
     assert 'youtube_edge_prefetch_skipped_reason()' in s99unblock
     assert 'low_available_memory|high_cpu|high_load|unblock_running|pool_probe_running|already_running)' in s99unblock
     assert 'refresh_skip_allowed()' in s99unblock
@@ -6180,7 +6180,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'YOUTUBE_EDGE_PREFETCH_RUNNER="${YOUTUBE_EDGE_PREFETCH_RUNNER:-/opt/etc/bot/youtube_edge_prefetch_runner.py}"' in s99unblock
     assert 'PYTHONPATH="/opt/etc/bot" "$python_bin" "$YOUTUBE_EDGE_PREFETCH_RUNNER" --trigger "$trigger"' in s99unblock
     assert 'UNBLOCK_IPSET_LOCK_DIR="${UNBLOCK_IPSET_LOCK_DIR:-/tmp/bypass-unblock-ipset.lock}"' in s99unblock
-    assert 'UNBLOCK_IPSET_LOCK_STALE_SECONDS="${UNBLOCK_IPSET_LOCK_STALE_SECONDS:-600}"' in s99unblock
+    assert 'process_stamp "$holder"' in s99unblock
     assert 'unblock_ipset_running()' in s99unblock
     assert 'unblock_ipset_running && return 0' in s99unblock
     assert 'UNBLOCK_IPSET_LOCK_BUSY_QUIET=1 /opt/bin/unblock_ipset.sh >> "$LOG_FILE" 2>&1 || true' in s99unblock
@@ -6200,11 +6200,11 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'start_scheduler' in tick_body
     assert 'run_refresh_if_due' in tick_body
     assert 'while :' in s99unblock
-    assert 'scheduler_pids()' in s99unblock
+    assert 'kill ' not in tick_body
     assert 'run_scheduler_loop()' in s99unblock
-    assert '"/opt/etc/init.d/S99unblock scheduler"' in s99unblock
+    assert 'SCHEDULER_LOCK/heartbeat' in tick_body
     assert '"$0" scheduler &' in s99unblock
-    assert 'cleanup_orphan_schedulers' in s99unblock
+    assert 'stop_scheduler_pid' not in tick_body
     assert 'stop_scheduler_pid "$pid"' in s99unblock
     assert 'run_service_runtime_dedupe()' in s99unblock
     assert 'verified_runtime_cleanup(sys.argv[2].split())' in s99unblock
@@ -6242,8 +6242,8 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert '"$UNBLOCK_DIR/trojan.txt"' in s99unblock
     assert 'runtime_dedupe_due()' in s99unblock
     assert 'mark_runtime_dedupe_done' in s99unblock
-    assert 'acquire_runtime_dedupe_lock || return 0' in s99unblock
-    assert '*unblock_ipset.sh*) continue ;;' in s99unblock
+    assert 'if ! acquire_runtime_dedupe_lock' in s99unblock
+    assert 'pgrep -P' not in s99unblock
     assert 'dedupe_vless_final_ipsets()' in ipset_script
     assert 'from youtube_route_owner import youtube_route_owner' in ipset_script
     assert 'YOUTUBE_ROUTE_PROTOCOL_CACHE' in ipset_script
@@ -6409,20 +6409,19 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'ipset test "$current_ipv6_set" "$active_ipv6"' in ipset_script
     assert 'ipv6_resolve_should_run && ipv6_resolve_all=1' in ipset_script
     assert '[ "$ipv6_resolve_all" = "1" ] || [ "$youtube_ipv6_domain" = "1" ] || continue' in ipset_script
-    assert 'lock_pid_is_active()' in ipset_script
-    assert 'lock_pid_is_unblock_refresh()' in ipset_script
-    assert 'stop_stale_lock_process()' in ipset_script
-    assert 'recover_existing_lock()' in ipset_script
-    assert 'Stopped stale unblock_ipset process pid' in ipset_script
+    assert 'claim_refresh || lock_busy_exit' in ipset_script
+    assert 'route_lock.py" "$LOCK_DIR" ipset' in ipset_script
+    assert 'stop_stale_lock_process' not in ipset_script
+    assert 'rm -rf "$LOCK_DIR"' not in ipset_script
+    assert 'trap cleanup EXIT' in ipset_script
     assert 'cleanup_stale_tmp_unblock_sets' in ipset_script
     assert "grep '^tmp_unblock'" in ipset_script
     assert 'ipset_references "$stale_set"' in ipset_script
-    assert 'Removed stale unblock_ipset lock with non-refresh pid' in ipset_script
-    assert 'Removed stale unblock_ipset lock without active pid' in ipset_script
-    assert 'Removed stale unblock_ipset lock' in ipset_script
+    assert 'release_refresh()' in ipset_script
+    assert '[ "$saved" = "$refresh_owner" ]' in ipset_script
     assert 'printf \'%s\\n\' "$$" > "$LOCK_DIR/pid"' in ipset_script
     assert 'rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started_at"' in ipset_script
-    assert 'mkdir -p "$tmp_dir" || {\n\trm -f "$LOCK_DIR/pid" "$LOCK_DIR/started_at"' in ipset_script
+    assert 'mkdir -p "$tmp_dir" || {\n\trelease_refresh' in ipset_script
     assert 'STATUS_FILE="${IPSET_STATUS_FILE:-/opt/tmp/bypass_ipset_status.json}"' in ipset_script
     assert 'DNS_WAIT_SECONDS="${DNS_WAIT_SECONDS:-60}"' in ipset_script
     assert 'for set_name in $SET_NAMES $EXTRA_SET_NAMES; do' in ipset_script

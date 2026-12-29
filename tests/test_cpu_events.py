@@ -156,7 +156,10 @@ def test_differential_against_full_analyzer(tmp_path):
     assert [digest != got[0] for digest in got] == issues
 
 
-@pytest.mark.parametrize('rc,text', [(1, dump({})), (0, ''), (0, 'add unblockvless 192.0.2.1')])
+@pytest.mark.parametrize('rc,text', [
+    (1, dump({})), (0, ''), (0, 'add unblockvless 192.0.2.1'),
+    (0, 'create unblockvless hash:net\n'),
+])
 def test_worker_rejects_incomplete_snapshot(rc, text):
     def failed(args, **kwargs):
         assert args == ['ipset', 'save']
@@ -623,7 +626,7 @@ def test_scheduler_verifies_exact_postimage(monkeypatch, interference):
     def command(argv, **kwargs):
         return SimpleNamespace(stdout=next(replies), returncode=int(interference == 'failed' and argv[1] == 'del'))
 
-    def cleanup(*, strict, run_command):
+    def cleanup(*, strict, run_command, delete_batch):
         assert strict
         run_command(['ipset', 'save'])
         rc = run_command(['ipset', 'del', 'a', '192.0.2.1']).returncode
@@ -1233,3 +1236,156 @@ mangle_only=0
 if call_set_exists unblockvless2; then exit 6; fi
 cat calls
 """) == ['unblockvless', 'unblockvless2']
+
+
+def test_live_pair_prefilter_matches_full_path(monkeypatch):
+    rng = random.Random(1122)
+    padding = {f'198.19.0.{i}' for i in range(1, 130)}
+    sample = ['0.0.0.0/0', '198.19.0.1/29', '198.19.0.1/32', '198.19.0.96/28',
+              '198.19.0.254', '198.19.0.1', '198.19.0.10', '198.19.0.127/26']
+    extra = ['2001:db8::1', '2001:db8::/32', 'bad', '198.19.0.1/255.255.255.0']
+    for i in range(120):
+        values = sample + extra if i % 3 == 0 else sample
+        left = padding | set(rng.sample(values, 5))
+        right = set(rng.sample(values, 4))
+        args = dict(loser_priority_members=rng.sample(values, 2),
+                    winner_priority_members=rng.sample(values, 2))
+        f = service_routes._runtime_overlapping_loser_members
+        actual = f(left, right, **args)
+        with monkeypatch.context() as patch:
+            patch.setattr(service_routes, '_ipv4_pair_candidates', lambda a, b: (a, b))
+            assert actual == f(left, right, **args)
+
+
+@pytest.mark.parametrize('fault', ['none', 'partial', 'concurrent', 'invalid'])
+def test_verified_batch_deletes_only_exact_pair(monkeypatch, fault):
+    members = ['192.0.2.1', '192.0.2.2']
+    prefix = 'create unblockvless hash:net\n'
+    before = prefix + ''.join('add unblockvless ' + ip + '\n' for ip in members)
+    snapshots = iter([before, before if fault == 'concurrent' else prefix])
+    writes = []
+
+    def command(args, **kw):
+        if args == ['ipset', 'save']:
+            return SimpleNamespace(returncode=0, stdout=next(snapshots))
+        assert args == ['ipset', 'restore']
+        writes.append(kw['input'])
+        return SimpleNamespace(returncode=int(fault == 'partial'))
+
+    def cleanup(*, strict, run_command, delete_batch):
+        run_command(['ipset', 'save'])
+        targets = ['192.0.2.1\nflush', members[1]] if fault == 'invalid' else members
+        ok = delete_batch('unblockvless', targets)
+        return {'deleted_members': 2 if ok else 0, 'failed_members': 0 if ok else 2}
+
+    monkeypatch.setattr(service_routes, 'cleanup_runtime_service_route_intersections', cleanup)
+    _, snapshot = service_routes.verified_runtime_cleanup(['unblockvless'], run_command=command)
+    assert snapshot == (prefix if fault == 'none' else None)
+    assert writes == ([] if fault == 'invalid' else ['del unblockvless 192.0.2.1\ndel unblockvless 192.0.2.2\n'])
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+def test_priority_dns_preserves_family_order_and_rejects_partial(tmp_path, workers):
+    import route_dns_batch as dns
+    requests = tmp_path / 'requests'
+    requests.write_text('@ unblockvless A one.test\n@ unblockvless AAAA one.test\n')
+    for fail in (False, True):
+        def resolve(query):
+            assert query[2:] == ('127.0.0.1', 53)
+            return (['192.0.2.7'], 1, True) if query[1] == 'A' else ([], 0, not fail)
+
+        def run_batch():
+            return dns.priority_answers(requests, '127.0.0.1', 53, workers, resolve=resolve)
+
+        if fail:
+            with pytest.raises(ValueError):
+                run_batch()
+        else:
+            assert run_batch() == 'one.test A 192.0.2.7 #1\none.test AAAA #0'
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='requires Linux /proc and flock')
+def test_abandoned_lock_owner_and_legacy_priority(tmp_path, monkeypatch):
+    import os
+    import route_lock
+    lock = tmp_path / 'lock'
+    priority = lock / 'priority'
+    priority.mkdir(parents=True)
+    (priority / 'answers').touch()
+    (priority / 'owners').touch()
+    now = int(time.time())
+    monkeypatch.setattr(route_lock.time, 'time', lambda: now)
+    for age in (119, 120):
+        os.utime(lock, (now - age, now - age))
+        assert route_lock.recover(lock, 'dedupe', 120) == (age == 120)
+    assert not lock.exists()
+    lock.mkdir()
+    (lock / 'pid').write_text(str(os.getpid()))
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    token = f'{os.getpid()} {route_lock.identity(os.getpid())} {boot} 0'
+    (lock / 'owner').write_text(token)
+    assert not route_lock.recover(lock, 'ipset', 0)
+    # A reused PID is not the recorded process. Preserve unknown objects.
+    (lock / 'owner').write_text(f'{os.getpid()} 0 {boot} 0')
+    (lock / 'foreign').touch()
+    with pytest.raises(ValueError):
+        route_lock.recover(lock, 'ipset', 0)
+    (lock / 'foreign').unlink()
+    (lock / 'generation').symlink_to(lock / 'pid')
+    with pytest.raises(ValueError):
+        route_lock.recover(lock, 'ipset', 0)
+    (lock / 'generation').unlink()
+    assert route_lock.recover(lock, 'ipset', 0)
+    assert not lock.exists()
+
+
+@pytest.mark.skipif(not shutil.which('busybox') or sys.platform != 'linux', reason='BusyBox /proc lifecycle')
+def test_cron_preserves_scheduler_and_dns_child(tmp_path):
+    import os
+    # Run the actual entrypoint. No network, host ipsets or system paths.
+    f = tmp_path / 'S99unblock'
+    source = SCHED.replace('#!/bin/sh', '#!' + shutil.which('busybox') + ' ash', 1)
+    before, dispatch = source.split('trap cleanup_session EXIT', 1)
+    f.write_text(before + r"""
+run_refresh_if_check_due() { :; }
+run_youtube_edge_cdn_quality_if_due() { :; }
+run_youtube_edge_prefetch_if_due() { :; }
+unblock_ipset_running() { return 1; }
+priority_refresh_due() { return 0; }
+prepare_priority_dns() (
+    touch resolving
+    while [ ! -f finish ]; do sleep 0.05; done
+    touch resolved
+)
+apply_vless_priority_domain_ips_if_due() { test -f resolved && touch applied; }
+runtime_dedupe_due() { test -f applied && touch complete; return 1; }
+trap cleanup_session EXIT""" + dispatch)
+    f.chmod(0o700)
+    env = dict(os.environ, BYPASS_UNBLOCK_REFRESH_PID_FILE=str(tmp_path / 'pid'),
+               REDIRECT_LOCK_DIR=str(tmp_path / 'redirect'),
+               BOT_DIR=str(APP), BYPASS_RUNTIME_DEDUPE_LOCK_DIR=str(tmp_path / 'writer'))
+    opts = dict(cwd=tmp_path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def wait_file(name):
+        for _ in range(120):
+            if (tmp_path / name).is_file():
+                return
+            time.sleep(.05)
+        pytest.fail('missing ' + name)
+
+    starts = [subprocess.Popen([f, 'start'], **opts) for _ in range(2)]
+    try:
+        assert [p.wait(timeout=8) for p in starts] == [0, 0]
+        wait_file('resolving')
+        pid = (tmp_path / 'pid').read_text()
+        assert not (tmp_path / 'writer').exists()
+        subprocess.run([f, 'tick'], check=True, timeout=5, **opts)
+        assert (tmp_path / 'pid').read_text() == pid
+        assert not (tmp_path / 'complete').exists()
+        (tmp_path / 'finish').touch()
+        wait_file('complete')
+    finally:
+        (tmp_path / 'finish').touch()
+        subprocess.run([f, 'stop'], check=True, timeout=10, **opts)
+    assert not (tmp_path / 'writer').exists()
+    assert not (tmp_path / 'pid').exists()

@@ -618,6 +618,41 @@ def _runtime_priority_overlap_is_protected(left_network, right_network, left_pri
     return False
 
 
+def _ipv4_pair_candidates(left, right):
+    """Prune only disjoint ranges from the freshly reread pair, never a report."""
+    import socket
+
+    def spans(values):
+        out = []
+        for value in values:
+            address, sep, bits = value.partition('/')
+            if sep and (not bits.isdecimal() or len(bits) > 2 or
+                        bits != str(int(bits)) or int(bits) > 32):
+                raise ValueError('non-canonical mask')
+            size = 1 << (32 - int(bits)) if sep else 1
+            low = int.from_bytes(socket.inet_pton(socket.AF_INET, address), 'big') & -size
+            out.append((low, low + size - 1, value))
+        return sorted(out)
+
+    def possible(items, peers):
+        index = 0
+        keep = []
+        for low, high, value in items:
+            while index < len(peers) and peers[index][1] < low:
+                index += 1
+            if index == len(peers):
+                break
+            if peers[index][0] <= high:
+                keep.append(value)
+        return keep
+
+    try:
+        a, b = spans(left), spans(right)
+    except (AttributeError, ValueError, OverflowError, OSError, TypeError):
+        return left, right
+    return possible(a, b), possible(b, a)
+
+
 def _runtime_overlapping_loser_members(
     loser_members,
     winner_members,
@@ -625,6 +660,14 @@ def _runtime_overlapping_loser_members(
     loser_priority_members=None,
     winner_priority_members=None,
 ):
+    if isinstance(loser_members, (set, list, tuple, frozenset)) and isinstance(
+            winner_members, (set, list, tuple, frozenset)):
+        if not loser_members or not winner_members:
+            return []
+        if len(loser_members) + len(winner_members) >= 128:
+            loser_members, winner_members = _ipv4_pair_candidates(loser_members, winner_members)
+            if not loser_members:
+                return []
     loser_items = _runtime_network_items(loser_members)
     winner_items = _runtime_network_items(winner_members)
     loser_priority = _runtime_priority_networks(loser_priority_members)
@@ -704,7 +747,8 @@ def _runtime_cleanup_pairs_for_issue(issue, target_protocol):
     return pairs
 
 
-def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=False, check_routes=None):
+def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=False, check_routes=None,
+                                  delete_batch=None):
     import route_intersections
 
     loser_set = pair.get('loser_set') or ''
@@ -738,11 +782,19 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=Fa
     # invalidate this plan and leave the scheduler deadline untouched.
     if delete_members and check_routes is not None and not check_routes():
         raise RuntimeError('route assignments changed during cleanup')
-    for member in delete_members:
-        if _runtime_command_ok(['ipset', 'del', loser_set, member], run_command=run_command):
-            deleted += 1
+    if delete_batch and len(delete_members) > 1:
+        # Only the scheduler verifies the exact postimage. Never retry a
+        # partially applied restore against a stale pair.
+        if delete_batch(loser_set, delete_members):
+            deleted = len(delete_members)
         else:
-            failed += 1
+            failed = len(delete_members)
+    else:
+        for member in delete_members:
+            if _runtime_command_ok(['ipset', 'del', loser_set, member], run_command=run_command):
+                deleted += 1
+            else:
+                failed += 1
     result = {
         **pair,
         'overlap_members': len(delete_members),
@@ -788,7 +840,26 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run):
                 expected.remove(item)
         return result
 
-    result = cleanup_runtime_service_route_intersections(strict=True, run_command=tracked)
+    def delete_batch(name, members):
+        nonlocal changed
+        items = [('add', name, member) for member in members]
+        if (changed or not expected or name not in _runtime_set_index() or
+                any(row not in expected or _runtime_ip_network(row[2]) is None or
+                    row[2].split() != [row[2]] or '%' in row[2] for row in items)):
+            changed = True
+            return False
+        commands = ''.join(f'del {name} {member}\n' for member in members)
+        result = run_command(['ipset', 'restore'], input=commands, text=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+        if result.returncode:
+            changed = True
+            return False
+        expected.difference_update(items)
+        return True
+
+    result = cleanup_runtime_service_route_intersections(
+        strict=True, run_command=tracked, delete_batch=delete_batch,
+    )
     if changed or not expected or not result['deleted_members'] or result['failed_members']:
         return result, None
     final = run_command(['ipset', 'save'], capture_output=True, text=True, timeout=6)
@@ -805,6 +876,7 @@ def cleanup_runtime_service_route_intersections(
     include_runtime=True,
     strict=False,
     run_command=subprocess.run,
+    delete_batch=None,
 ):
     if report is None:
         import route_intersections
@@ -877,7 +949,7 @@ def cleanup_runtime_service_route_intersections(
     applied = [
         _delete_runtime_pair_overlaps(
             pair, run_command=run_command, strict=strict,
-            check_routes=routes_unchanged if strict else None,
+            check_routes=routes_unchanged if strict else None, delete_batch=delete_batch,
         )
         for pair in pair_plans
     ]

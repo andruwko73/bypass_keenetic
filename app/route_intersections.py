@@ -291,6 +291,14 @@ def read_runtime_ipset_members_map(set_names, *, run_command=subprocess.run, str
             if len(parts) >= 3 and parts[0] == 'add' and parts[1] in wanted:
                 members_by_set[parts[1]].add(parts[2])
         if snapshot_format:
+            if strict:
+                # IPv6 can be disabled as a family. A partial set list, in
+                # particular a missing priority set, must never enable deletes.
+                required = wanted
+                if not any(name.endswith('6') for name in created & wanted):
+                    required = {name for name in wanted if not name.endswith('6')}
+                if not required.issubset(created):
+                    raise RuntimeError('incomplete routing sets')
             return members_by_set
     if strict:
         raise RuntimeError('missing ipset snapshot')

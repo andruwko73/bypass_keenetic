@@ -339,8 +339,36 @@ def batch(directory, suffix, env):
     return stats
 
 
+def priority_answers(path, host, port, workers=1, *, resolve=query_dns):
+    """One fresh local answer per owner/family. Never reuse stale batch cache."""
+    requests = []
+    for row in Path(path).read_text(encoding='ascii').splitlines():
+        marker, owner, family, domain = row.split()
+        if marker != '@' or owner not in ('unblockvless', 'unblockvless2') or family not in ('A', 'AAAA'):
+            raise ValueError('invalid priority input')
+        requests.append((domain, family, host, int(port)))
+        if len(requests) > 512:
+            raise ValueError('priority query limit')
+    deadline = time.monotonic() + 25
+    rows = []
+    width = min(2, max(1, workers))
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        # Submit at most two at a time. An early failure must not drain a queue.
+        for offset in range(0, len(requests), width):
+            pending = [(q, pool.submit(resolve, q)) for q in requests[offset:offset + width]]
+            for (domain, family, _, _), future in pending:
+                values, _, ok = future.result()
+                if not ok or time.monotonic() > deadline:
+                    raise ValueError('incomplete priority answer')
+                rows.append(' '.join([domain, family, *values, '#' + str(len(values))]))
+    return '\n'.join(rows)
+
+
 if __name__ == '__main__':
     try:
+        if sys.argv[1] == '--priority':
+            print(priority_answers(*sys.argv[2:5], workers=2))
+            sys.exit(0)
         started = time.monotonic()
         stats = batch(sys.argv[1], sys.argv[2], os.environ)
         print('DNS batch: ' + json.dumps(dict(stats, seconds=round(time.monotonic() - started, 3))))

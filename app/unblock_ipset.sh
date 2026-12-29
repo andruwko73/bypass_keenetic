@@ -33,112 +33,40 @@ IPV4_RE='[0-9]{1,3}(\.[0-9]{1,3}){3}'
 LOCAL_RE='localhost|^0\.|^127\.|^10\.|^172\.16\.|^192\.168\.|^::|^fc..:|^fd..:|^fe..:'
 ipv6_resolve_auto_state=""
 
-lock_pid_is_active() {
-	pid="$(lock_pid)"
-	[ -n "$pid" ] || return 1
-	kill -0 "$pid" 2>/dev/null
-}
-
 lock_busy_exit() {
 	[ "$LOCK_BUSY_QUIET" = "1" ] || echo "unblock_ipset is already running."
 	exit 0
 }
 
-lock_pid() {
-	pid_file="$LOCK_DIR/pid"
-	[ -s "$pid_file" ] || return 1
-	sed -n '1p' "$pid_file" 2>/dev/null | tr -cd '0-9'
+claim_refresh() {
+    if ! mkdir -m 700 "$LOCK_DIR" 2>/dev/null; then
+        [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ] || return 1
+        python3 -B "$BOT_DIR/route_lock.py" "$LOCK_DIR" ipset "$LOCK_STALE_SECONDS" || return 1
+        mkdir -m 700 "$LOCK_DIR" 2>/dev/null || return 1
+    fi
+    IFS= read -r line < /proc/self/stat || exit 1
+    set -- ${line##*) }
+    IFS= read -r boot < /proc/sys/kernel/random/boot_id || exit 1
+    read -r started rest < /proc/uptime || exit 1
+    refresh_owner="$$ ${20} $boot ${started%.*}"
+    printf '%s\n' "$refresh_owner" > "$LOCK_DIR/owner" &&
+        printf '%s\n' "$$" > "$LOCK_DIR/pid" &&
+        date +%s > "$LOCK_DIR/started_at" || exit 1
 }
 
-lock_pid_command() {
-	pid="$(lock_pid)"
-	[ -n "$pid" ] || return 1
-	tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null
+release_refresh() {
+    [ -f "$LOCK_DIR/owner" ] && read -r saved < "$LOCK_DIR/owner" &&
+        [ "$saved" = "$refresh_owner" ] || return 1
+    rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started_at" "$LOCK_DIR/owner" "$LOCK_DIR/generation"
+    rmdir "$LOCK_DIR" 2>/dev/null
 }
 
-lock_pid_is_unblock_refresh() {
-	cmdline="$(lock_pid_command)"
-	case "$cmdline" in
-		*unblock_ipset.sh*) return 0 ;;
-	esac
-	return 1
-}
-
-lock_age_seconds() {
-	now="$(date +%s 2>/dev/null || echo 0)"
-	mtime="$(stat -c %Y "$LOCK_DIR" 2>/dev/null || echo 0)"
-	case "$now:$mtime" in
-		*[!0-9:]*|0:*|*:0) printf '%s\n' 0; return ;;
-	esac
-	if [ "$now" -gt "$mtime" ] 2>/dev/null; then
-		printf '%s\n' "$((now - mtime))"
-	else
-		printf '%s\n' 0
-	fi
-}
-
-stop_stale_lock_process() {
-	pid="$(lock_pid)"
-	[ -n "$pid" ] || return 1
-	if lock_pid_is_unblock_refresh; then
-		kill "$pid" >/dev/null 2>&1 || true
-		sleep 2
-		if kill -0 "$pid" >/dev/null 2>&1; then
-			kill -9 "$pid" >/dev/null 2>&1 || true
-		fi
-		echo "Stopped stale unblock_ipset process pid ${pid}."
-		return 0
-	fi
-	echo "Removed stale unblock_ipset lock with non-refresh pid ${pid}."
-	return 0
-}
-
-recover_existing_lock() {
-	lock_age="$(lock_age_seconds)"
-	if lock_pid_is_active; then
-		if [ "$lock_age" -ge "$LOCK_STALE_SECONDS" ] 2>/dev/null; then
-			stop_stale_lock_process
-			return 0
-		fi
-		return 1
-	fi
-
-	# Avoid racing a just-started refresh between mkdir and pid write.
-	sleep 1
-	if lock_pid_is_active; then
-		lock_age="$(lock_age_seconds)"
-		if [ "$lock_age" -ge "$LOCK_STALE_SECONDS" ] 2>/dev/null; then
-			stop_stale_lock_process
-			return 0
-		fi
-		return 1
-	fi
-
-	echo "Removed stale unblock_ipset lock without active pid."
-	return 0
-}
-
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-	if recover_existing_lock; then
-		rm -rf "$LOCK_DIR" >/dev/null 2>&1 || true
-		if mkdir "$LOCK_DIR" 2>/dev/null; then
-			lock_age="$(lock_age_seconds)"
-			echo "Removed stale unblock_ipset lock (${lock_age}s old)."
-		else
-			lock_busy_exit
-		fi
-	else
-		lock_busy_exit
-	fi
-fi
-printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-date +%s > "$LOCK_DIR/started_at" 2>/dev/null || true
+claim_refresh || lock_busy_exit
 
 start_ts="$(date +%s 2>/dev/null || echo 0)"
 tmp_dir="$(mktemp -d /tmp/unblock-ipset.XXXXXX 2>/dev/null || echo "/tmp/unblock-ipset.$$")"
 mkdir -p "$tmp_dir" || {
-	rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started_at" >/dev/null 2>&1 || true
-	rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+	release_refresh || true
 	exit 1
 }
 restore_file="$tmp_dir/restore"
@@ -154,10 +82,10 @@ cleanup() {
 		done < "$temp_sets_file"
 	fi
 	rm -rf "$tmp_dir"
-	rm -f "$LOCK_DIR/pid" "$LOCK_DIR/started_at" >/dev/null 2>&1 || true
-	rmdir "$LOCK_DIR" >/dev/null 2>&1 || true
+	release_refresh || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
 
 ipset_references() {
 	set_name="$1"
@@ -1087,6 +1015,11 @@ if [ -s "$sorted_restore_file" ]; then
 	ipset restore -exist < "$sorted_restore_file" >/dev/null 2>&1 || fail_status "ipset restore to temporary sets failed; old ipset contents preserved."
 	dedupe_vless_runtime_ipsets
 fi
+
+# Invalidate DNS collected by a scheduler before this generation of sets.
+generation="${BYPASS_VLESS_PRIORITY_REFRESH_STATE_FILE:-/tmp/bypass-vless-priority-refresh.state}.generation"
+(umask 077; printf '%s\n' "$refresh_owner" > "$LOCK_DIR/generation") &&
+    mv -f "$LOCK_DIR/generation" "$generation" || fail_status "Cannot publish ipset generation."
 
 swap_or_preserve_set unblocksh "tmp_unblocksh_$$"
 swap_or_preserve_set unblockshudp "tmp_unblockshudp_$$"

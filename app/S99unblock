@@ -25,7 +25,6 @@ RUNTIME_DEDUPE_LOCK_DIR="${BYPASS_RUNTIME_DEDUPE_LOCK_DIR:-/tmp/bypass-runtime-d
 RUNTIME_DEDUPE_STATE_FILE="${BYPASS_RUNTIME_DEDUPE_STATE_FILE:-/tmp/bypass-runtime-dedupe.state}"
 PRIORITY_REFRESH_STATE_FILE="${BYPASS_VLESS_PRIORITY_REFRESH_STATE_FILE:-/tmp/bypass-vless-priority-refresh.state}"
 UNBLOCK_IPSET_LOCK_DIR="${UNBLOCK_IPSET_LOCK_DIR:-/tmp/bypass-unblock-ipset.lock}"
-UNBLOCK_IPSET_LOCK_STALE_SECONDS="${UNBLOCK_IPSET_LOCK_STALE_SECONDS:-600}"
 YOUTUBE_EDGE_PREFETCH_RUNNER="${YOUTUBE_EDGE_PREFETCH_RUNNER:-/opt/etc/bot/youtube_edge_prefetch_runner.py}"
 YOUTUBE_EDGE_PREFETCH_STATUS_FILE="${YOUTUBE_EDGE_PREFETCH_STATUS_FILE:-/opt/etc/bot/youtube_edge_prefetch_status.json}"
 YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS="${YOUTUBE_EDGE_PREFETCH_INTERVAL_SECONDS:-7200}"
@@ -42,49 +41,86 @@ ROUTE_IPSET_SIGNATURE_SETS="${ROUTE_IPSET_SIGNATURE_SETS:-unblocksh unblockshudp
 IPV4_RE='[0-9]{1,3}(\.[0-9]{1,3}){3}'
 LOCAL_RE='localhost|^0\.|^127\.|^10\.|^172\.16\.|^192\.168\.|^::|^fc..:|^fd..:|^fe..:'
 
-is_running() {
-    [ -s "$PID_FILE" ] || return 1
-    pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | tr -cd '0-9')"
-    [ -n "$pid" ] || return 1
-    kill -0 "$pid" 2>/dev/null
+SCHEDULER_LOCK="$RUNTIME_DEDUPE_LOCK_DIR.scheduler"
+DNS_LOCK="$RUNTIME_DEDUPE_LOCK_DIR.dns"
+priority_batch=
+prepared_for=
+dedupe_locked=0
+scheduler_owner=
+dns_owner=
+
+# /proc/self as read by the shell itself (ash can keep $$ in a subshell).
+process_stamp() {
+    IFS= read -r proc_line < "/proc/$1/stat" 2>/dev/null || return 1
+    proc_pid=${proc_line%% *}
+    set -- ${proc_line##*) }
+    [ "$#" -ge 20 ] && [ "$1" != Z ] || return 1
+    proc_start=${20}
+    IFS= read -r proc_boot < /proc/sys/kernel/random/boot_id || return 1
 }
 
-scheduler_pids() {
-    ps w 2>/dev/null | while IFS= read -r line; do
-        pid="$(printf '%s\n' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]].*//')"
-        case "$pid" in
-            ''|PID|*[!0-9]*) continue ;;
-        esac
-        case "$line" in
-            *"/opt/etc/init.d/S99unblock scheduler"*) printf '%s\n' "$pid" ;;
-        esac
-    done
+claim_workspace() {
+    workspace=$1
+    process_stamp self || return 1
+    read -r uptime_now rest < /proc/uptime || return 1
+    claim="$proc_pid $proc_start $proc_boot ${uptime_now%.*}"
+    if ! mkdir -m 700 "$workspace" 2>/dev/null; then
+        [ -d "$workspace" ] && [ ! -L "$workspace" ] || return 1
+        if [ -f "$workspace/owner" ] && read -r holder born boot unused < "$workspace/owner"; then
+            case "$holder" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+            if [ -r "/proc/$holder/stat" ] && process_stamp "$holder" &&
+               [ "$proc_start:$proc_boot" = "$born:$boot" ]; then return 1; fi
+            process_stamp self || return 1
+        fi
+        python3 -B "$BOT_DIR/route_lock.py" "$workspace" "$2" "$3" || return 1
+        mkdir -m 700 "$workspace" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$claim" > "$workspace/owner" &&
+        printf '%s\n' "$proc_pid" > "$workspace/pid" &&
+        date +%s > "$workspace/started_at"
+}
+
+owns_workspace() {
+    [ -n "$2" ] && [ ! -L "$1" ] && [ -f "$1/owner" ] &&
+        IFS= read -r recorded < "$1/owner" && [ "$recorded" = "$2" ]
+}
+
+release_workspace() {
+    owns_workspace "$1" "$2" || return 1
+    rm -f "$1/pid" "$1/started_at" "$1/owner"
+    rmdir "$1" 2>/dev/null
+}
+
+is_running() {
+    if [ -f "$SCHEDULER_LOCK/owner" ]; then
+        read -r pid born boot unused < "$SCHEDULER_LOCK/owner" || return 1
+    else
+        [ -s "$PID_FILE" ] && read -r pid < "$PID_FILE" || return 1
+        born= boot=
+    fi
+    case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/stat" ] && process_stamp "$pid" || return 1
+    if [ -n "$born" ]; then
+        [ "$proc_start:$proc_boot" = "$born:$boot" ] || return 1
+    fi
+    # Accept the old single-PID file only for an actual scheduler invocation.
+    command_line=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
+    case "$command_line" in
+        "$0 scheduler "|"sh $0 scheduler "|*/sh" $0 scheduler "|*/ash" $0 scheduler "|*/bash" $0 scheduler "|*/busybox" ash $0 scheduler ") return 0 ;;
+    esac
+    return 1
 }
 
 stop_scheduler_pid() {
-    target_pid="$1"
-    [ -n "$target_pid" ] || return 0
-    for child in $(pgrep -P "$target_pid" 2>/dev/null); do
-        child_cmd="$(tr '\0' ' ' < "/proc/$child/cmdline" 2>/dev/null || true)"
-        case "$child_cmd" in
-            *unblock_ipset.sh*) continue ;;
-        esac
-        kill "$child" >/dev/null 2>&1 || true
-    done
-    kill "$target_pid" >/dev/null 2>&1 || true
-    for _attempt in 1 2 3; do
-        kill -0 "$target_pid" >/dev/null 2>&1 || return 0
+    target_pid=$1
+    is_running && [ "$target_pid" = "$pid" ] || return 0
+    # TERM the verified leader only. Never signal a worker or an ipset refresh.
+    kill "$target_pid" 2>/dev/null || return 1
+    attempts=0
+    while is_running && [ "$target_pid" = "$pid" ]; do
+        [ "$attempts" -lt 35 ] || return 1
         sleep 1
-    done
-    kill -KILL "$target_pid" >/dev/null 2>&1 || true
-}
-
-cleanup_orphan_schedulers() {
-    current_pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | tr -cd '0-9')"
-    for candidate_pid in $(scheduler_pids); do
-        [ "$candidate_pid" = "$$" ] && continue
-        [ -n "$current_pid" ] && [ "$candidate_pid" = "$current_pid" ] && continue
-        stop_scheduler_pid "$candidate_pid"
+        attempts=$((attempts+1))
     done
 }
 
@@ -105,30 +141,19 @@ run_refresh() {
     mark_refresh_state "refreshed"
 }
 
-unblock_ipset_lock_age_seconds() {
-    started_at_file="$UNBLOCK_IPSET_LOCK_DIR/started_at"
-    [ -s "$started_at_file" ] || {
-        printf '%s\n' 0
-        return
-    }
-    started_at="$(sed -n '1p' "$started_at_file" 2>/dev/null | tr -cd '0-9')"
-    now="$(date +%s 2>/dev/null || echo 0)"
-    case "$now:$started_at" in
-        *[!0-9:]*|0:*|*:0) printf '%s\n' 0 ;;
-        *) printf '%s\n' $((now - started_at)) ;;
-    esac
-}
-
 unblock_ipset_running() {
     [ -d "$UNBLOCK_IPSET_LOCK_DIR" ] || return 1
-    pid="$(sed -n '1p' "$UNBLOCK_IPSET_LOCK_DIR/pid" 2>/dev/null | tr -cd '0-9')"
-    [ -n "$pid" ] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    lock_age="$(unblock_ipset_lock_age_seconds)"
-    case "$lock_age:$UNBLOCK_IPSET_LOCK_STALE_SECONDS" in
-        *[!0-9:]*|0:*) return 0 ;;
-    esac
-    [ "$lock_age" -lt "$UNBLOCK_IPSET_LOCK_STALE_SECONDS" ] 2>/dev/null
+    if [ -f "$UNBLOCK_IPSET_LOCK_DIR/owner" ]; then
+        read -r holder born boot unused < "$UNBLOCK_IPSET_LOCK_DIR/owner" || return 0
+        case "$holder" in ''|0*|1|*[!0-9]*) return 0 ;; esac
+        [ -r "/proc/$holder/stat" ] && process_stamp "$holder" &&
+            [ "$proc_start:$proc_boot" = "$born:$boot" ]
+        return
+    fi
+    [ -s "$UNBLOCK_IPSET_LOCK_DIR/pid" ] || return 1
+    read -r holder < "$UNBLOCK_IPSET_LOCK_DIR/pid" || return 1
+    case "$holder" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    kill -0 "$holder" 2>/dev/null
 }
 
 youtube_edge_prefetch_last_run_at() {
@@ -400,6 +425,9 @@ refresh_due() {
 }
 
 run_refresh_if_due() {
+    # The effective timestamp can only be newer. Avoid six file probes
+    # (and the old stat fallback) when even the earlier deadline is not due.
+    refresh_due "$(status_updated_at)" || return 0
     if refresh_due "$(refresh_effective_updated_at)"; then
         run_refresh
     fi
@@ -559,23 +587,7 @@ priority_delta() {
     ' "$work/sets" "${priority_batch:-/dev/null}" "$work/answers" > "$work/delta"
 }
 
-apply_vless_priority_domain_ips() (
-    umask 077
-    work="$RUNTIME_DEDUPE_LOCK_DIR/priority"
-    mkdir "$work" || exit 1
-    trap 'rm -f "$work/answers" "$work/sets" "$work/delta" "$work/owners"; rmdir "$work"' EXIT
-    initial=$(priority_refresh_signature) || exit 1
-    [ -n "$initial" ] && [ "${priority_expected:-$initial}" = "$initial" ] || exit 1
-    for set_name in unblockvlesspriority unblockvless2priority; do
-        ipset create "$set_name" hash:net -exist 2>/dev/null || exit 1
-    done
-    ipv6=0
-    if ipset list unblockvless6 >/dev/null 2>&1 && ipset list unblockvless2v6 >/dev/null 2>&1; then
-        ipv6=1
-        for set_name in unblockvlesspriority6 unblockvless2priority6; do
-            ipset create "$set_name" hash:net family inet6 -exist 2>/dev/null || exit 1
-        done
-    fi
+priority_requests() (
     # Both lists, once per refresh instead of two awk processes per domain.
     awk '{
         sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "")
@@ -624,10 +636,38 @@ apply_vless_priority_domain_ips() (
                 >> "$work/answers" 2>/dev/null || exit 1
         done
     done
+)
+
+apply_vless_priority_domain_ips() (
+    umask 077
+    work="$RUNTIME_DEDUPE_LOCK_DIR/priority"
+    mkdir "$work" || exit 1
+    trap 'rm -f "$work/answers" "$work/sets" "$work/delta" "$work/owners"; rmdir "$work"' EXIT
+    initial=$(priority_refresh_signature) || exit 1
+    [ -n "$initial" ] && [ "${priority_expected:-$initial}" = "$initial" ] || exit 1
+    for set_name in unblockvlesspriority unblockvless2priority; do
+        ipset create "$set_name" hash:net -exist 2>/dev/null || exit 1
+    done
+    ipv6=0
+    if ipset list unblockvless6 >/dev/null 2>&1 && ipset list unblockvless2v6 >/dev/null 2>&1; then
+        ipv6=1
+        for set_name in unblockvlesspriority6 unblockvless2priority6; do
+            ipset create "$set_name" hash:net family inet6 -exist 2>/dev/null || exit 1
+        done
+    fi
+    priority_requests || exit 1
+    if [ -n "$prepared_for" ]; then
+        cmp -s "$DNS_LOCK/answers" "$work/answers" || exit 1
+        [ "$prepared_generation" = "$(priority_generation)" ] || exit 1
+    fi
     [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
     priority_delta || exit 1
     [ "$initial" = "$(priority_refresh_signature)" ] || exit 1
     if [ -s "$work/delta" ]; then
+        if [ -n "$prepared_for" ]; then
+            [ "$prepared_generation" = "$(priority_generation)" ] || exit 1
+            [ "$force_priority" = 1 ] || ! unblock_ipset_running || exit 1
+        fi
         [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
         ipset restore -exist < "$work/delta" >/dev/null 2>&1 || exit 1
         priority_delta && [ ! -s "$work/delta" ] || exit 1
@@ -1027,7 +1067,9 @@ mark_runtime_dedupe_done() {
     now="$(date +%s 2>/dev/null || echo 0)"
     # Only acknowledge the observed input, never concurrent edits.
     signature="$dedupe_input"
-    mkdir -p "$(dirname "$RUNTIME_DEDUPE_STATE_FILE")" 2>/dev/null || true
+    state_parent="${RUNTIME_DEDUPE_STATE_FILE%/*}"
+    [ "$state_parent" = "$RUNTIME_DEDUPE_STATE_FILE" ] || [ -d "$state_parent" ] ||
+        mkdir -p "$state_parent" 2>/dev/null || return 1
     {
         printf '%s\n' "$signature"
         printf '%s\n' "$now"
@@ -1044,6 +1086,7 @@ apply_vless_priority_domain_ips_if_due() {
         priority_refresh_due || return 0
     fi
     [ -n "$priority_expected" ] || return 1
+    [ -z "$prepared_for" ] || [ "$prepared_for" = "$priority_expected" ] || return 1
     # Command substitutions cannot retain assignments in the parent shell.
     # Resolve once for this due pass, never cache across scheduler cycles.
     YOUTUBE_ROUTE_PROTOCOL_CACHE="$(youtube_route_protocol)"
@@ -1105,53 +1148,69 @@ PY
     return "$rc"
 }
 
-dedupe_lock_pid_is_active() {
-    lock_dir="$1"
-    pid_file="$lock_dir/pid"
-    [ -s "$pid_file" ] || return 1
-    pid="$(sed -n '1p' "$pid_file" 2>/dev/null | tr -cd '0-9')"
-    [ -n "$pid" ] || return 1
-    kill -0 "$pid" 2>/dev/null
-}
-
-dedupe_lock_age_seconds() {
-    lock_dir="$1"
-    now="$(date +%s 2>/dev/null || echo 0)"
-    mtime="$(stat -c %Y "$lock_dir" 2>/dev/null || echo 0)"
-    case "$now:$mtime" in
-        *[!0-9:]*|0:*|*:0) printf '%s\n' 0; return ;;
-    esac
-    if [ "$now" -gt "$mtime" ] 2>/dev/null; then
-        printf '%s\n' "$((now - mtime))"
-    else
-        printf '%s\n' 0
-    fi
-}
-
 cleanup_runtime_dedupe_lock() {
+    [ "$dedupe_locked" = 1 ] || return 0
     dedupe_locked=0
-    rm -f "$RUNTIME_DEDUPE_LOCK_DIR/scan" "$RUNTIME_DEDUPE_LOCK_DIR/input"
-    rm -f "$RUNTIME_DEDUPE_LOCK_DIR/pid" "$RUNTIME_DEDUPE_LOCK_DIR/started_at" >/dev/null 2>&1 || true
-    rmdir "$RUNTIME_DEDUPE_LOCK_DIR" >/dev/null 2>&1 || true
+    owns_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner" || return 1
+    for item in scan input verified.save priority.save priority.pairs; do
+        [ ! -f "$RUNTIME_DEDUPE_LOCK_DIR/$item" ] || rm -f "$RUNTIME_DEDUPE_LOCK_DIR/$item"
+    done
+    release_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner"
 }
 
 acquire_runtime_dedupe_lock() {
-    if mkdir -m 700 "$RUNTIME_DEDUPE_LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "$RUNTIME_DEDUPE_LOCK_DIR/pid" 2>/dev/null || true
-        date +%s > "$RUNTIME_DEDUPE_LOCK_DIR/started_at" 2>/dev/null || true
-        return 0
-    fi
+    claim_workspace "$RUNTIME_DEDUPE_LOCK_DIR" dedupe "$DEDUP_LOCK_STALE_SECONDS" || return 1
+    dedupe_owner=$claim
+    dedupe_locked=1
+}
 
-    lock_age="$(dedupe_lock_age_seconds "$RUNTIME_DEDUPE_LOCK_DIR")"
-    if [ "$lock_age" -ge "$DEDUP_LOCK_STALE_SECONDS" ] 2>/dev/null && ! dedupe_lock_pid_is_active "$RUNTIME_DEDUPE_LOCK_DIR"; then
-        rm -rf "$RUNTIME_DEDUPE_LOCK_DIR" >/dev/null 2>&1 || true
-        if mkdir -m 700 "$RUNTIME_DEDUPE_LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$RUNTIME_DEDUPE_LOCK_DIR/pid" 2>/dev/null || true
-            date +%s > "$RUNTIME_DEDUPE_LOCK_DIR/started_at" 2>/dev/null || true
-            return 0
-        fi
+cleanup_session() {
+    cleanup_runtime_dedupe_lock
+    cleanup_priority_dns
+    if owns_workspace "$SCHEDULER_LOCK" "$scheduler_owner"; then
+        rm -f "$PID_FILE" "$SCHEDULER_LOCK/heartbeat"
+        release_workspace "$SCHEDULER_LOCK" "$scheduler_owner"
     fi
-    return 1
+}
+
+cleanup_priority_dns() {
+    if owns_workspace "$DNS_LOCK" "$dns_owner"; then
+        rm -f "$DNS_LOCK/owners" "$DNS_LOCK/answers" "$DNS_LOCK/batch"
+        release_workspace "$DNS_LOCK" "$dns_owner"
+    fi
+    dns_owner= prepared_for= priority_batch=
+}
+
+priority_generation() {
+    if [ -f "$PRIORITY_REFRESH_STATE_FILE.generation" ]; then
+        cat "$PRIORITY_REFRESH_STATE_FILE.generation"
+    else
+        echo initial
+    fi
+}
+
+# Resolve outside the writer lock. A full refresh passes its existing batch.
+prepare_priority_dns() {
+    prepared_generation=$(priority_generation) || return 1
+    prepared_for=$(priority_refresh_signature) || return 1
+    [ -n "$prepared_for" ] || return 1
+    claim_workspace "$DNS_LOCK" dns "$DEDUP_LOCK_STALE_SECONDS" || return 1
+    dns_owner=$claim
+    work=$DNS_LOCK
+    ipv6=0
+    if ipset list unblockvless6 >/dev/null 2>&1 && ipset list unblockvless2v6 >/dev/null 2>&1; then
+        ipv6=1
+    fi
+    # A nonempty path asks priority_requests for just the ordered questions.
+    priority_batch="$work/batch"
+    priority_requests || return 1
+    if [ -s "$work/answers" ]; then
+        python3 -B "$BOT_DIR/route_dns_batch.py" --priority "$work/answers" "$DNS_HOST" "$DNS_PORT" \
+            > "$priority_batch" || return 1
+    else
+        : > "$priority_batch" || return 1
+    fi
+    [ "$prepared_for" = "$(priority_refresh_signature)" ]
 }
 
 run_runtime_dedupe() {
@@ -1166,29 +1225,59 @@ run_runtime_dedupe() {
         done
     }
     yield_to_redirect || return 0
-    acquire_runtime_dedupe_lock || return 0
-    trap cleanup_runtime_dedupe_lock EXIT INT TERM
-    dedupe_locked=1
-    # Do not hold the dedupe lock while sleeping. A newly arrived
-    # network event takes precedence. Retry with fresh inputs next tick.
-    if runtime_dedupe_due && [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
-        # The scheduler interval bounds retries. Changed input is never skipped.
-        if run_service_runtime_dedupe; then
-            mark_runtime_dedupe_done || true
-        elif [ "$?" -eq 3 ]; then
-            rm -f "$RUNTIME_DEDUPE_STATE_FILE" || true
+    priority_ready=0
+    if [ -n "$PRIORITY_REFRESH_STATE_FILE" ]; then
+        unblock_ipset_running && return 0
+        if priority_refresh_due; then
+            stage_mark dns_begin
+            prepare_priority_dns && priority_ready=1
+            stage_mark dns_ready "$priority_ready"
         fi
     fi
-    if [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
+    if ! acquire_runtime_dedupe_lock; then
+        cleanup_priority_dns
+        return 0
+    fi
+    if [ "$priority_ready" = 1 ] && ! unblock_ipset_running &&
+       [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
+        stage_mark priority_begin
         apply_vless_priority_domain_ips_if_due
+        stage_mark priority_end "$?"
+    fi
+    [ -z "$dns_owner" ] || cleanup_priority_dns
+    # Scan after applying priorities so this tick sees hosts re-added by DNS.
+    # Do not hold the dedupe lock while sleeping. A newly arrived
+    # network event takes precedence. Retry with fresh inputs next tick.
+    if [ -n "$PRIORITY_REFRESH_STATE_FILE" ] && unblock_ipset_running; then
+        cleanup_runtime_dedupe_lock
+        return 0
+    fi
+    if runtime_dedupe_due && [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
+        stage_mark worker_begin
+        if run_service_runtime_dedupe; then
+            mark_runtime_dedupe_done
+            stage_mark worker_end "$?"
+        else
+            worker_rc=$?
+            [ "$worker_rc" != 3 ] || rm -f "$RUNTIME_DEDUPE_STATE_FILE" || true
+            stage_mark worker_end "$worker_rc"
+        fi
     fi
     cleanup_runtime_dedupe_lock
-    trap - EXIT INT TERM
+}
+
+# Optional monotonic marks for the operator. No domains, IPs or persistent log.
+stage_mark() {
+    [ "$BYPASS_UNBLOCK_TIMINGS" = 1 ] || return 0
+    read -r stamp unused < /proc/uptime || return 0
+    printf 'unblock %s %s %s\n' "$stamp" "$1" "${2:-0}" >&2
 }
 
 run_scheduler_loop() {
     last_refresh_check=0
     while :; do
+        read -r heartbeat rest < /proc/uptime || exit 1
+        printf '%s\n' "${heartbeat%.*}" > "$SCHEDULER_LOCK/heartbeat" || exit 1
         run_refresh_if_check_due
         run_youtube_edge_cdn_quality_if_due
         run_youtube_edge_prefetch_if_due
@@ -1201,11 +1290,20 @@ run_scheduler_loop() {
 }
 
 run_tick() {
-    cleanup_orphan_schedulers
     if ! is_running; then
         start_scheduler
-        return 0
+        return $?
     fi
+    if [ ! -s "$PID_FILE" ] && [ ! -L "$PID_FILE" ]; then
+        printf '%s\n' "$pid" > "$PID_FILE" || return 1
+    fi
+    # A fresh leader services its own timers. Never scan or stop its children.
+    [ -f "$SCHEDULER_LOCK/heartbeat" ] || return 0
+    read -r last_tick rest < "$SCHEDULER_LOCK/heartbeat" || return 0
+    read -r uptime_now rest < /proc/uptime || return 0
+    case "$last_tick" in ''|*[!0-9]*) return 0 ;; esac
+    [ $((${uptime_now%.*} - last_tick)) -gt $((DEDUP_INTERVAL_SECONDS + 180)) ] || return 0
+    [ ! -d "$RUNTIME_DEDUPE_LOCK_DIR" ] && [ ! -d "$DNS_LOCK" ] && ! unblock_ipset_running || return 0
     run_refresh_if_due
     run_youtube_edge_cdn_quality_if_due
     run_youtube_edge_prefetch_if_due
@@ -1213,34 +1311,39 @@ run_tick() {
 }
 
 start_scheduler() {
-    cleanup_orphan_schedulers
-    if is_running; then
-        return 0
-    fi
-    mkdir -p "$(dirname "$PID_FILE")" 2>/dev/null || true
+    is_running && return 0
+    mkdir -p "$(dirname "$PID_FILE")" || return 1
     "$0" scheduler &
-    echo "$!" > "$PID_FILE"
+    # Concurrent starts elect one owner in the child before publishing its PID.
+    for attempt in 1 2 3; do
+        sleep 1
+        is_running && return 0
+    done
+    return 1
 }
 
 stop_scheduler() {
     if is_running; then
-        pid="$(sed -n '1p' "$PID_FILE" 2>/dev/null | tr -cd '0-9')"
-        stop_scheduler_pid "$pid"
+        stop_scheduler_pid "$pid" || return 1
     fi
-    cleanup_orphan_schedulers
-    rm -f "$PID_FILE"
 }
 
+trap cleanup_session EXIT
+trap 'exit 1' INT TERM HUP
 case "$1" in
     priority)
         # Child of the full ipset refresh. No scheduler start or recursion.
-        acquire_runtime_dedupe_lock || exit 1
-        trap cleanup_runtime_dedupe_lock EXIT
-        trap 'exit 1' INT TERM
+        force_priority=1
         priority_batch="$2"
+        [ -n "$priority_batch" ] || prepare_priority_dns || exit 1
+        acquire_runtime_dedupe_lock || exit 1
         apply_vless_priority_domain_ips_if_due force || exit 1
         ;;
     scheduler)
+        is_running && exit 0
+        claim_workspace "$SCHEDULER_LOCK" scheduler 2 || exit 1
+        scheduler_owner=$claim
+        printf '%s\n' "$proc_pid" > "$PID_FILE" || exit 1
         run_scheduler_loop
         ;;
     start)
@@ -1250,11 +1353,9 @@ case "$1" in
         stop_scheduler
         ;;
     restart)
-        stop_scheduler
-        start_scheduler
+        stop_scheduler && start_scheduler
         ;;
     refresh)
-        cleanup_orphan_schedulers
         run_refresh force
         run_runtime_dedupe
         run_youtube_edge_prefetch_if_due "manual-refresh"
