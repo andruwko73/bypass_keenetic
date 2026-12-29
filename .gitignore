@@ -24,7 +24,7 @@ custom_checks.json
 *.log
 *.pem
 *.key
-docs/interface-review/
+/docs/
 router-*.png
 web-ui-desktop*.png
 web-ui-mobile*.png
