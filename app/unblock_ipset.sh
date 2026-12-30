@@ -423,7 +423,7 @@ refresh_priority_after_swap() {
     UNBLOCK_DIR="$UNBLOCK_DIR" BOT_DIR="$BOT_DIR" DNS_HOST="$DNS_HOST" DNS_PORT="$DNS_PORT" \
         VLESS_PRIORITY_DOMAINS="$VLESS_PRIORITY_DOMAINS" YOUTUBE_ROUTE_PRIORITY_DOMAINS="$YOUTUBE_ROUTE_PRIORITY_DOMAINS" \
         YOUTUBE_ROUTE_OWNER_STATE_FILE="$YOUTUBE_ROUTE_OWNER_STATE_FILE" RUNTIME_IPSET_DEDUPE_ENABLED="$RUNTIME_IPSET_DEDUPE_ENABLED" \
-        /bin/sh /opt/etc/init.d/S99unblock priority "$answers"
+        /bin/sh /opt/etc/init.d/S99unblock priority "$answers" || { priority_rc=$?; return 1; }
 }
 
 xargs_parallel_flag() {
@@ -1040,7 +1040,17 @@ swap_or_preserve_set unblockvless2v6 "tmp_unblockvless2v6_$$"
 swap_or_preserve_set unblocktroj6 "tmp_unblocktroj6_$$"
 swap_or_preserve_set unblockhy26 "tmp_unblockhy26_$$"
 
+priority_issue=""
+priority_rc=1
 if ! refresh_priority_after_swap; then
+    if [ "$batch_dns" = 1 ] && [ "$priority_rc" = 3 ]; then
+        priority_issue="Priority DNS incomplete."
+    else
+        priority_issue="Priority verification incomplete."
+    fi
+    if [ -s "$tmp_dir/skipped_sets" ] || [ -s "$tmp_dir/fallback_sets" ]; then
+        priority_issue="Base and priority sets incomplete."
+    fi
     printf '%s\n' priority >> "$tmp_dir/skipped_sets"
     logger -t "$TAG" "Priority refresh incomplete; retry on next scheduler tick."
 fi
@@ -1048,7 +1058,7 @@ dedupe_vless_final_ipsets
 log_youtube_route_ipset_counts
 
 if [ -s "$tmp_dir/skipped_sets" ] || [ -s "$tmp_dir/fallback_sets" ]; then
-	message="ipset refresh completed with preserved/fallback sets."
+	message="${priority_issue:-ipset refresh completed with preserved/fallback sets.}"
 	logger -t "$TAG" "$message"
 	write_status partial "$message"
 	exit 0

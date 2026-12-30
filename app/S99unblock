@@ -129,16 +129,22 @@ run_refresh() {
     [ -x /opt/bin/unblock_ipset.sh ] || return 0
     unblock_ipset_running && return 0
     if [ "$force_refresh" != "force" ] && refresh_skip_allowed; then
-        # Keep the state timestamp anchored to the last real full refresh.
+        # A minute tick is not a full refresh. Log only the transition.
+        [ "${skip_logged:-0}" != 1 ] || return 0
+        skip_logged=1
         mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
         printf '%s S99unblock: skipped unchanged dnsmasq full refresh\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date)" >> "$LOG_FILE" 2>/dev/null || true
         return 0
     fi
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    skip_logged=0
+    local before_refresh
+    before_refresh=$(refresh_current_signature) || before_refresh=""
     PARALLEL_JOBS="${UNBLOCK_IPSET_PARALLEL_JOBS:-4}" \
     IPV6_RESOLVE_ENABLED="${UNBLOCK_IPSET_IPV6_RESOLVE_ENABLED:-auto}" \
-    UNBLOCK_IPSET_LOCK_BUSY_QUIET=1 /opt/bin/unblock_ipset.sh >> "$LOG_FILE" 2>&1 || true
-    mark_refresh_state "refreshed"
+    UNBLOCK_IPSET_LOCK_BUSY_QUIET=1 /opt/bin/unblock_ipset.sh >> "$LOG_FILE" 2>&1 || return 0
+    [ -n "$before_refresh" ] && status_is_success || return 0
+    mark_refresh_state "refreshed" "$before_refresh"
 }
 
 unblock_ipset_running() {
@@ -335,15 +341,35 @@ status_is_success() {
 }
 
 refresh_current_signature() {
-    signature="backend=$(detect_dns_backend);ipv6=${UNBLOCK_IPSET_IPV6_RESOLVE_ENABLED:-auto}"
-    signature="$signature$(route_files_signature \
-        "$UNBLOCK_DIR/shadowsocks.txt" \
-        "$UNBLOCK_DIR/vmess.txt" \
-        "$UNBLOCK_DIR/vless.txt" \
-        "$UNBLOCK_DIR/vless-2.txt" \
-        "$UNBLOCK_DIR/trojan.txt" \
-        "$UNBLOCK_DIR/hysteria2.txt")"
-    printf '%s\n' "$signature"
+    # Read all six lists in one process, even on systems without stat -c.
+    # The tagged format invalidates legacy metadata at the next due check.
+    local files backend
+    backend="${1:-$(detect_dns_backend)}"
+    set -- "$UNBLOCK_DIR/shadowsocks.txt" "$UNBLOCK_DIR/vmess.txt" \
+        "$UNBLOCK_DIR/vless.txt" "$UNBLOCK_DIR/vless-2.txt" \
+        "$UNBLOCK_DIR/trojan.txt" "$UNBLOCK_DIR/hysteria2.txt"
+    if command -v sha256sum >/dev/null 2>&1; then
+        local path missing=""
+        for path in "$@"; do
+            shift
+            if [ -f "$path" ]; then
+                set -- "$@" "$path"
+            elif [ ! -e "$path" ] && [ ! -L "$path" ]; then
+                missing="$missing;$path:missing"
+            else
+                return 1
+            fi
+        done
+        [ "$#" -gt 0 ] || return 1
+        files=$(route_content_signature "$@") || return 1
+        [ "${#files}" = 64 ] || return 1
+        case "$files" in *[!a-f0-9]*) return 1 ;; esac
+        files=";sha256=$files$missing"
+    else
+        # Coarse timestamps cannot prove equal content after an edit.
+        return 1
+    fi
+    printf 'backend=%s;ipv6=%s%s\n' "$backend" "${UNBLOCK_IPSET_IPV6_RESOLVE_ENABLED:-auto}" "$files"
 }
 
 refresh_state_signature() {
@@ -371,14 +397,17 @@ refresh_state_is_full_refresh() {
 }
 
 refresh_effective_updated_at() {
-    status_at="$(status_updated_at)"
+    local status_at state_at current_signature
+    status_at="${1:-$(status_updated_at)}"
     state_at="$(refresh_state_updated_at)"
-    current_signature="$(refresh_current_signature)"
-    state_signature="$(refresh_state_signature)"
-    if refresh_state_is_full_refresh \
-        && [ -n "$current_signature" ] \
-        && [ "$current_signature" = "$state_signature" ] \
-        && [ "$state_at" -gt "$status_at" ] 2>/dev/null; then
+    # For a due check the file comparison matters only when the newer
+    # timestamp could actually defer a refresh.
+    if [ "$state_at" -gt "$status_at" ] 2>/dev/null &&
+        { [ "$#" = 0 ] || [ "$state_at" -gt "$2" ] 2>/dev/null; } &&
+        refresh_state_is_full_refresh &&
+        current_signature="$(refresh_current_signature)" &&
+        [ -n "$current_signature" ] &&
+        [ "$current_signature" = "$(refresh_state_signature)" ]; then
         printf '%s\n' "$state_at"
         return
     fi
@@ -389,7 +418,7 @@ refresh_skip_allowed() {
     [ "$(detect_dns_backend)" = "dnsmasq" ] || return 1
     status_is_success || return 1
     refresh_state_is_full_refresh || return 1
-    current_signature="$(refresh_current_signature)"
+    current_signature="$(refresh_current_signature dnsmasq)" || return 1
     state_signature="$(refresh_state_signature)"
     [ -n "$current_signature" ] && [ "$current_signature" = "$state_signature" ] || return 1
     last_at="$(refresh_state_updated_at)"
@@ -398,13 +427,15 @@ refresh_skip_allowed() {
         *[!0-9:]*|0:*|*:0) return 1 ;;
     esac
     [ "$last_at" -gt 0 ] 2>/dev/null || return 1
+    [ "$now" -ge "$last_at" ] || return 1
     [ $((now - last_at)) -lt "$DNSMASQ_FULL_REFRESH_FORCE_INTERVAL_SECONDS" ] 2>/dev/null
 }
 
 mark_refresh_state() {
     action="${1:-refreshed}"
     now="$(date +%s 2>/dev/null || echo 0)"
-    signature="$(refresh_current_signature)"
+    signature="$(refresh_current_signature)" || return 1
+    [ -n "$signature" ] && [ "${2:-$signature}" = "$signature" ] || return 1
     mkdir -p "$(dirname "$REFRESH_STATE_FILE")" 2>/dev/null || true
     {
         printf '%s\n' "$signature"
@@ -427,10 +458,16 @@ refresh_due() {
 run_refresh_if_due() {
     # The effective timestamp can only be newer. Avoid six file probes
     # (and the old stat fallback) when even the earlier deadline is not due.
-    refresh_due "$(status_updated_at)" || return 0
-    if refresh_due "$(refresh_effective_updated_at)"; then
-        run_refresh
-    fi
+    local status_at now interval last_refresh
+    status_at=$(status_updated_at)
+    refresh_due "$status_at" || return 0
+    # Use the same clock and backend interval for both timestamps. The
+    # actual refresh still rechecks ownership, DNS and the current lists.
+    case "$now:$interval" in
+        *[!0-9:]*|0:*|*:0) ;;
+        *) [ "$(refresh_effective_updated_at "$status_at" "$((now - interval))")" = "$status_at" ] || return 0 ;;
+    esac
+    run_refresh
 }
 
 run_refresh_if_check_due() {
@@ -525,7 +562,7 @@ priority_delta() {
             other=loser (v6 ? (loser=="unblockvless" ? "6" : "v6") : "")
             if (batch!="") {
                 key=$4 SUBSEP $3
-                if (!(key in length_by_key)) bad=1
+                if (!(key in length_by_key)) { bad=1; missing=1 }
                 for (j=1;j<=length_by_key[key];j++) place(answer[key SUBSEP j])
             }
             next
@@ -563,6 +600,7 @@ priority_delta() {
             count++
         }
         END {
+            if (missing) exit 3
             if (bad || !complete() || !seen["unblockvless"] || !seen["unblockvless2"]) exit 1
             if (count || !name) {
                 for (k in have) {
@@ -661,7 +699,8 @@ apply_vless_priority_domain_ips() (
         [ "$prepared_generation" = "$(priority_generation)" ] || exit 1
     fi
     [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
-    priority_delta || exit 1
+    # Status 3 means an actual required A/AAAA question was unanswered.
+    priority_delta || exit "$?"
     [ "$initial" = "$(priority_refresh_signature)" ] || exit 1
     if [ -s "$work/delta" ]; then
         if [ -n "$prepared_for" ]; then
@@ -672,13 +711,20 @@ apply_vless_priority_domain_ips() (
         ipset restore -exist < "$work/delta" >/dev/null 2>&1 || exit 1
         priority_delta && [ ! -s "$work/delta" ] || exit 1
     fi
-    [ "$initial" = "$(priority_refresh_signature)" ]
+    [ "$initial" = "$(priority_refresh_signature)" ] || exit 1
+    if [ "$1" = cleanup ] && [ "$RUNTIME_IPSET_DEDUPE_ENABLED" != 0 ]; then
+        # Only the just-verified dump in this private workspace is eligible.
+        # After a restore priority_delta has already read the kernel again.
+        [ -z "$prepared_for" ] || [ "$prepared_generation" = "$(priority_generation)" ] || exit 1
+        [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || exit 1
+        dedupe_vless_priority_overlaps "$work/sets" || exit 1
+    fi
 )
 
 # Use the dump only to exclude impossible overlaps. Let the kernel handle
 # CIDRs, nomatch, and final ownership immediately before each removal.
 remove_runtime_overlap_from_set() {
-    awk -v loser="$1" -v winners="$2" '
+    awk -v loser="$1" -v winners="$2" -v v6="$3" '
         function v4(ip, oct) {
             if (split(ip,oct,".")!=4) return -1
             return ((oct[1]*256+oct[2])*256+oct[3])*256+oct[4]
@@ -692,10 +738,15 @@ remove_runtime_overlap_from_set() {
                 if ((name SUBSEP bits SUBSEP int(x/step[bits])) in network) return 1
             return 0
         }
-        BEGIN { n=split(winners, a, " "); for (i=1;i<=n;i++) win[a[i]]=1 }
+        BEGIN {
+            n=split(winners, a, " ")
+            for (i=1;i<=n;i++) win[a[i]]=1
+            if (v6!="") win[v6]=1
+        }
         $1=="create" && NF>=3 { if (seen[$2]++) exit 1; next }
         $1!="add" || NF<3 || !seen[$2] { exit 1 }
         $2==loser { hosts[$3]=1 }
+        v6!="" && $2==(loser "6") { hosts6[$3]=1 }
         $2 in win {
             if (!index($3,"/")) present[$2 SUBSEP $3]=1
             else if (split($3,c,"/")==2 && c[2] ~ /^[0-9]+$/ && c[2]<=32 && (x=v4(c[1]))>=0) {
@@ -711,6 +762,10 @@ remove_runtime_overlap_from_set() {
         }
         END {
             if (!seen[loser] || !seen[a[1]]) exit 1
+            if (v6!="" && seen[v6]) {
+                if (!seen[loser "6"]) exit 1
+                for (ip in hosts6) if (possible(v6,ip)) print loser "6",v6,ip
+            }
             for (ip in hosts) for (i=1;i<=n;i++)
                 if (possible(a[i],ip))
                     print loser,a[i],ip
@@ -728,12 +783,13 @@ dedupe_vless_priority_overlaps() (
     scan="$RUNTIME_DEDUPE_LOCK_DIR/priority.save"
     pairs="$RUNTIME_DEDUPE_LOCK_DIR/priority.pairs"
     trap 'rm -f "$scan" "$pairs"' EXIT
-    ipset save > "$scan" 2>/dev/null || exit 1
-    : > "$pairs" || exit 1
-    remove_runtime_overlap_from_set "$loser" "$winner ${winner}udp" || exit 1
-    if grep -q "^create $v6 " "$scan"; then
-        remove_runtime_overlap_from_set "$loser"6 "$v6" || exit 1
+    if [ -n "$1" ]; then
+        scan=$1
+    else
+        ipset save > "$scan" 2>/dev/null || exit 1
     fi
+    : > "$pairs" || exit 1
+    remove_runtime_overlap_from_set "$loser" "$winner ${winner}udp" "$v6" || exit 1
     [ -s "$pairs" ] || exit 0
     [ "$priority_expected" = "$(priority_refresh_signature)" ] || exit 1
     while read -r name target member; do
@@ -745,28 +801,6 @@ dedupe_vless_priority_overlaps() (
         fi
     done < "$pairs"
 )
-
-route_file_signature() {
-    route_file="$1"
-    if [ ! -f "$route_file" ]; then
-        printf '%s:missing' "$route_file"
-        return
-    fi
-    # One metadata lookup per file on Entware. Keep the legacy fallback
-    # when the installed stat does not support this format.
-    if metadata="$(stat -Lc '%s:%Y' "$route_file" 2>/dev/null)"; then
-        case "$metadata" in
-            ''|:*|*:|*:*:*|*[!0-9:]*) ;;
-            *:*) printf '%s:%s' "$route_file" "$metadata"; return ;;
-        esac
-    fi
-    size="$(wc -c < "$route_file" 2>/dev/null | tr -cd '0-9')"
-    mtime="$(stat -c %Y "$route_file" 2>/dev/null | tr -cd '0-9')"
-    if [ -z "$mtime" ]; then
-        mtime="$(ls -ln "$route_file" 2>/dev/null | awk '{print $5 ":" $6 ":" $7 ":" $8}')"
-    fi
-    printf '%s:%s:%s' "$route_file" "${size:-0}" "${mtime:-0}"
-}
 
 portable_stream_signature() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -787,35 +821,6 @@ portable_stream_signature() {
         }
         END { printf "%s:%s:%s:%s\n", count, bytes, first, last }
     '
-}
-
-route_files_signature() {
-    # Read all metadata with one stat per check. Fall back to individual
-    # lookups for missing files and older stat implementations.
-    if batch="$(stat -Lc '%s:%Y' "$@" 2>/dev/null)"; then
-        result=""
-        complete=1
-        for path in "$@"; do
-            if [ ! -f "$path" ] || ! IFS= read -r metadata; then
-                complete=0
-                break
-            fi
-            case "$metadata" in
-                ''|:*|*:|*:*:*|*[!0-9:]*) complete=0; break ;;
-                *:*) result="$result;$path:$metadata" ;;
-                *) complete=0; break ;;
-            esac
-        done <<EOF
-$batch
-EOF
-        if [ "$complete" = 1 ]; then
-            printf '%s' "$result"
-            return
-        fi
-    fi
-    for path in "$@"; do
-        printf ';%s' "$(route_file_signature "$path")"
-    done
 }
 
 runtime_ipset_save_signature() (
@@ -986,8 +991,27 @@ runtime_ipset_signature() {
 route_content_signature() {
     # Catch rapid edits of equal length on coarse timestamp filesystems.
     command -v sha256sum >/dev/null 2>&1 || return 1
+    local route_hashes line digest
+    [ "$#" -gt 0 ] || return 1
     route_hashes=$(sha256sum "$@" 2>/dev/null) || return 1
-    printf '%s\n' "$route_hashes" | portable_stream_signature
+    # A short successful read must not acknowledge the missing files.
+    while IFS= read -r line; do
+        digest=${line%% *}
+        [ "$#" -gt 0 ] && [ "${#digest}" = 64 ] || return 1
+        # BusyBox uses two spaces. GNU binary mode uses a space and '*'.
+        [ "$line" = "$digest  $1" ] || [ "$line" = "$digest *$1" ] || return 1
+        case "$digest" in *[!a-f0-9]*) return 1 ;; esac
+        shift
+    done <<EOF
+$route_hashes
+EOF
+    [ "$#" = 0 ] || return 1
+    line=$(printf '%s\n' "$route_hashes" | sha256sum) || return 1
+    digest=${line%% *}
+    [ "${#digest}" = 64 ] || return 1
+    case "$line" in "$digest  -"|"$digest *-") ;; *) return 1 ;; esac
+    case "$digest" in *[!a-f0-9]*) return 1 ;; esac
+    printf '%s\n' "$digest"
 }
 
 priority_refresh_signature() {
@@ -1091,14 +1115,12 @@ apply_vless_priority_domain_ips_if_due() {
     # Resolve once for this due pass, never cache across scheduler cycles.
     YOUTUBE_ROUTE_PROTOCOL_CACHE="$(youtube_route_protocol)"
     YOUTUBE_ROUTE_PROTOCOL_CACHE_READY=1
-    refresh_ok=0
-    if apply_vless_priority_domain_ips &&
-       { [ "$RUNTIME_IPSET_DEDUPE_ENABLED" = 0 ] || dedupe_vless_priority_overlaps; }; then
-        refresh_ok=1
-    fi
+    refresh_rc=0
+    apply_vless_priority_domain_ips cleanup || refresh_rc=$?
     YOUTUBE_ROUTE_PROTOCOL_CACHE=""
     YOUTUBE_ROUTE_PROTOCOL_CACHE_READY=0
-    [ "$refresh_ok" = 1 ] && mark_priority_refresh_done
+    [ "$refresh_rc" = 0 ] || return "$refresh_rc"
+    mark_priority_refresh_done
 }
 
 run_service_runtime_dedupe() {
@@ -1337,7 +1359,7 @@ case "$1" in
         priority_batch="$2"
         [ -n "$priority_batch" ] || prepare_priority_dns || exit 1
         acquire_runtime_dedupe_lock || exit 1
-        apply_vless_priority_domain_ips_if_due force || exit 1
+        apply_vless_priority_domain_ips_if_due force || exit "$?"
         ;;
     scheduler)
         is_running && exit 0

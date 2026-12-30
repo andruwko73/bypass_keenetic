@@ -6183,7 +6183,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'process_stamp "$holder"' in s99unblock
     assert 'unblock_ipset_running()' in s99unblock
     assert 'unblock_ipset_running && return 0' in s99unblock
-    assert 'UNBLOCK_IPSET_LOCK_BUSY_QUIET=1 /opt/bin/unblock_ipset.sh >> "$LOG_FILE" 2>&1 || true' in s99unblock
+    assert 'UNBLOCK_IPSET_LOCK_BUSY_QUIET=1 /opt/bin/unblock_ipset.sh >> "$LOG_FILE" 2>&1 || return 0' in s99unblock
     assert 'last_refresh_check=0' in s99unblock
     assert 'refresh)' in s99unblock
     refresh_case = s99unblock.split('\n    refresh)\n', 1)[1].split(';;', 1)[0]
@@ -6225,7 +6225,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'youtube_route="$(youtube_route_protocol)"\n    for priority_domain in $VLESS_PRIORITY_DOMAINS; do' in s99unblock
     assert 'rutracker.org feed.rutracker.cc rutracker.wiki static.rutracker.cc' in s99unblock
     assert 'apply_vless_priority_domain_ips' in s99unblock
-    assert 'route_file_signature()' in s99unblock
+    assert 'route_content_signature()' in s99unblock
     assert 'portable_stream_signature()' in s99unblock
     assert 'priority_delta()' in s99unblock
     assert 'runtime_ipset_save_signature()' in s99unblock
@@ -6233,7 +6233,8 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'runtime_ipsets=$(runtime_ipset_signature)' in s99unblock
     assert 'ipset save 2>/dev/null | awk' in s99unblock
     assert 'sha256sum 2>/dev/null | awk' in s99unblock
-    assert 'wc -c < "$route_file"' in s99unblock
+    assert 'files=$(route_content_signature "$@") || return 1' in s99unblock
+    assert 'before_refresh=$(refresh_current_signature)' in s99unblock
     assert 'from youtube_route_owner import youtube_route_owner' in s99unblock
     assert 'YOUTUBE_ROUTE_PROTOCOL_CACHE' in s99unblock
     assert 'RUNTIME_DEDUPE_STATE_FILE="${BYPASS_RUNTIME_DEDUPE_STATE_FILE:-/tmp/bypass-runtime-dedupe.state}"' in s99unblock
@@ -6506,6 +6507,10 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64' in redirect_script
     assert '149.154.160.0/20' in redirect_script
     assert '--match-set "$signal_set" dst --dport "$signal_port"' in redirect_script
+    assert 'iptables -t mangle "$@" || { redirect_failed=1; return 1; }' in redirect_script
+    # Normalize the checked writer so the original order and exclusion
+    # assertions below still cover direct calls as well as recorded ones.
+    redirect_script = redirect_script.replace('mangle_write -', 'iptables -t mangle -')
     assert 'iptables -t mangle -I PREROUTING -p udp -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"' in redirect_script
     assert '-p tcp -m tcp --dport "$signal_port" -m set --match-set "$signal_set" dst -j "$TELEGRAM_CALL_LEARN_CHAIN"' in redirect_script
     assert 'telegram_call_client_udp_ports()' in redirect_script

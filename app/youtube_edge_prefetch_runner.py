@@ -897,13 +897,16 @@ def _ipset_member_contains_address(member, address):
     return address_obj.version == network.version and address_obj in network
 
 
-def _ipset_member_overlaps_target(member, target):
+def _ipset_member_overlaps_target(member, target_network):
+    # The target is the same for the entire live list. Most members are
+    # individual IPv4 addresses, not networks that need range comparison.
     try:
-        member_net = ipaddress.ip_network(str(member or '').strip(), strict=False)
-        target_net = ipaddress.ip_network(str(target or '').strip(), strict=False)
-    except Exception:
+        if '/' not in member:
+            return ipaddress.IPv4Address(member) in target_network
+        network = ipaddress.ip_network(member, strict=False)
+    except ValueError:
         return False
-    return member_net.version == target_net.version and member_net.overlaps(target_net)
+    return network.version == 4 and network.overlaps(target_network)
 
 
 def ipset_delete_overlaps(set_name, address):
@@ -931,7 +934,7 @@ def ipset_delete_overlaps(set_name, address):
         if not in_members:
             continue
         member = line.split()[0]
-        if member == address or _ipset_member_overlaps_target(member, address):
+        if member == address or _ipset_member_overlaps_target(member, target_network):
             if ipset_delete(set_name, member):
                 deleted += 1
     return deleted

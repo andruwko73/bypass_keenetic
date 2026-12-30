@@ -54,6 +54,9 @@ IPSET_REFRESH_STATUS_LABELS = {
     'unknown': 'неизвестно',
 }
 IPSET_REFRESH_MESSAGE_LABELS = {
+    'Priority DNS incomplete.': 'DNS не подтвердил все адреса приоритетов VLESS. Повтор в следующем цикле.',
+    'Priority verification incomplete.': 'Не удалось подтвердить приоритеты VLESS. Повтор в следующем цикле.',
+    'Base and priority sets incomplete.': 'Базовые наборы и приоритеты VLESS обновлены частично.',
     'ipset refresh completed.': 'ipset обновлён.',
     'ipset refresh completed with preserved/fallback sets.': 'ipset обновлён частично: часть наборов сохранена.',
 }

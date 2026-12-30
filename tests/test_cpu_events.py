@@ -47,7 +47,6 @@ def sched():
     line = next(x for x in SCHED.splitlines() if x.startswith('ROUTE_IPSET_SIGNATURE_SETS='))
     return SCHED[start:end] + '\n' + line + """
 ipset() { cat "$data"; return "${rc:-0}"; }
-route_file_signature() { printf '%s' "$1"; }
 status_updated_at() { echo 1; }
 route_content_signature() { echo "${cfg:-same}"; }
 UNBLOCK_DIR=.
@@ -466,30 +465,25 @@ tick() {
     assert run(tmp_path, script) == ['1000', '1900']
 
 
-def test_batched_route_stat_matches_separate_reads(tmp_path):
-    reader = SCHED[SCHED.index('route_file_signature()'):SCHED.index('runtime_ipset_save_signature()')]
+def test_batched_hashes_match_individual_content_and_reject_short_reads(tmp_path):
+    reader = SCHED.split('\ncase "$1" in\n', 1)[0]
     inputs = ['one list', 'two', 'three', 'four', 'five', 'six']
     for index, name in enumerate(inputs):
         (tmp_path / name).write_bytes(b'x' * index)
-    actual = run(tmp_path, reader + """
+    actual = run(tmp_path, reader + r"""
 set -- 'one list' two three four five six
-individual() {
-    for name in "$@"; do
-        printf ';%s' "$(route_file_signature "$name")"
-    done
+reference=$(for name in "$@"; do sha256sum "$name"; done | portable_stream_signature)
+sha256sum() {
+    if [ "$#" -gt 0 ]; then echo call >>calls; fi
+    command sha256sum "$@"
 }
-reference=$(individual "$@")
-stat() { echo call >>calls; command stat "$@"; }
-test "$reference" = "$(route_files_signature "$@")" || exit 2
+test "$reference" = "$(route_content_signature "$@")" || exit 2
 wc -l <calls
-stat() {
-    if [ "$#" -gt 3 ]; then echo 123:9; return 0; fi
-    command stat "$@"
-}
-test "$reference" = "$(route_files_signature "$@")" || exit 3
-test "$(individual "$@" missing)" = "$(route_files_signature "$@" missing)" || exit 4
-stat() { if [ "$#" -gt 3 ]; then return 1; fi; command stat "$@"; }
-test "$reference" = "$(route_files_signature "$@")" || exit 5
+if route_content_signature "$@" missing; then exit 3; fi
+sha256sum() { command sha256sum "$1"; }
+if route_content_signature "$@"; then exit 4; fi
+sha256sum() { return 1; }
+if route_content_signature "$@"; then exit 5; fi
 echo ok
 """)
     assert [s.strip() for s in actual] == ['1', 'ok']
@@ -784,7 +778,13 @@ iptables() {
     esac
 }
 ip6tables() { case " $* " in *" -C "*) return 1 ;; esac; echo other >>operations; }
-dump6() { printf '*filter\n:FORWARD ACCEPT [0:0]\nCOMMIT\n'; }
+dump6() {
+    printf '*filter\n:FORWARD ACCEPT [0:0]\n'
+    for proto in tcp udp; do
+        echo "-A FORWARD -p $proto -m set --match-set unblockvless6 dst -m $proto --dport 443 -j DROP"
+    done
+    echo COMMIT
+}
 dump4() {
     if [ "$2" = nat ]; then
         echo '*nat'
@@ -1164,7 +1164,7 @@ priority_refresh_due || exit 7
 
 
 def test_overlap_probes_only_possible_winners_and_verifies_live_membership(tmp_path):
-    block = SCHED[SCHED.index('remove_runtime_overlap_from_set()'):SCHED.index('route_file_signature()')]
+    block = SCHED[SCHED.index('remove_runtime_overlap_from_set()'):SCHED.index('portable_stream_signature()')]
     rows = ['create unblockvlesspriority hash:net',
             'create unblockvless2 hash:net', 'create unblockvless2udp hash:net',
             'add unblockvless2 192.0.2.128/26',
@@ -1389,3 +1389,220 @@ trap cleanup_session EXIT""" + dispatch)
         subprocess.run([f, 'stop'], check=True, timeout=10, **opts)
     assert not (tmp_path / 'writer').exists()
     assert not (tmp_path / 'pid').exists()
+
+
+def test_call_cleanup_index_never_supplies_rule_arguments(tmp_path):
+    block = HOOK[HOOK.index('call_jump_candidates()'):HOOK.index('remove_telegram_call_prerouting_jumps()')]
+    block = block.replace('iptables-save', 'dump')
+    fixture = block + r"""
+dump() { cat rules; return "$rc"; }
+for rc in 0 1; do
+    jump_read=0
+    if jump_names=$(call_jump_candidates nat CALL); then jump_read=1; fi
+    echo "$jump_read"
+    for item in a ab abc other; do
+        if call_jump_possible "$item"; then echo "$item"; fi
+    done
+done
+"""
+    head = '*nat\n:PREROUTING ACCEPT [0:0]\n'
+    body = ('-A PREROUTING -p udp -m set --match-set ab dst -j CALL\n'
+            '-A PREROUTING -p udp -m set --match-set abc dst -j RETURN\n'
+            '-A PREROUTING -p udp -m set --match-set other dst -j ACCEPT\n')
+    rules = tmp_path / 'rules'
+    rules.write_text(head + body + 'COMMIT\n')
+    fallback = ['0', 'a', 'ab', 'abc', 'other']
+    assert run(tmp_path, fixture) == ['1', 'ab', 'abc'] + fallback
+    for bad in (head + body, head + 'COMMIT\nCOMMIT\n', head + 'oops\nCOMMIT\n',
+                head + body.replace('--match-set', '--set') + 'COMMIT\n',
+                head + body.replace(' ab ', ' $(touch-bad) ') + 'COMMIT\n',
+                head + body * 129 + 'COMMIT\n', '*nat\nCOMMIT\n'):
+        rules.write_text(bad)
+        assert run(tmp_path, fixture) == fallback * 2
+
+
+def test_call_cleanup_only_deletes_matching_live_jumps(tmp_path):
+    block = HOOK[HOOK.index('call_jump_candidates()'):HOOK.index('remove_iptables_chain()')]
+    block = block.replace('iptables-save', 'dump')
+    fixture = block + r"""
+table_name=mangle
+chain_name=PROXY
+TELEGRAM_CALL_LEARN_CHAIN=LEARN
+TELEGRAM_CALL_TPROXY_CHAIN=PROXY
+telegram_call_all_client_sets() { echo absent; }
+telegram_call_all_signal_sets() { echo signal; }
+telegram_call_client_udp_cleanup_ports() { echo 443; }
+call_set_exists() { return 0; }
+dump() { cat rules; }
+left=2
+iptables() {
+    case "$*" in
+        *" --match-set signal dst -j PROXY") [ "$left" -gt 0 ] ;;
+        *" --match-set stale "*) echo unexpected; return 1 ;;
+        *) return 1 ;;
+    esac
+}
+delete_redirect_rule() {
+    echo "$*"
+    left=$((left-1))
+    test "$left" -ge 0
+}
+remove_telegram_call_prerouting_jumps
+echo "$left"
+"""
+    (tmp_path / 'rules').write_text(
+        '*mangle\n:PREROUTING ACCEPT [0:0]\n'
+        '-A PREROUTING -p udp -m set --match-set signal dst -j PROXY\n'
+        '-A PREROUTING -p udp -m set --match-set stale dst -j PROXY\nCOMMIT\n')
+    expected = '-t mangle -D PREROUTING -p udp -m set --match-set signal dst -j PROXY'
+    assert run(tmp_path, fixture) == [expected, expected, '0']
+
+
+def test_refresh_check_fallback_and_due_boundaries(tmp_path):
+    source = SCHED.split('\ncase "$1" in\n', 1)[0].replace('/opt/bin/unblock_ipset.sh', './refresh')
+    out = run(tmp_path, source + r"""
+UNBLOCK_DIR=.
+REFRESH_STATE_FILE=ref
+STATUS_FILE=status
+LOG_FILE=log
+UNBLOCK_IPSET_LOCK_DIR=runtime
+clock=1001
+TEST_BACKEND=dnsmasq
+date() { echo "$clock"; }
+detect_dns_backend() { echo "$TEST_BACKEND"; }
+stat() { echo invoked >>stats; return 1; }
+echo '{"status":"success", "updated_at":1000}' >status
+for n in shadowsocks vmess vless vless-2 trojan hysteria2; do
+    echo alpha > "$n.txt"
+done
+printf '#!/bin/sh\necho yes >> work\n' >refresh
+chmod +x refresh
+mark_refresh_state
+clock=4599; run_refresh_if_due
+test ! -e work && test ! -e log || exit 1
+clock=4600; run_refresh_if_due
+test ! -e work && test ! -e log || exit 2
+clock=4601; run_refresh_if_due
+clock=22600; run_refresh_if_due
+test ! -e work || exit 3
+test "$(wc -l < log)" -eq 1 || exit 4
+test "$(refresh_state_updated_at)" = 1001 || exit 5
+clock=22601; run_refresh_if_due
+test "$(wc -l < work)" -eq 1 || exit 6
+test "$(refresh_state_updated_at)" = 22601 || exit 7
+clock=22602
+echo omega >vless.txt
+run_refresh_if_due
+test "$(wc -l < work)" -eq 2 || exit 8
+rm -f vless-2.txt
+run_refresh_if_due
+test "$(wc -l < work)" -eq 3 || exit 9
+run_refresh_if_due
+test "$(wc -l < work)" -eq 3 || exit 10
+echo alpha > vless-2.txt
+run_refresh_if_due
+test "$(wc -l < work)" -eq 4 || exit 11
+TEST_BACKEND=ndnproxy
+run_refresh_if_due
+test "$(wc -l < work)" -eq 5 || exit 12
+run_refresh force
+test "$(wc -l < work)" -eq 6 || exit 13
+test ! -e stats || exit 14
+(sha256sum() { command sha256sum "$1"; }
+ if refresh_current_signature; then exit 1; fi) || exit 17
+route_content_signature() { echo incomplete; }
+if refresh_current_signature; then exit 15; fi
+route_content_signature() { return 1; }
+if refresh_current_signature; then exit 16; fi
+echo ok
+""")
+    assert out == ['ok']
+
+
+def test_failed_ipv6_work_cannot_be_confirmed(tmp_path):
+    body = HOOK[HOOK.index('install_ipv6_fallback_rules()'):HOOK.index('# shellcheck disable=SC2154')]
+    assert run(tmp_path, body + r"""
+ipset() { [ "$2" = unblocksh6 ]; }
+ip6tables() {
+    case "$1:$mode" in
+        -C:busy) return 0 ;;
+        -C:*) return 1 ;;
+        -I:drop) case "$*" in *DROP) return 0 ;; esac ;;
+    esac
+    return 1
+}
+BYPASS_IPV6_FALLBACK_ENABLED=1
+for mode in busy fail drop; do
+    redirect_failed=0
+    redirect_deletes=0
+    install_ipv6_fallback_rules
+    echo "$mode $redirect_failed $redirect_deletes"
+done
+""") == ['busy 1 4', 'fail 1 0', 'drop 0 0']
+
+
+def test_reset_requires_ordered_exact_kernel_postimage(tmp_path):
+    source = HOOK[HOOK.index('mangle_write() {'):HOOK.index('# Only skip a short burst')]
+    out = run(tmp_path, source + r"""
+TELEGRAM_CALL_LEARN_CHAIN=L
+TELEGRAM_CALL_TPROXY_CHAIN=P
+requested=
+check_reset=1
+iptables() { return 0; }
+mangle_write -I PREROUTING -p tcp -j L
+mangle_write -I PREROUTING 1 -p udp -j P
+mangle_write -I PREROUTING 1 -w -p udp -d 192.0.2.10 --dport 3478 -j TPROXY --on-port 11812 --tproxy-mark 0x71/0x71
+mangle_write -A L -d 192.0.2.0/24 -j RETURN
+mangle_write -A P -p udp -j TPROXY --on-port 11812 --tproxy-mark 0x71/0xffffffff
+before='*mangle
+:PREROUTING ACCEPT
+:OUTPUT ACCEPT
+-A OUTPUT -j ACCEPT
+COMMIT'
+digest=$(printf '%s\n' "$before" | sha256sum)
+redirect_before="policy:members:${digest%% *}:reset"
+actual='*mangle
+:PREROUTING ACCEPT
+:OUTPUT ACCEPT
+:L -
+:P -
+-A PREROUTING -d 192.0.2.10/32 -p udp -m udp --dport 3478 -j TPROXY --on-port 11812 --on-ip 0.0.0.0 --tproxy-mark 0x71/0x71
+-A PREROUTING -p udp -j P
+-A PREROUTING -p tcp -j L
+-A OUTPUT -j ACCEPT
+-A L -d 192.0.2.0/24 -j RETURN
+-A P -p udp -j TPROXY --on-port 11812 --on-ip 0.0.0.0 --tproxy-mark 0x71/0xffffffff
+COMMIT'
+mangle="$actual"
+check_mangle_reset || exit 1
+for fault in 's/11812/11814/' '/^-A L/d' '/^-A P -p/d' '/^:P/d' '/^-A L/p' \
+             's/OUTPUT -j ACCEPT/OUTPUT -j DROP/' '/^COMMIT/d' '/^-A PREROUTING/{N;s/\(.*\)\n\(.*\)/\2\n\1/;}'; do
+    mangle=$(printf '%s\n' "$actual" | sed "$fault")
+    if check_mangle_reset; then exit 2; fi
+done
+iptables() { return 1; }
+if mangle_write -A L -j RETURN; then exit 3; fi
+test "$redirect_failed" = 1 || exit 4
+echo ok
+""")
+    assert out == ['ok']
+
+
+def test_youtube_cleanup_checks_current_hosts_subnets_and_mutations(monkeypatch):
+    import youtube_edge_prefetch_runner as runner
+    current = ['192.0.2.0/25', '192.0.2.11', '192.0.2.129', '192.0.2.128/26',
+               '2001:db8::/64', 'broken', '198.51.100.7']
+    def command(args, **kwargs):
+        assert args[0] == 'ipset' and args[2] == 'fixture'
+        if args[1] == 'list':
+            return SimpleNamespace(returncode=0, stdout='Members:\n' + '\n'.join(current))
+        assert args[1] == 'del'
+        current.remove(args[3])
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(runner, '_run_command', command)
+    assert runner.ipset_delete_overlaps('fixture', '192.0.2.0/25') == 2
+    assert runner.ipset_delete_overlaps('fixture', '192.0.2.11') == 0
+    current.append('192.0.2.11/32')
+    assert runner.ipset_delete_overlaps('fixture', '192.0.2.11') == 1
+    assert runner.ipset_delete_overlaps('fixture', '192.0.2.191') == 1
+    assert current == ['192.0.2.129', '2001:db8::/64', 'broken', '198.51.100.7']

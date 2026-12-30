@@ -233,3 +233,28 @@ def test_bulk_removal_matches_ordered_pairs_without_per_member_processes():
     assert remove_overlaps([('a', 'b'), ('c', 'a')], run=run) == 2
     assert len(calls) == 4
     assert calls[-1][1]['input'] == 'del a 203.0.113.7\ndel c 203.0.113.7\n'
+
+
+@pytest.mark.parametrize('failed_total, missing, recovered', [
+    (0, 0, 0), (6, 0, 0), (6, 1, 1), (24, 2, 1), (24, 3, 3), (24, 5, 0), (786, 1, 0),
+])
+def test_one_priority_tail_before_any_swap(tmp_path, failed_total, missing, recovered):
+    items = [('d%d.test' % i, family, '127.0.0.1', 53)
+             for i in range(393) for family in ('A', 'AAAA')]
+    required = set(items[:missing])
+    calls = dict.fromkeys(items, 0)
+    lost = set(items[:failed_total])
+    second_ok = set(items[:recovered])
+    def query(item):
+        calls[item] += 1
+        return [], 0, item not in lost or calls[item] == 2 and item in second_ok
+    failed = set()
+    result, stats = dns.resolve_queue(items, tmp_path / 'cache', workers=4, query=query,
+                                      required=required, failed=failed)
+    assert len(result) == stats['requested'] == 786
+    assert stats['failed'] == failed_total - recovered
+    assert failed == lost - second_ok
+    expected = required if missing <= 4 and failed_total < 786 else set()
+    assert {q for q, count in calls.items() if count == 2} == expected
+    assert max(calls.values()) <= 2
+    assert stats.get('priority_retries', 0) == len(expected)

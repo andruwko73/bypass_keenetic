@@ -1,5 +1,6 @@
 """Regression tests for CPU and memory pressure on low-storage routers."""
 import ast
+import os
 import shutil
 import subprocess
 import sys
@@ -102,13 +103,29 @@ def test_empty_ipsets_do_not_trigger_list_reads(monkeypatch):
 @pytest.mark.skipif(not shutil.which('sh') or sys.platform == 'win32', reason='requires POSIX sh')
 def test_signature_fallback_and_changes(tmp_path):
     script = (APP / 'S99unblock').read_text()
-    fn = script[script.index('route_file_signature()'):script.index('portable_stream_signature()')]
+    fn = script[script.index('route_content_signature()'):script.index('priority_refresh_signature()')]
     path = tmp_path / 'test list.txt'
     path.write_text('abc')
-    for fallback in ('', 'stat() { [ "$1" != "-Lc" ] || return 1; command stat "$@"; }'):
-        body = fn + '\n' + fallback + '\nroute_file_signature "$1"'
-        assert subprocess.check_output(['sh', '-c', body, 'test', str(path)], text=True) == (
-            f'{path}:3:{int(path.stat().st_mtime)}')
+    before = path.stat()
+
+    def signature(setup=':'):
+        body = fn + '\n' + setup + '\nroute_content_signature "$1"'
+        return subprocess.run(['sh', '-c', body, 'test', str(path)], text=True, capture_output=True)
+
+    first = signature()
+    assert first.returncode == 0 and len(first.stdout.strip()) == 64
+    assert signature('stat() { return 1; }').stdout == first.stdout
+    path.write_text('xyz')
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    second = signature()
+    assert second.returncode == 0 and second.stdout != first.stdout
+    for setup in ('PATH=/nonexistent', 'sha256sum() { return 1; }',
+                  'sha256sum() { if [ "$#" = 0 ]; then echo abc; else command sha256sum "$@"; fi; }',
+                  'sha256sum() { command sha256sum "$@"; [ "$#" != 0 ]; }'):
+        failed = signature(setup)
+        assert failed.returncode != 0 and not failed.stdout
+    path.unlink()
+    assert signature().returncode != 0
 
 
 @pytest.mark.skipif(not shutil.which('sh') or sys.platform == 'win32', reason='requires POSIX sh')

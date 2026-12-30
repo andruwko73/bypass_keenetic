@@ -207,7 +207,7 @@ def load_cache(path, now):
         return {}
 
 
-def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns, failed=None):
+def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns, failed=None, required=()):
     now = time.time() if now is None else now
     queries = sorted(set(queries))
     if len(queries) > MAX_QUERIES:
@@ -235,13 +235,27 @@ def resolve_queue(queries, cache_path, *, workers=6, now=None, query=query_dns, 
                 if item is None:
                     break
                 active[executor.submit(query, item)] = item
+        # One bounded tail of this same batch, before any restore/swap.
+        # Never retry cached NODATA, external samples or a DNS outage.
+        missing = {}
         refill()
         while active:
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
                 item = active.pop(future)
-                yield item, future.result()
+                answer = future.result()
+                if not answer[2] and item in required:
+                    missing[item] = answer
+                else:
+                    yield item, answer
             refill()
+        if missing and len(missing) <= min(count, 4) and stats['requested'] > stats['failed']:
+            stats['priority_retries'] = len(missing)
+            retry = {item: executor.submit(query, item) for item in missing}
+            for item, future in retry.items():
+                yield item, future.result()
+        else:
+            yield from missing.items()
     workers = max(1, min(8, int(workers)))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         for item, (values, ttl, succeeded) in completed(executor, workers):
@@ -303,10 +317,11 @@ def batch(directory, suffix, env):
                 if family == 'AAAA' and not (ipv6_all or youtube_domain(domain, family)):
                     continue
                 queries.update((domain, family, *server) for server in sources(domain, family))
-    queries.update((domain, family, *local) for domain in priority for family in ('A', 'AAAA'))
+    required = {(domain, family, *local) for domain in priority for family in ('A', 'AAAA')}
+    queries.update(required)
     failed = set()
     results, stats = resolve_queue(queries, env.get('ROUTE_DNS_CACHE', '/tmp/bypass-route-dns/cache.json'),
-                                   workers=int(env.get('PARALLEL_JOBS', '6')), failed=failed)
+                                   workers=int(env.get('PARALLEL_JOBS', '6')), failed=failed, required=required)
     exclude = lines(Path(env.get('UDP_QUIC_EXCLUDE_SOURCE') or directory / 'no-excludes'))
     commands = set()
     for name, name6 in zip(SETS, V6):
