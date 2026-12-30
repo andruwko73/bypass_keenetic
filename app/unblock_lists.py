@@ -2,7 +2,6 @@ import os
 import re
 import subprocess
 import stat
-import tempfile
 
 from protocol_catalog import PROTOCOL_DISPLAY_ORDER, PROTOCOL_LABELS, PROTOCOL_ROUTE_NAMES
 
@@ -34,6 +33,7 @@ def normalize_unblock_list(text):
 
 def _replace_list(path, content, metadata):
     """Replace on the same filesystem, preserving the existing file permissions."""
+    import tempfile
     fd, staged = tempfile.mkstemp(prefix='.route-move-', dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, 'wb') as file:

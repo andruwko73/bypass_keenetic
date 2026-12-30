@@ -14830,6 +14830,37 @@ def _background_maintenance_tasks():
     return tasks
 
 
+def _maintenance_retry_at(name, due, now, interval):
+    """Yield optional checks to the ipset scheduler without losing a period."""
+    if name not in ('UDP/QUIC drift watchdog', 'subscription auto refresh', 'ChatGPT / Codex auto-failover'):
+        return None
+    if name == 'ChatGPT / Codex auto-failover' and any(
+        state.get('failures', 0) for state in _chatgpt_failover_states.copy().values()
+    ):
+        return None
+    deadline = due + (10.0 if interval <= 60 else min(30.0, interval / 10))
+    if now >= deadline:
+        return None
+    lock = os.environ.get('BYPASS_RUNTIME_DEDUPE_LOCK_DIR') or '/tmp/bypass-runtime-dedupe.lock'
+    redirect = os.environ.get('REDIRECT_LOCK_DIR') or '/tmp/bypass-redirect-iptables-ipv4.lock'
+    if any(os.path.isdir(path) for path in (lock, lock + '.dns', redirect)):
+        return min(deadline, now + 1.5)
+    try:
+        fd = os.open(lock + '.scheduler/heartbeat', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            _, wake = os.read(fd, 64).split()
+        finally:
+            os.close(fd)
+        # /proc/uptime includes suspend time on Linux.
+        uptime = (time.clock_gettime(time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME")
+                  else time.monotonic())
+        if -2 <= int(wake) - uptime <= 3:
+            return min(deadline, now + 2.0)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def _start_background_maintenance_thread():
     global background_maintenance_thread
     if background_maintenance_thread and background_maintenance_thread.is_alive():
@@ -14844,6 +14875,7 @@ def _start_background_maintenance_thread():
     }
 
     def worker():
+        deferred = set()
         while not shutdown_requested.is_set():
             if _update_maintenance_active():
                 shutdown_requested.wait(1.0)
@@ -14851,8 +14883,15 @@ def _start_background_maintenance_thread():
             now = time.monotonic()
             next_due_at = now + 60.0
             for name, interval, _initial_delay, callback in tasks:
-                scheduled_at = float(due_at.get(name) or now)
+                scheduled_at = due_at[name]
+                now = time.monotonic()
                 if now >= scheduled_at:
+                    retry = _maintenance_retry_at(name, scheduled_at, now, interval)
+                    if retry is not None:
+                        # Leave due_at unchanged: recheck the same request.
+                        deferred.add(name)
+                        next_due_at = min(next_due_at, retry)
+                        continue
                     started_at = time.monotonic()
                     cpu_start = time.thread_time()
                     try:
@@ -14868,7 +14907,15 @@ def _start_background_maintenance_thread():
                             _write_runtime_log(f'{name} CPU {cpu_used:.2f}s, elapsed {duration_seconds:.2f}s')
                     if duration_seconds >= BACKGROUND_TASK_SLOW_LOG_SECONDS:
                         _write_runtime_log(f'{name} scheduler duration: {duration_seconds:.2f}s')
-                    scheduled_at = time.monotonic() + max(1.0, float(interval or 1.0))
+                    finished = time.monotonic()
+                    period = max(1.0, float(interval or 1.0))
+                    # Preserve cadence after yielding. Never catch up in a burst,
+                    # even if an update or a slow callback held us past a period.
+                    offset = 0.0
+                    if name in deferred:
+                        deferred.remove(name)
+                        offset = min(period / 5, started_at - scheduled_at)
+                    scheduled_at = finished + period - offset
                     due_at[name] = scheduled_at
                 next_due_at = min(next_due_at, scheduled_at)
             shutdown_requested.wait(max(0.5, min(60.0, next_due_at - time.monotonic())))

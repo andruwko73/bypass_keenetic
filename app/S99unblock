@@ -1129,11 +1129,11 @@ run_service_runtime_dedupe() {
     [ -n "$python_bin" ] || return 1
     [ -f /opt/etc/bot/service_routes.py ] || return 1
     verified_dump="$RUNTIME_DEDUPE_LOCK_DIR/verified.save"
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" <<'PY'
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" -S - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" <<'PY'
 import sys
 
-# Only the five routing modules are cached, on tmpfs, never in /opt.
-# Keep -B for other modules and use hash validation even after a rollback
+# Cache five routing modules on tmpfs, never in /opt.
+# Use hash validation for application code even after a rollback
 # with identical file sizes and timestamps. A cold/failed cache is optional.
 def prepare_route_cache():
     import os
@@ -1172,6 +1172,19 @@ def prepare_route_cache():
         py_compile.compile(alias, dfile=source, doraise=True,
                            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
     sys.path.insert(0, cache)
+    # Entware can ship the standard library without bytecode. Cache only
+    # imports of these stdlib modules in the verified private tmpfs directory.
+    # Keep checked hashes for the application and never write into /opt.
+    space = os.statvfs(cache)
+    if space.f_bavail * space.f_frsize >= 4194304:
+        prefix, blocked = sys.pycache_prefix, sys.dont_write_bytecode
+        try:
+            sys.pycache_prefix = os.path.join(cache, 'stdlib')
+            sys.dont_write_bytecode = False
+            import ipaddress, socket, subprocess
+        finally:
+            sys.dont_write_bytecode = blocked
+            sys.pycache_prefix = prefix
 
 if sys.implementation.name == 'cpython' and sys.version_info >= (3, 8):
     try:
@@ -1365,13 +1378,18 @@ run_scheduler_loop() {
     last_refresh_check=0
     while :; do
         read -r heartbeat rest < /proc/uptime || exit 1
-        printf '%s\n' "${heartbeat%.*}" > "$SCHEDULER_LOCK/heartbeat" || exit 1
+        printf '%s %s\n' "${heartbeat%.*}" "${heartbeat%.*}" > "$SCHEDULER_LOCK/heartbeat" || exit 1
         run_refresh_if_check_due
         run_youtube_edge_cdn_quality_if_due
         run_youtube_edge_prefetch_if_due
         run_runtime_dedupe
         sleep_seconds="$DEDUP_INTERVAL_SECONDS"
         [ "$sleep_seconds" -gt 0 ] 2>/dev/null || sleep_seconds="$INTERVAL_SECONDS"
+        # Advertise the next wake-up. Keep the first field for the cron
+        # watchdog. This is a scheduling hint, never a lock or a lease.
+        if read -r stamp rest < /proc/uptime; then
+            printf '%s %s\n' "${heartbeat%.*}" "$((${stamp%.*} + sleep_seconds))" > "$SCHEDULER_LOCK/heartbeat" || true
+        fi
         sleep "$sleep_seconds" &
         wait "$!" || exit 0
     done

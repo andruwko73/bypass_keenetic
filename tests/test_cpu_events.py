@@ -1610,3 +1610,109 @@ def test_youtube_cleanup_checks_current_hosts_subnets_and_mutations(monkeypatch)
     assert runner.ipset_delete_overlaps('fixture', '192.0.2.11') == 1
     assert runner.ipset_delete_overlaps('fixture', '192.0.2.191') == 1
     assert current == ['192.0.2.129', '2001:db8::/64', 'broken', '198.51.100.7']
+
+
+def test_reset_with_new_sets_requires_exact_postimage(tmp_path):
+    pre = HOOK[HOOK.index("sets_reset=0"):HOOK.index("# Keep the existing exact prior-layout")]
+    start = HOOK.index('if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&')
+    post = HOOK[start:HOOK.index('if [ "$proxy_action" = resume ]', start)]
+    (tmp_path / 'pending').mkdir()
+    source = """
+redirect_failed=0
+redirect_pending=pending
+BYPASS_TELEGRAM_CALL_LEARNING_ENABLED=1
+BYPASS_TELEGRAM_CALL_TPROXY_ENABLED=1
+redirect_commit() { echo "stored $1"; }
+redirect_signature() { [ "$check_reset" = 1 ] && [ "$mode" != fail ] && echo "$result"; }
+probe() (
+    age=$1 check_reset=0 mode=$4
+    last_digest=r3.files.net.old.v4.v6:old:layout:ready
+    redirect_before=r3.files.net.new.$2.v6:now:empty:reset
+    result="r3.files.net.new.$2.v6:$3"
+    """ + pre + post + """
+    exit 0
+)
+probe 899 v4 now:layout:ready
+probe 900 v4 now:layout:ready
+probe 5 other now:layout:ready
+probe 5 v4 changed:layout:ready
+probe 5 v4 now:other:ready
+probe 5 v4 now:layout:other
+probe 5 v4 now:layout:ready fail
+"""
+    assert run(tmp_path, source) == ['stored r3.files.net.new.v4.v6:now:layout:ready']
+
+
+def test_scheduler_gives_way_without_starving_or_delaying_recovery(tmp_path, monkeypatch):
+    import os
+    bot = (APP / 'bot.py').read_text('utf8')
+    code = bot[bot.index('def _maintenance_retry_at('):bot.index('def _start_background_maintenance_thread(')]
+    lock = tmp_path / 'cleanup'
+    next_wake = tmp_path / 'cleanup.scheduler' / 'heartbeat'
+    next_wake.parent.mkdir()
+    monkeypatch.setenv('BYPASS_RUNTIME_DEDUPE_LOCK_DIR', str(lock))
+    monkeypatch.setenv('REDIRECT_LOCK_DIR', str(tmp_path / 'redirect'))
+    states = {}
+    clock = SimpleNamespace(monotonic=lambda: now)
+    env = dict(os=os, time=clock, _chatgpt_failover_states=states)
+    exec(code, env)
+    retry = env['_maintenance_retry_at']
+    chat = 'ChatGPT / Codex auto-failover'
+    now = 100
+    for data in ('', '100', '99 invalid', '99 10', '100 1000'):
+        next_wake.write_text(data, encoding='ascii')
+        assert retry(chat, now, now, 60) is None
+    for task in ('subscription auto refresh', 'UDP/QUIC drift watchdog', chat):
+        for held in (lock, tmp_path / 'cleanup.dns', tmp_path / 'redirect'):
+            held.mkdir()
+            assert retry(task, 100, 100, 60) == 101.5
+            assert retry(task, 100, 109.5, 60) == 110
+            assert retry(task, 100, 110, 60) is None
+            assert retry(task, 100, 130, 600) is None
+            assert retry('Telegram auto-failover', 100, 100, 60) is None
+            assert retry('router CPU sample', 100, 100, 5) is None
+            states[1] = dict(failures=1)
+            assert retry(chat, 100, 100, 60) is None
+            states.clear()
+            held.rmdir()
+    # Stagger due times around the scheduler's 2s active window.
+    if not hasattr(os, 'O_NOFOLLOW'):
+        return
+    next_wake.write_text('90 100', encoding='ascii')
+    for offset in range(-12, 8):
+        due = now = 100 + offset / 4
+        for _ in range(10):
+            delayed = retry(chat, due, now, 60)
+            if delayed is None:
+                break
+            now = delayed
+        else:
+            pytest.fail('missed invocation')
+        assert 102 <= now <= due + 10
+
+
+def test_scheduler_keeps_cadence_and_does_not_hold_telegram():
+    source = (APP / 'bot.py').read_text('utf8')
+    worker = source[source.index('def _start_background_maintenance_thread('):
+                    source.index('def _start_youtube_failover_thread(')]
+    clock = SimpleNamespace(t=100)
+    clock.monotonic = lambda: clock.t
+    clock.thread_time = lambda: 0
+    clock.is_set = lambda: clock.t >= 400
+    clock.wait = lambda sec: setattr(clock, 't', clock.t + sec)
+    urgent, planned = [], []
+
+    def retry(name, due, now, interval):
+        if name == 'optional' and now - due < 9:
+            return now + 1.5
+
+    tasks = [('optional', 60, 0, lambda: planned.append(clock.t)),
+             ('Telegram auto-failover', 60, 0, lambda: urgent.append(clock.t))]
+    env = dict(background_maintenance_thread=None, time=clock, shutdown_requested=clock,
+               threading=SimpleNamespace(Thread=lambda target, **kw: SimpleNamespace(start=target)),
+               _update_maintenance_active=lambda: False, _maintenance_retry_at=retry,
+               _background_maintenance_tasks=lambda: tasks, BACKGROUND_TASK_SLOW_LOG_SECONDS=15)
+    exec(worker, env)
+    env['_start_background_maintenance_thread']()
+    assert urgent == [100, 160, 220, 280, 340]
+    assert planned == [109, 169, 229, 289, 349]

@@ -37,6 +37,7 @@ delete_redirect_rule() {
     redirect_failed=1
     return 1
 }
+record_full=0
 redirect_lock_acquired=0
 if mkdir "$REDIRECT_LOCK_DIR" 2>/dev/null; then
 	redirect_lock_acquired=1
@@ -74,6 +75,18 @@ else
 fi
 finish_redirect() {
     [ "$redirect_lock_acquired" = 1 ] || return 0
+    # Only the last unverified rebuild. No addresses or command text.
+    if [ "$record_full" = 1 ] && [ ! -f "$redirect_state" ]; then
+        reason=changed
+        if [ "$redirect_failed" = 1 ]; then reason=write
+        elif [ -z "$redirect_before" ]; then reason=input
+        elif [ -z "$redirect_after" ]; then reason=postcheck
+        elif [ -d "$redirect_pending" ]; then reason=pending
+        elif [ "$redirect_before" = "$redirect_after" ]; then reason=incomplete
+        fi
+        (umask 077; printf '%s %s\n' "$redirect_now" "$reason" > "$REDIRECT_LOCK_DIR/miss") &&
+            mv -f "$REDIRECT_LOCK_DIR/miss" "$REDIRECT_LOCK_DIR.unverified" || rm -f "$REDIRECT_LOCK_DIR/miss"
+    fi
     rm -f "$REDIRECT_LOCK_DIR/pid" "$REDIRECT_LOCK_DIR/started_at"
     rmdir "$REDIRECT_LOCK_DIR" 2>/dev/null || return 0
     if [ "${BK_REDIRECT_RECHECK:-0}" != 1 ]; then
@@ -552,6 +565,7 @@ redirect_note() {
     esac
     case "$1" in
         full)
+            record_full=1
             full=$((full+1))
             if [ -z "$redirect_before" ]; then
                 unreadable=$((unreadable+1))
@@ -1877,6 +1891,23 @@ fi
 [ -z "$nat_target" ] || redirect_note retry
 
 redirect_note full
+# A reset plus a changed set policy requires a full pass. Record the
+# writes so we can prove the resulting layout without a second rebuild.
+sets_reset=0
+if [ -n "$age" ] && [ "$age" -lt 900 ] &&
+   [ "${last_digest##*:}" = ready ] && [ "${redirect_before##*:}" = reset ] &&
+   [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+   [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = 1 ] &&
+   [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ]; then
+    old_policy=${last_digest%%:*}
+    new_policy=${redirect_before%%:*}
+    if [ "$old_policy" != "$new_policy" ] &&
+       [ "${old_policy%.*.*.*}" = "${new_policy%.*.*.*}" ] &&
+       [ "${old_policy#*.*.*.*.}" = "${new_policy#*.*.*.*.}" ]; then
+        sets_reset=1
+        check_reset=1
+    fi
+fi
 # Keep the existing exact prior-layout comparison for a recent seal.
 if [ "${redirect_before##*:}" = reset ] &&
    { [ -z "$age" ] || [ "$age" -ge 900 ]; } &&
@@ -2092,9 +2123,13 @@ refresh_chrome_remote_desktop_tproxy
 if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
    redirect_after=$(redirect_signature); then
     if [ "$redirect_after" != "$redirect_before" ]; then
+        # check_mangle_reset proves exact ordered additions and unchanged
+        # foreign rules. For a recent set change also require the last known
+        # mangle layout. A queued event will re-read every input after unlock.
         if [ "$check_reset" = 1 ] &&
            [ "${redirect_before%:*:*}" = "${redirect_after%:*:*}" ] &&
-           [ ! -d "$redirect_pending" ]; then
+           { { [ "$sets_reset" = 0 ] && [ ! -d "$redirect_pending" ]; } ||
+             { [ "$sets_reset" = 1 ] && [ "${redirect_after#*:*:}" = "${last_digest#*:*:}" ]; }; }; then
             redirect_commit "$redirect_after"
             exit 0
         fi

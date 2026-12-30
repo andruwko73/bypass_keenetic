@@ -28,7 +28,8 @@ def test_route_cache_validates_source_and_fails_open(tmp_path):
         program = f'import sys\nsys.path.insert(0,{str(root)!r})\n' + code
         program += f'\nassert verified_runtime_cleanup == {value}\n'
         program += f'assert (sys.path[0] == {str(cache)!r}) == {cached!r}\n'
-        subprocess.run([sys.executable, '-I', '-B', '-c', program], check=True, timeout=10)
+        program += 'assert sys.pycache_prefix is None and sys.dont_write_bytecode\n'
+        subprocess.run([sys.executable, '-I', '-S', '-B', '-c', program], check=True, timeout=10)
     run(1, True)
     run(2, True)
     run(1, True)
