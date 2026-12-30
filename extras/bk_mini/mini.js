@@ -160,7 +160,7 @@ function chromeUI(){
  $('#header').innerHTML=(trail.length?ib('back','back','Назад'):ib('reload','sync','Обновить'))+'<div class="grow"><b>Bypass Keenetic</b><span class="demo">'+(stale?'Снимок устарел':info.write?'Управление':'Только просмотр')+' · '+(modes[modeKeys.indexOf(info.mode)]||'Mini App')+'</span></div>'+ib(screen==='theme'?'back':'go:theme',screen==='theme'?'close':'paint',screen==='theme'?'Закрыть':'Оформление');
  $('#nav').innerHTML=join(nav.map(([a,t,i])=>btn('nav:'+a,ico(i,21)+t,'',a===area?'aria-current="page"':'')))
 }
-const mutating=new Set('local import enterKey enterPool enterSub remove start mode cmd proxy proxySet apply delete clear renew unsubscribe resume all probe stopProbe checkAdd checkSave checkDelete checksList save addSet dropSet append removeSet move resolve assign profile preset newDiag saveDiag run dropDiag cancelDiag toggleCalls'.split(' '));
+const mutating=new Set('local import enterKey enterPool enterSub remove start mode cmd proxy proxySet apply delete clear renew unsubscribe resume all probe stopProbe checkAdd checkSave checkDelete checksList save addSet dropSet append removeSet move resolve assign profile preset newDiag saveDiag run dropDiag cancelDiag toggleCalls toggleProxy'.split(' '));
 const requiresWrite=a=>mutating.has((a||'').split(':')[0]);
 function render(){
  const y=view.scrollTop;chromeUI();sticky.innerHTML='';
@@ -219,11 +219,16 @@ function memoryNotice(h,detail=false){
    (info.write?' Изменения временно недоступны.':''))
 }
 function botState(){return info.polling&&info.ready?'Работает':info.ready?'Опрос не подтверждён':'Запуск не подтверждён'}
+function proxySwitch(){
+ const paused=info.proxy_paused, label=paused?'Включить прокси':'Выключить прокси';
+ return btn('toggleProxy','<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v9M6.5 5.5a9 9 0 1 0 11 0"/></svg>'+label,
+  'proxy-switch'+(paused?' off':''),'aria-label="'+label+'"'+(typeof paused!=='boolean'||!info.revision?' disabled':''))
+}
 function home(){
  let h=info.health||{},n=h.total_kb?Math.round(h.used_kb*100/h.total_kb):0;
  const recent={done:'Изменения применены.',accepted:'Запрос принят. Проверьте ход выполнения.',partial:'Изменения применены частично. Проверьте состояние.',failed:'Не удалось выполнить команду.',unknown:'Итог не подтверждён. Проверьте состояние перед повтором.'}[info.last_action];
- return (info.action_busy?note('Выполняется команда Mini App','Дождитесь завершения. Повторять действие не нужно.')+gap:recent?note('Последняя команда Mini App',recent)+gap:'')+'<div class="hero">'+pair('<div><span id="online" class="chip pos"><span class="dot"></span>В сети</span><h1>Keenetic</h1>'+small('Версия '+esc(info.version))+'</div>','<span class="accent">'+ico('wifi',40)+'</span>')+
- row('go:bot','bot','Telegram-бот',display(info.proxy),botState())+'</div><div class="stats">'+
+ return (info.action_busy?note('Выполняется команда Mini App','Дождитесь завершения. Повторять действие не нужно.')+gap:recent?note('Последняя команда Mini App',recent)+gap:'')+'<div class="hero">'+pair('<div><span id="online" class="chip pos"><span class="dot"></span>В сети</span><h1>Keenetic</h1>'+small('Версия '+esc(info.version))+'</div>',proxySwitch())+
+ (info.proxy_paused?small('Прокси выключен. Домашние устройства подключаются напрямую.'):'')+row('go:bot','bot','Telegram-бот',display(info.proxy),botState())+'</div><div class="stats">'+
  btn('go:health','<span class="metrichead">Процессор'+ico('cpu',17)+'</span><strong>'+(h.cpu_percent??'—')+' %</strong>'+bar(h.cpu_percent||0),'card metric')+
  btn('go:health','<span class="metrichead">Память'+ico('box',17)+'</span><strong>'+mb(h.used_kb)+' <span class="unit">/ '+mb(h.total_kb)+' МБ</span></strong>'+bar(n,n>85?'warn':''),'card metric')+'</div>'+
  memoryNotice(h)+
@@ -371,7 +376,7 @@ function newDiag(){
  p('При прямом соединении назначение будет видно провайдеру. Не используйте приватные ссылки.')+primary('saveDiag','Сохранить профиль'))
 }
 const eventMap={key_switch:'Смена ключа',web_command_start:'Запуск команды',web_command_finish:'Завершение команды',pool_apply:'Применение ключа',proxy_mode:'Смена режима',route_change:'Смена маршрута',subscription_refresh:'Подписка',update:'Обновление',rollback_update:'Откат',service_route:'Маршрут сервиса',service_profile:'Профиль',list_update:'Список',pool_probe:'Проверка',manual_install:'Установка ключа',event:'Системное событие'};
-Object.assign(eventMap,{key_switch_auto:'Автосмена ключа',service_route_apply:'Назначен маршрут',service_profile_apply:'Применён профиль',route_list_move:'Перенесён список',route_intersections_resolve:'Устранены пересечения',script_action_start:'Запущен сценарий',script_action_finish:'Сценарий завершён',call_learning_pause:'Обучение приостановлено',call_learning_resume:'Обучение возобновлено'});
+Object.assign(eventMap,{proxy_pause:'Прокси выключен',proxy_resume:'Прокси включён',key_switch_auto:'Автосмена ключа',service_route_apply:'Назначен маршрут',service_profile_apply:'Применён профиль',route_list_move:'Перенесён список',route_intersections_resolve:'Устранены пересечения',script_action_start:'Запущен сценарий',script_action_finish:'Сценарий завершён',call_learning_pause:'Обучение приостановлено',call_learning_resume:'Обучение возобновлено'});
 const origins={mini:'Mini App',web:'Веб',telegram:'Telegram',auto:'Авто',system:'Система'};
 function logRow(v){
  const name=eventMap[v.event]||eventMap.event;
@@ -435,7 +440,7 @@ function dismiss(){
 function propose(op,args,titleText,detail,revision=data.revision){
  if(!info.write||stale||working||!revision)return sheet('Действие недоступно',p(stale||!revision?labels.changed:working?labels.busy:labels.readonly)+act('close','Закрыть'));
  pending={op,args,revision};
- const risk=['pool_delete','pool_clear','pool_subscription_remove','custom_check_delete','remove_socialnet','route_diagnostics/remove','route_list_move','set_app_mode'].includes(op)||op==='command'&&['reboot','dns_off','remove'].includes(args.command)||op==='install'||op==='save_unblock_list'&&!args.content.trim();
+ const risk=(op==='proxy_pause'&&args.paused==='1')||['pool_delete','pool_clear','pool_subscription_remove','custom_check_delete','remove_socialnet','route_diagnostics/remove','route_list_move','set_app_mode'].includes(op)||op==='command'&&['reboot','dns_off','remove'].includes(args.command)||op==='install'||op==='save_unblock_list'&&!args.content.trim();
  summary={op,title:esc(titleText),detail:esc(detail),risk,remove:op==='command'&&args.command==='remove',screen,epoch};
  ask(summary.title,summary.detail,'Продолжить',prepare,risk)
 }
@@ -500,6 +505,7 @@ async function click(a){
    await api(k,{});if(k==='logout'){forgetReload();try{localStorage.removeItem(themeKey)}catch{}paint(newTheme());lock(labels.session)}else refresh(true)
   });break;
  case 'mode':if(modeKeys[i]===info.mode)return toast('Этот режим уже включён');propose('set_app_mode',{app_mode:modeKeys[i]},modes[i],i===2?'После перезапуска доступ из Telegram и Mini App прекратится. Возврат через локальную панель.':'Изменение вызовет перезапуск программы.');break;
+ case 'toggleProxy':propose('proxy_pause',{paused:info.proxy_paused?'0':'1'},info.proxy_paused?'Включить прокси?':'Выключить прокси?',info.proxy_paused?'Снова использовать сохранённые маршруты для всех устройств?':'Новые подключения всех домашних устройств, включая Telegram, пойдут напрямую. Если Mini App станет недоступен, включите прокси в веб-панели или через мобильную сеть.',info.revision);break;
  case 'toggleCalls':propose('call_learning',{paused:data.paused?'0':'1'},data.paused?'Возобновить автообучение?':'Приостановить автообучение?',data.paused?'Роутер продолжит анализ активности звонков.':'Добавление новых адресов звонков приостановится. Текущие маршруты сохранятся.');break;
  case 'cmd':if((i===3&&data.dns)||(i===4&&!data.dns))return toast('Этот режим DNS уже установлен');propose('command',{command:commands[i]},cmdLabels[i],warnings[i]);break;
  case 'remove':propose('command',{command:'remove'},'Удалить компоненты?','Программа и её компоненты будут удалены. Настройки роутера могут измениться, доступ к управлению будет потерян. Сначала сохраните резервную копию.');break;

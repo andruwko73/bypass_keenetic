@@ -72,6 +72,7 @@ ACTIONS = {
         "pools",
         "H",
     ),
+    "proxy_pause": ("paused", "overview", "H"),
     "call_learning": ("paused", "calls", "H"),
     "set_proxy": ("proxy_type", "overview", "W"),
     "start": ("", "overview", "W"),
@@ -390,6 +391,7 @@ class Bridge:
             proxy = select(b.proxy_mode, PROTOS, "none")
             data = dict(
                 version=b.APP_VERSION_LABEL,
+                proxy_paused=getattr(b, "_client_proxy_paused", lambda: False)(),
                 recovery=getattr(b, "_route_recovery_status", lambda: "")(),
                 mode=mode,
                 proxy=proxy,
@@ -405,7 +407,7 @@ class Bridge:
                 current = b._load_current_keys()
                 data.update(
                     active={p: bool(current.get(p)) for p in PROTOS},
-                    revision=opaque(mode, proxy, current, b.bot_ready),
+                    revision=opaque(mode, proxy, current, b.bot_ready, data["proxy_paused"]),
                 )
                 data["routes"] = self.routes(False)["items"]
             return data
@@ -1039,6 +1041,8 @@ class Bridge:
             409,
             "changed",
         )
+        if op == "proxy_pause":
+            require(snap["proxy_paused"] != (args["paused"] == "1"), 409, "changed")
         if op == "route_intersections_resolve":
             require((snap.get("files") or 0) > 0, 409, "changed")
         require(not snap.get("readonly"), 409, "unavailable")
@@ -1097,6 +1101,7 @@ class Bridge:
         label = {
             "install": "Установить ключ",
             "pool_import": "Импорт в пул",
+            "proxy_pause": "Прокси домашней сети",
             "call_learning": "Автообучение звонков",
             "command": "Сервисная команда",
             "pool_delete": "Удалить ключ",

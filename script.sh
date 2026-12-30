@@ -2428,6 +2428,7 @@ if [ "$1" = "-remove" ]; then
     remove_path /opt/bin/unblock_update.sh
     remove_path /opt/bin/unblock_ipset.sh
     remove_path /opt/etc/unblock.dnsmasq
+    rmdir /opt/etc/bypass-proxy.paused 2>/dev/null || true
     remove_path /opt/etc/dnsmasq.conf
     remove_path /opt/tmp/tor
     # chmod 777 /opt/etc/unblock || rm -Rfv /opt/etc/unblock

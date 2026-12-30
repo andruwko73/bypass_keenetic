@@ -27,7 +27,7 @@ jobs:
           busybox ash -n app/S99unblock
           busybox ash -n app/100-redirect.sh
           python -m pip install pytest pyTelegramBotAPI requests pysocks
-          python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py tests/test_cpu_events.py --junitxml="$RUNNER_TEMP/launcher.xml"
+          python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py tests/test_cpu_events.py tests/test_route_worker_cache.py --junitxml="$RUNNER_TEMP/launcher.xml"
           python -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/launcher.xml"
 
   smoke:
@@ -110,7 +110,7 @@ jobs:
 
       - name: Optional Telegram Mini App
         run: |
-          python -m pytest -q tests/test_mini_app.py tests/test_mini_manager.py
+          python -m pytest -q tests/test_mini_app.py tests/test_mini_manager.py tests/test_client_proxy_pause.py
           python extras/mini_package.py "$RUNNER_TEMP/mini.tgz"
           node --check extras/bk_mini/mini.js
           python -m pip install playwright==1.60.0

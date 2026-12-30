@@ -712,6 +712,8 @@ def test_mangle_reset_duplicate_and_real_damage(tmp_path):
     source = source.replace('/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established',
                             'timeout').replace('/proc/uptime', 'clock')
     source = source.replace('/opt/', './opt/').replace('/proc/net/', './proc_net/')
+    # Keep both the version query and the batch fallback inside the fixture.
+    source = source.replace('restore=iptables-restore', 'restore=mock_restore')
     fixture = r"""
 export REDIRECT_LOCK_DIR=lock
 UNBLOCK_DIR=.
@@ -764,7 +766,9 @@ ipset() {
         *) echo set >>operations ;;
     esac
 }
+mock_restore() { cat >/dev/null; return 1; }
 iptables() {
+    if [ "$1" = -V ]; then echo mock; return 0; fi
     case " $* " in
         *" -C "*) return 1 ;;
         *" -t mangle "*)

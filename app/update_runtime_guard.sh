@@ -71,6 +71,15 @@ bypass_runtime_network_ready() {
         bypass_guard_fail 'таблица NAT недоступна'
         return 1
     }
+    paused=0
+    if [ -d /opt/etc/bypass-proxy.paused ]; then
+        paused=1
+        case "$nat_rules" in *COMMIT*) ;; *) bypass_guard_fail 'не удалось проверить NAT'; return 1 ;; esac
+        if printf '%s\n' "$nat_rules" | grep -Eq '^-A PREROUTING .*--match-set unblock(sh|vmess|vless2?|troj|hy2)(udp|priority)? dst .*-j REDIRECT'; then
+            bypass_guard_fail 'при выключенном прокси остались перенаправления'
+            return 1
+        fi
+    fi
     while read -r route_file set_name; do
         [ -n "$route_file" ] || continue
         route_path="$unblock_dir/$route_file"
@@ -78,6 +87,7 @@ bypass_runtime_network_ready() {
         grep -Eq '^[[:space:]]*[^#[:space:]]' "$route_path" 2>/dev/null || continue
         ipset list "$set_name" >/dev/null 2>&1 || \
             bypass_guard_fail "не создан ipset $set_name" || return 1
+        [ "$paused" != 1 ] || continue
         printf '%s\n' "$nat_rules" | grep -F -- "--match-set $set_name dst" >/dev/null 2>&1 || \
             bypass_guard_fail "нет правила NAT для $set_name" || return 1
     done <<EOF

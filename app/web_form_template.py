@@ -260,7 +260,16 @@ def render_web_form(
     csrf_input_html = f'<input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">'
     from web_form_blocks import web_list_route_menu_html
     list_route_menu = web_list_route_menu_html(csrf_input_html)
-    quick_start_forms = []
+    paused = bool((router_health or {}).get('proxy_paused'))
+    proxy_label = 'Включить прокси' if paused else 'Выключить прокси'
+    proxy_warning = 'Новые подключения всех домашних устройств, включая Telegram, пойдут напрямую. Если Mini App станет недоступен, включите прокси в веб-панели или через мобильную сеть.'
+    proxy_confirm = 'Снова использовать сохранённые маршруты для всех устройств?' if paused else proxy_warning
+    quick_start_forms = [f'''<form method="post" action="/proxy_pause" id="proxy-pause-form" data-async-action="proxy-pause"
+                                  data-confirm-title="{proxy_label}?" data-confirm-message="{proxy_confirm}" data-pause-warning="{proxy_warning}">
+                                {csrf_input_html}
+                                <input type="hidden" name="paused" value="{0 if paused else 1}">
+                                <button type="submit">{proxy_label}</button>
+                            </form>''']
     if start_button_label:
         quick_start_forms.append(f'''<form method="post" action="/start"{start_form_async_attr}>
                                     {csrf_input_html}

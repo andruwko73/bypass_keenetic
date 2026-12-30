@@ -14,10 +14,10 @@ def main(output=None):
     real = fixture.web_form_template.render_web_form
 
     def render(*args, **kw):
-        kw["start_button_label"] = "Повторить запуск бота"
+        kw["start_button_label"] = ""
         kw["mini_available"] = True
         kw["quick_start_note"] = (
-            "После установки ключей можно запустить или перезапустить Telegram-бота."
+            "Переключение прокси действует на все устройства домашней сети."
         )
         return real(*args, **kw)
 
@@ -43,7 +43,7 @@ def main(output=None):
             box = page.locator(".quick-start-card")
             box.wait_for()
             buttons = box.locator(".quick-start-actions button")
-            assert buttons.all_inner_texts() == ["Повторить запуск бота", "Mini App"]
+            assert buttons.all_inner_texts() == ["Выключить прокси", "Mini App"]
             assert page.locator('[action="/mini-access"]').count() == 1
             for width, height in [
                 (320, 690),
@@ -82,6 +82,23 @@ def main(output=None):
                 )
                 if output and width in (390, 1440):
                     box.screenshot(path=output / f"web-{width}.png")
+            changes = []
+
+            def switch(route):
+                body = route.request.post_data or ""
+                assert route.request.method == "POST" and "csrf_token=" in body
+                changes.append("paused=1" in body)
+                route.fulfill(json={"ok": True, "proxy_paused": changes[-1]})
+
+            page.route(base + "/proxy_pause", switch)
+            buttons.first.click()
+            page.locator("#confirm-cancel").click()
+            assert not changes
+            for label in ("Включить прокси", "Выключить прокси"):
+                buttons.first.click()
+                page.locator("#confirm-accept").click()
+                box.get_by_text(label, exact=True).wait_for()
+            assert changes == [True, False]
             page.route(
                 base + "/mini-access*",
                 lambda r: r.fulfill(status=200, body="OK", content_type="text/plain"),

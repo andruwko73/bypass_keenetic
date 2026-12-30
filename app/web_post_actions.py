@@ -166,6 +166,15 @@ def _set_proxy(ctx, data):
     )
 
 
+def _proxy_pause(ctx, data):
+    if data.get('paused') not in (['0'], ['1']):
+        return _result('Проверьте выбранный режим.', success=False)
+    ok, message = _ctx(ctx, 'set_client_proxy_paused')(
+        data['paused'] == ['1'], 'mini' if ctx.get('mini') else 'web',
+    )
+    return _result(message, success=ok, extra={'proxy_paused': _ctx(ctx, 'client_proxy_paused')()})
+
+
 def _start(ctx, data):
     result = _ctx(ctx, 'start_bot')()
     return _result(result, success=True)
@@ -878,6 +887,7 @@ def dispatch(ctx, path, data):
         '/set_proxy': _set_proxy,
         '/set_app_mode': _set_app_mode,
         '/start': _start,
+        '/proxy_pause': _proxy_pause,
         '/command': _command,
         '/save_unblock_list': _save_unblock_list,
         '/route_list_move': _route_list_move,

@@ -6,6 +6,19 @@ ip4t() {
 	fi
 }
 
+# Both manual transitions use the same lock as normal nat/mangle events.
+pause_dir=/opt/etc/bypass-proxy.paused
+proxy_action=
+case "${1:-}" in
+    --pause-proxy) proxy_action=pause ;;
+    --resume-proxy) proxy_action=resume ;;
+esac
+if [ -n "$proxy_action" ]; then
+    type=iptables table=nat BYPASS_REDIRECT_VERIFY_CACHE=0
+elif [ -d "$pause_dir" ] && [ "${type:-iptables}" = ip6tables ]; then
+    exit 0
+fi
+
 # Both IPv4 events rebuild the same chains. Serialize them together.
 redirect_table="${table:-unknown}"
 case "${type:-iptables}:$redirect_table" in
@@ -32,6 +45,7 @@ if mkdir "$REDIRECT_LOCK_DIR" 2>/dev/null; then
 else
 	lock_pid="$(cat "$REDIRECT_LOCK_DIR/pid" 2>/dev/null || true)"
 	if [ -n "$lock_pid" ] && [ -d "/proc/$lock_pid" ]; then
+        [ -z "$proxy_action" ] || exit 75
 		mkdir "$redirect_pending" 2>/dev/null || true
 		[ -d "$REDIRECT_LOCK_DIR" ] || exec /bin/sh "$0"
 		exit 0
@@ -44,6 +58,7 @@ else
 		sleep 1
 		lock_pid="$(cat "$REDIRECT_LOCK_DIR/pid" 2>/dev/null || true)"
 		if [ -n "$lock_pid" ] && [ -d "/proc/$lock_pid" ]; then
+        [ -z "$proxy_action" ] || exit 75
 			mkdir "$redirect_pending" 2>/dev/null || true
 			[ -d "$REDIRECT_LOCK_DIR" ] || exec /bin/sh "$0"
 			exit 0
@@ -55,7 +70,7 @@ else
 		printf '%s\n' "$$" > "$REDIRECT_LOCK_DIR/pid" 2>/dev/null || true
 		date +%s > "$REDIRECT_LOCK_DIR/started_at" 2>/dev/null || true
 	fi
-	[ "$redirect_lock_acquired" = "1" ] || exit 0
+	[ "$redirect_lock_acquired" = "1" ] || { [ -z "$proxy_action" ] || exit 75; exit 0; }
 fi
 finish_redirect() {
     [ "$redirect_lock_acquired" = 1 ] || return 0
@@ -82,6 +97,11 @@ finish_redirect() {
     fi
 }
 trap finish_redirect EXIT
+if [ -z "$proxy_action" ] && [ -d "$pause_dir" ]; then
+    if [ "${type:-iptables}" = ip6tables ]; then exit 0; fi
+    proxy_action=paused
+    BYPASS_REDIRECT_VERIFY_CACHE=0
+fi
 trap 'exit 1' INT TERM
 
 UDP_POLICY_CONFIG="${UDP_POLICY_CONFIG:-/opt/etc/bot/udp_policy.conf}"
@@ -147,6 +167,35 @@ TELEGRAM_CALL_TPROXY_PORT_HYSTERIA2="${TELEGRAM_CALL_TPROXY_PORT_HYSTERIA2:-1184
 
 install_ipv6_fallback_rules() {
 	command -v ip6tables >/dev/null 2>&1 || return 0
+    # A complete prefix must match, including order, multiplicity and any
+    # stale owned rule below it. An unreadable table always uses the old path.
+    if [ "$BYPASS_IPV6_FALLBACK_ENABLED" != 0 ] && (
+        set -o pipefail 2>/dev/null || exit 1
+        present=$(ipset list -n) || exit 1
+        ip6tables-save -t filter | awk -v names="$present" '
+            BEGIN {
+                count=split(names,a); for(i=1;i<=count;i++) have[a[i]]=1
+                n=split("unblockhy26 unblocktroj6 unblockvless2v6 unblockvless6 unblockvmess6 unblocksh6",s)
+                for(i=1;i<=n;i++) if(s[i] in have) {
+                    expected[++j]=s[i] " udp"; expected[++j]=s[i] " tcp"
+                }
+            }
+            /^#/ {next}
+            /^\*filter$/ {if(open++) exit 1}
+            /^:FORWARD / {f=1}
+            /^COMMIT$/ {end=1;next}
+            !open || end {exit 1}
+            /^-A FORWARD / {
+                if (++k>j) {
+                    if (/ --match-set unblock(sh6|vmess6|vless6|vless2v6|troj6|hy26) dst .* --dport 443 -j (REJECT|DROP)/) exit 1
+                    next
+                }
+                if (($8 " " $4)!=expected[k]) exit 1
+                prefix="-A FORWARD -p " $4 " -m set --match-set " $8 " dst -m " $4 " --dport 443 -j "
+                if ($0!=prefix "REJECT" && $0!=prefix "REJECT --reject-with icmp6-port-unreachable" && $0!=prefix "DROP") exit 1
+            }
+            END {if(!open || !f || !end || !j || k<j) exit 1}'
+    ) 2>/dev/null; then return 0; fi
 
 	for set_name in unblocksh6 unblockvmess6 unblockvless6 unblockvless2v6 unblocktroj6 unblockhy26; do
 		ipset list "$set_name" >/dev/null 2>&1 || continue
@@ -182,11 +231,49 @@ if [ "$type" = "ip6tables" ]; then
 fi
 [ "$table" != "mangle" ] && [ "$table" != "nat" ] && exit 0
 
+# Buffer only generated appends to the two private chains. Never interpret
+# iptables-save output as a command. Keep jumps and their order unchanged.
+batch_rules=""
+flush_call_batch() {
+    [ -n "$batch_rules" ] || return 0
+    local restore
+    restore=iptables-restore
+    # Some distributions select different defaults for insert and restore.
+    case "$(iptables -V 2>/dev/null)" in
+        *legacy*) if command -v iptables-legacy-restore >/dev/null; then restore=iptables-legacy-restore; fi ;;
+        *nf_tables*) if command -v iptables-nft-restore >/dev/null; then restore=iptables-nft-restore; fi ;;
+    esac
+    if ! printf '*mangle\n%sCOMMIT\n' "$batch_rules" | "$restore" -n 2>/dev/null; then
+        # Also handles missing/incompatible restore. Clear only our two
+        # chains before replay, in case a nonstandard restore wrote a prefix.
+        for owned_chain in "$TELEGRAM_CALL_LEARN_CHAIN" "$TELEGRAM_CALL_TPROXY_CHAIN"; do
+            iptables -w -t mangle -F "$owned_chain" || return 1
+        done
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            # Tokens were restricted before queuing; no glob or quoting syntax.
+            iptables -t mangle $line || return 1
+        done <<EOF
+$batch_rules
+EOF
+    fi
+    batch_rules=""
+}
+
 # Record only the writes of this invocation, never replay kernel text.
 # A reset is eligible only if removing these exact, ordered additions from
 # the new snapshot reproduces every byte of the original mangle table.
 mangle_write() {
-    iptables -t mangle "$@" || { redirect_failed=1; return 1; }
+    if [ "${batch_appends:-0}" = 1 ] && [ "$1" = -A ]; then
+        case "$2" in "$TELEGRAM_CALL_LEARN_CHAIN"|"$TELEGRAM_CALL_TPROXY_CHAIN") ;; *) redirect_failed=1; return 1 ;; esac
+        for arg in "$@"; do
+            case "$arg" in ""|*[!a-zA-Z0-9_.,:/!+-]*) redirect_failed=1; return 1 ;; esac
+        done
+        batch_rules="$batch_rules$*
+"
+    else
+        iptables -t mangle "$@" || { redirect_failed=1; return 1; }
+    fi
     [ "$check_reset" = 1 ] || return 0
     case "$*" in *'
 '*) check_reset=0; return 0 ;; esac
@@ -483,7 +570,16 @@ redirect_note() {
             fi ;;
         repair) repaired=$((repaired+1)) ;;
         skip) unchanged=$((unchanged+1)) ;;
-        retry) retries=$((retries+1)) ;;
+        retry)
+            retries=$((retries+1))
+            case "$mangle_only:$nat_target:$redirect_failed" in
+                *:1) reason=write ;;
+                1:*) reason=calls ;;
+                0::*) reason=expired ;;
+                *) reason=nat ;;
+            esac
+            (umask 077; printf '%s %s\n' "$redirect_now" "$reason" > "$REDIRECT_LOCK_DIR/retry") &&
+                mv -f "$REDIRECT_LOCK_DIR/retry" "$REDIRECT_LOCK_DIR.retry" || rm -f "$REDIRECT_LOCK_DIR/retry" ;;
     esac
     (umask 077; printf '%s %s %s %s %s %s %s %s %s %s %s\n' "$full" "$repaired" "$unchanged" "$retries" "$redirect_now" \
         "${cold:-0}" "${expired:-0}" "${policy:-0}" "${order:-0}" "${incomplete:-0}" "${unreadable:-0}" > "$REDIRECT_LOCK_DIR/counts") &&
@@ -578,6 +674,7 @@ local_ip=$(ip -4 addr show br0 | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -
 
 if [ -z "$local_ip" ]; then
     echo "[100-redirect.sh] br0 has no IPv4 address, skip DNS redirect" >&2
+    [ -z "$proxy_action" ] || exit 1
     exit 0
 fi
 
@@ -1351,6 +1448,7 @@ refresh_telegram_call_learning_rules() {
 			ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || { redirect_failed=1; return 1; }
 		done
 	fi
+	batch_appends=1
 	telegram_call_tproxy_ready=0
 	if ensure_telegram_call_tproxy_support; then
 		telegram_call_tproxy_ready=1
@@ -1435,6 +1533,8 @@ refresh_telegram_call_learning_rules() {
 			[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"
 		fi
 	done
+	batch_appends=0
+	flush_call_batch || { redirect_failed=1; return 1; }
 	refresh_telegram_call_prerouting_jumps
 }
 
@@ -1449,7 +1549,7 @@ protocol_redirect_plan() (
         -v second="$vless2_key_path" -v hy="$hysteria2_key_path" '
         function rule(proto,name,port,enabled, key) {
             managed[name]=1
-            if (!enabled) return
+            if (!enabled || partial=="pause") return
             key=proto " " name " " port
             wanted[++n]=key
             rank[key]=n
@@ -1548,7 +1648,7 @@ reconcile_protocol_redirects() {
     done <<EOF
 $plan
 EOF
-    remaining=$(protocol_redirect_plan "$route_owner") && [ -z "$remaining" ]
+    remaining=$(protocol_redirect_plan "$route_owner" "$proxy_action") && [ -z "$remaining" ]
 }
 
 refresh_protocol_redirects() {
@@ -1569,10 +1669,8 @@ refresh_protocol_redirects() {
             done
         done
     done
-    refresh_transparent_udp_quic_reject 10812 "$BYPASS_UDP_QUIC_BLOCK_VLESS"
-    if [ -n "$vless2_key_path" ]; then
-        refresh_transparent_udp_quic_reject 10814 "$BYPASS_UDP_QUIC_BLOCK_VLESS2"
-    fi
+    # refresh_udp_quic_reject_port removes stale INPUT rejects for both
+    # VLESS ports. Do not insert them just to delete them a moment later.
     if [ -n "$hysteria2_key_path" ]; then
         refresh_transparent_udp_quic_reject 10841 "$BYPASS_UDP_QUIC_BLOCK_HYSTERIA2"
     fi
@@ -1763,9 +1861,9 @@ $repair_sets
         redirect_note repair
         exit 0
     fi
+    redirect_note retry
     mangle_only=0
     unset repair_sets
-    redirect_note retry
 fi
 
 youtube_route="$(youtube_route_protocol)"
@@ -1786,9 +1884,6 @@ if [ "${redirect_before##*:}" = reset ] &&
    [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ]; then
     check_reset=1
 fi
-refresh_legacy_and_dns
-refresh_protocol_redirects || redirect_failed=1
-
 mobile_push_redirect_candidates() (
 	# Only use a complete NAT snapshot as a negative filter. Never execute
 	# arguments from iptables-save. The caller still checks every live match.
@@ -1843,10 +1938,11 @@ refresh_mobile_push_priority() {
 	# Keep Telegram MTProto 5222 on the Telegram route. Android FCM 5228-5230
 	# and iOS APNs 5223 use persistent push connections; let them leave directly
 	# so an overlapping Google/Apple ipset or a proxy tunnel cannot stall push.
-	ensure_mobile_push_conntrack_timeout
+	[ "$proxy_action" = pause ] || ensure_mobile_push_conntrack_timeout
 	telegram_route="$(telegram_route_protocol)"
 	target_port="$(telegram_call_target_port "$telegram_route")"
 	[ -n "$target_port" ] || target_port=10812
+	[ "$proxy_action" != pause ] || target_port=""
 	push_indexed=0
 	if push_index="$(mobile_push_redirect_candidates "$target_port")"; then
 		case "$push_index" in *" ready") return 0 ;; esac
@@ -1867,6 +1963,7 @@ refresh_mobile_push_priority() {
 			done
 		done
 	done
+	[ "$proxy_action" != pause ] || return 0
 	for direct_port in $(mobile_push_direct_ports); do
 		while iptables -t nat -C PREROUTING -w -p tcp -m tcp --dport "$direct_port" -j RETURN 2>/dev/null; do
 			delete_redirect_rule -t nat -D PREROUTING -w -p tcp -m tcp --dport "$direct_port" -j RETURN || break
@@ -1886,6 +1983,95 @@ remove_vless_tcp_forward_guard() {
 	done
 }
 
+# Only detach our redirects. Keep dnsmasq, the bot, keys, ipsets and other
+# clients' firewall rules intact. Never flush conntrack or a built-in chain.
+pause_proxy_routes() {
+    reconcile_protocol_redirects "" pause || return 1
+    refresh_mobile_push_priority
+    quic_index_ok=0
+    if quic_index=$(quic_redirect_ports); then quic_index_ok=1; fi
+    for base in $(mobile_push_route_sets); do
+        remove_udp_quic_block_rule "${base}udp"
+    done
+    table_name=mangle chain_name="$TELEGRAM_CALL_LEARN_CHAIN" remove_telegram_call_prerouting_jumps
+    table_name=mangle chain_name="$TELEGRAM_CALL_TPROXY_CHAIN" remove_telegram_call_prerouting_jumps
+    table_name=nat chain_name="$TELEGRAM_CALL_ROUTE_CHAIN" remove_telegram_call_prerouting_jumps
+    remove_chrome_remote_desktop_tproxy_rules
+    BYPASS_IPV6_FALLBACK_ENABLED=0
+    install_ipv6_fallback_rules
+    [ "$redirect_failed" = 0 ] || return 1
+    # Do not commit a partial pause after a busy table or failed write.
+    nat_check=$(iptables-save -t nat) && mangle_check=$(iptables-save -t mangle) || return 1
+    case "$nat_check" in *COMMIT*) ;; *) return 1 ;; esac
+    case "$mangle_check" in *COMMIT*) ;; *) return 1 ;; esac
+    printf '%s\n' "$nat_check" "$mangle_check" | awk \
+        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v route="$TELEGRAM_CALL_ROUTE_CHAIN" \
+        -v calls="$TELEGRAM_CALL_TPROXY_CHAIN" -v stun="$CHROME_REMOTE_DESKTOP_STUN_IP" \
+        -v port="$CHROME_REMOTE_DESKTOP_STUN_PORT" '
+        $1=="-A" && $2=="PREROUTING" {
+            for (i=3;i<NF;i++) if ($i=="-j") {
+                target=$(i+1)
+                if (target==learn || target==route || target==calls) exit 1
+                if (target=="REDIRECT" && / --match-set unblock(sh|vmess|vless2?|troj|hy2)(udp|priority)? dst /) exit 1
+                if (target=="TPROXY" && index($0,"-d " stun "/32 ") && index($0,"--dport " port " ")) exit 1
+            }
+        }' || return 1
+    if command -v ip6tables >/dev/null 2>&1; then
+        six=$(ip6tables-save -t filter) || return 1
+        if printf '%s\n' "$six" | grep -Eq '^-A FORWARD .*--match-set unblock(sh6|vmess6|vless6|vless2v6|troj6|hy26) dst .*--dport 443 -j (DROP|REJECT)'; then return 1; fi
+    fi
+    [ -d "$pause_dir" ] || mkdir -m 700 "$pause_dir"
+}
+
+if [ "$proxy_action" = paused ]; then
+    # A WAN change may flush DNS while traffic remains direct.
+    refresh_legacy_and_dns
+    exit "$redirect_failed"
+fi
+if [ "$proxy_action" = pause ]; then
+    pause_proxy_routes || exit 1
+    exit 0
+fi
+
+# At expiry recheck the generators, rather than renewing an old stamp.
+# Only a fully detached mangle table is eligible. Recreate its chains from
+# policy and verify the entire postimage, including NAT, IPv6 and set headers.
+recheck_detached_calls() {
+    [ "$check_reset" = 1 ] && [ -n "$age" ] && [ "$age" -ge 900 ] &&
+        [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+        [ "${last_digest##*:}" = ready ] &&
+        [ "${last_digest%%:*}" = "${redirect_before%%:*}" ] &&
+        [ ! -d "$redirect_pending" ] || return 1
+    local planned owner port push expected restored
+    planned=$(protocol_redirect_plan "$youtube_route" partial) && [ -z "$planned" ] || return 1
+    owner=$(telegram_route_protocol)
+    port=$(telegram_call_target_port "$owner") || return 1
+    push=$(mobile_push_redirect_candidates "$port") || return 1
+    case "$push" in *" ready") ;; *) return 1 ;; esac
+    refresh_telegram_call_signal_set || return 1
+    ensure_mobile_push_conntrack_timeout
+    expected="${redirect_before%:*:*}:${last_digest#*:*:}"
+    mangle_only=1
+    repair_sets=$(ipset list -n 2>/dev/null) || repair_sets=""
+    repair_sets="
+$repair_sets
+"
+    if refresh_telegram_call_learning_rules && refresh_chrome_remote_desktop_tproxy &&
+       [ "$redirect_failed" = 0 ] && restored=$(redirect_signature) &&
+       [ "$restored" = "$expected" ] && [ ! -d "$redirect_pending" ]; then
+        redirect_commit "$restored"
+        return 0
+    fi
+    mangle_only=0
+    requested=""
+    unset repair_sets
+    redirect_note retry
+    return 1
+}
+
+refresh_legacy_and_dns
+if [ "$check_reset" = 1 ] && recheck_detached_calls; then exit 0; fi
+refresh_protocol_redirects || redirect_failed=1
 remove_vless_tcp_forward_guard
 
 install_ipv6_fallback_rules
@@ -1932,5 +2118,13 @@ if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
        [ "${redirect_after##*:}" = ready ]; then
         redirect_commit "$redirect_after"
     fi
+fi
+if [ "$proxy_action" = resume ] && [ "$redirect_failed" = 0 ]; then
+    remaining=$(protocol_redirect_plan "$youtube_route") && [ -z "$remaining" ] || exit 1
+    if [ "${telegram_call_tproxy_ready:-0}" = 1 ] && [ -n "$active_protocols" ]; then
+        live_mangle=$(iptables-save -t mangle) || exit 1
+        case "$live_mangle" in *"-j $TELEGRAM_CALL_TPROXY_CHAIN"*) ;; *) exit 1 ;; esac
+    fi
+    [ ! -d "$pause_dir" ] || rmdir "$pause_dir" || exit 1
 fi
 exit "$redirect_failed"

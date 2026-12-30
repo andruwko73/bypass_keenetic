@@ -3025,10 +3025,24 @@
             renderTopbarStatus(snapshot);
         }
 
+        function showProxySwitch(paused) {
+            const form = document.getElementById('proxy-pause-form');
+            if (!form || typeof paused !== 'boolean') return;
+            const label = paused ? 'Включить прокси' : 'Выключить прокси';
+            const control = form.querySelector('button');
+            if (control.dataset.originalHtml) control.dataset.originalHtml = label;
+            else control.textContent = label;
+            form.elements.paused.value = paused ? '0' : '1';
+            form.dataset.confirmTitle = label + '?';
+            form.dataset.confirmMessage = paused
+                ? 'Снова использовать сохранённые маршруты для всех устройств?' : form.dataset.pauseWarning;
+        }
+
         function updateRouterHealth(health) {
             if (!health) {
                 return;
             }
+            showProxySwitch(health.proxy_paused);
             const memory = document.getElementById('router-memory-text');
             if (memory) {
                 memory.textContent = health.memory_text || 'недоступно';
@@ -4042,6 +4056,10 @@
                                 autoHide: ok,
                                 delayMs: action === 'command' ? 5000 : 9000
                             });
+                            if (action === 'proxy-pause') {
+                                showProxySwitch(payload.proxy_paused);
+                                refreshRouterHealth(true);
+                            }
                             if (ok && (action === 'service-route' || action === 'custom-check-delete' || action === 'custom-check-add')) {
                                 const routeMenu = form.closest('.service-route-menu');
                                 if (routeMenu) {

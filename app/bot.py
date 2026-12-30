@@ -4204,9 +4204,8 @@ APP_BRANCH_DESCRIPTION = 'единая версия'
 APP_MODE_LABEL = 'Режим бота'
 APP_MODE_NOUN = 'режим бота'
 APP_START_IDLE_LABEL = 'Запустить бота'
-APP_START_REPEAT_LABEL = 'Повторить запуск бота'
 APP_START_RESULT = 'Команда запуска принята. Если Telegram API доступен, бот начнет отвечать через несколько секунд'
-APP_QUICK_START_NOTE = 'После установки ключей можно сразу запустить или перезапустить Telegram-бота'
+APP_QUICK_START_NOTE = 'Переключение прокси действует на все устройства домашней сети.'
 APP_PROXY_USER_LABEL = 'Бот'
 APP_RUNTIME_MODE_FILE = app_runtime_mode.APP_RUNTIME_MODE_FILE
 APP_RUNTIME_MODES = app_runtime_mode.APP_RUNTIME_MODES
@@ -9856,6 +9855,10 @@ def _router_health_snapshot(compact=False, sample_cpu=True, force_refresh=False,
         )
     else:
         payload = router_health.web_snapshot(_get_pool_probe_progress, compact=compact)
+    payload['proxy_paused'] = _client_proxy_paused()
+    if payload['proxy_paused']:
+        payload['core_proxy_note'] = 'Прокси выключен. Новые подключения домашних устройств идут напрямую.'
+        payload['telegram_call_note'] = 'Для звонков прокси также выключен.'
     payload['memory_timeline_enabled'] = bool(MEMORY_TIMELINE_ENABLED and MEMORY_TIMELINE_PATH)
     payload['memory_timeline_path'] = MEMORY_TIMELINE_PATH if MEMORY_TIMELINE_ENABLED else ''
     payload['memory_timeline_bytes'] = _safe_file_size(MEMORY_TIMELINE_PATH) if MEMORY_TIMELINE_ENABLED else 0
@@ -14831,6 +14834,7 @@ def _start_background_maintenance_thread():
     global background_maintenance_thread
     if background_maintenance_thread and background_maintenance_thread.is_alive():
         return
+    last_cpu_report = {}
     tasks = _background_maintenance_tasks()
     if not tasks:
         return
@@ -14850,11 +14854,18 @@ def _start_background_maintenance_thread():
                 scheduled_at = float(due_at.get(name) or now)
                 if now >= scheduled_at:
                     started_at = time.monotonic()
+                    cpu_start = time.thread_time()
                     try:
                         callback()
                     except Exception as exc:
                         _write_runtime_log(f'{name} scheduler error: {exc}')
                     duration_seconds = time.monotonic() - started_at
+                    cpu_used = time.thread_time() - cpu_start
+                    if cpu_used >= 0.25:
+                        # Only fixed task names and timings. Throttle repeated reports.
+                        if started_at - last_cpu_report.get(name, -900) >= 900:
+                            last_cpu_report[name] = started_at
+                            _write_runtime_log(f'{name} CPU {cpu_used:.2f}s, elapsed {duration_seconds:.2f}s')
                     if duration_seconds >= BACKGROUND_TASK_SLOW_LOG_SECONDS:
                         _write_runtime_log(f'{name} scheduler duration: {duration_seconds:.2f}s')
                     scheduled_at = time.monotonic() + max(1.0, float(interval or 1.0))
@@ -15709,7 +15720,7 @@ def _refresh_status_caches_async(current_keys, active_only=False):
                 force=True,
             )
 
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=worker, name='status-refresh', daemon=True).start()
 
 
 def _probe_all_pool_keys_async(stale_only=True, max_keys=KEY_PROBE_MAX_PER_RUN, scope='manual_all'):
@@ -16013,6 +16024,47 @@ def bot_message(message):
         )
 
 
+def _client_proxy_paused():
+    return os.path.isdir('/opt/etc/bypass-proxy.paused')
+
+
+def _set_client_proxy_paused(paused, source):
+    # Both panels hold mutation_gate. Always set an explicit target so that
+    # a delayed confirmation or a duplicate request cannot invert the state.
+    previous = _client_proxy_paused()
+    if previous == paused:
+        return False, 'Режим уже изменился. Обновите страницу.'
+    if _update_maintenance_active() or _get_web_command_state().get('running'):
+        return False, 'Дождитесь завершения сервисной команды.'
+
+    def apply(target):
+        try:
+            proc = subprocess.run(
+                ['/bin/sh', '/opt/etc/ndm/netfilter.d/100-redirect.sh',
+                 '--pause-proxy' if target else '--resume-proxy'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=40, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if proc.returncode == 75:
+            return None
+        return proc.returncode == 0 and _client_proxy_paused() == target
+
+    ok = apply(paused)
+    if ok is None:
+        return False, 'Сетевые правила обновляются. Повторите через несколько секунд.'
+    if not ok:
+        if _client_proxy_paused() == previous and not apply(previous):
+            return False, 'Не удалось восстановить прежние правила. Проверьте подключение в веб-панели.'
+        return False, 'Не удалось подтвердить переключение. Проверьте состояние прокси.'
+    _record_event(action='proxy_pause' if paused else 'proxy_resume', source=source,
+                  message='Прокси домашних устройств выключен' if paused else 'Прокси домашних устройств включён')
+    if paused:
+        return True, 'Прокси выключен. Новые подключения всех устройств идут напрямую.'
+    return True, 'Прокси включён. Действуют сохранённые маршруты.'
+
+
 def _start_web_bot_action():
     global bot_ready
     if not _app_mode_telegram_enabled():
@@ -16067,6 +16119,8 @@ def _web_action_context():
         invalidate_web_status_cache=_invalidate_web_status_cache,
         invalidate_key_status_cache=_invalidate_key_status_cache,
         start_bot=_start_web_bot_action,
+        set_client_proxy_paused=_set_client_proxy_paused,
+        client_proxy_paused=_client_proxy_paused,
         start_web_command=_start_web_command,
         get_web_command_state=_get_web_command_state,
         save_unblock_list=_save_unblock_list,
@@ -16539,9 +16593,7 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
         initial_command_running = form_basics['initial_command_running']
 
         telegram_enabled = _app_mode_telegram_enabled(app_runtime_mode)
-        start_button_label = '' if not telegram_enabled else (
-            APP_START_REPEAT_LABEL if bot_ready else APP_START_IDLE_LABEL
-        )
+        start_button_label = APP_START_IDLE_LABEL if telegram_enabled and not bot_ready else ''
         mode_toggle_label = f'{APP_MODE_LABEL}:'
         quick_start_note = (
             'В режиме Web only Telegram-бот отключен; управление доступно через веб-интерфейс.'

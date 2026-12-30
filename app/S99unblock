@@ -1131,8 +1131,66 @@ run_service_runtime_dedupe() {
     verified_dump="$RUNTIME_DEDUPE_LOCK_DIR/verified.save"
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" <<'PY'
 import sys
-from service_routes import verified_runtime_cleanup
 
+# Only the five routing modules are cached, on tmpfs, never in /opt.
+# Keep -B for other modules and use hash validation even after a rollback
+# with identical file sizes and timestamps. A cold/failed cache is optional.
+def prepare_route_cache():
+    import os
+    import stat
+    import importlib.util as util
+    base = '/opt/etc/bot'
+    cache = '/tmp/bypass-route-' + sys.implementation.cache_tag
+    try:
+        os.mkdir(cache, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(cache)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return
+    for name in ('protocol_catalog', 'service_catalog', 'unblock_lists',
+                 'route_intersections', 'service_routes'):
+        source = base + '/' + name + '.py'
+        alias = cache + '/' + name + '.py'
+        if not os.path.lexists(alias):
+            os.symlink(source, alias)
+        if os.readlink(alias) != source:
+            return
+        compiled = util.cache_from_source(alias)
+        try:
+            with open(compiled, 'rb') as stream:
+                header = stream.read(16)
+            with open(source, 'rb') as stream:
+                if header == util.MAGIC_NUMBER + bytes((3, 0, 0, 0)) + util.source_hash(stream.read()):
+                    continue
+        except FileNotFoundError:
+            pass
+        space = os.statvfs(cache)
+        if space.f_bavail * space.f_frsize < 4194304:
+            return
+        import py_compile
+        py_compile.compile(alias, dfile=source, doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    sys.path.insert(0, cache)
+
+if sys.implementation.name == 'cpython' and sys.version_info >= (3, 8):
+    try:
+        prepare_route_cache()
+    except Exception:
+        pass
+
+try:
+    import service_routes
+    import route_intersections
+except (EOFError, ValueError, ImportError):
+    # A torn bytecode body can still have a valid header.
+    if not sys.path[0].startswith('/tmp/bypass-route-'):
+        raise
+    sys.path.pop(0)
+    import service_routes
+    import route_intersections
+
+from service_routes import verified_runtime_cleanup
 result, verified = verified_runtime_cleanup(sys.argv[2].split())
 deleted = int(result.get('deleted_members') or 0)
 failed = int(result.get('failed_members') or 0)
@@ -1263,8 +1321,16 @@ run_runtime_dedupe() {
     if [ "$priority_ready" = 1 ] && ! unblock_ipset_running &&
        [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ]; then
         stage_mark priority_begin
-        apply_vless_priority_domain_ips_if_due
-        stage_mark priority_end "$?"
+        priority_rc=0
+        apply_vless_priority_domain_ips_if_due || priority_rc=$?
+        stage_mark priority_end "$priority_rc"
+        if [ "$priority_rc" = 0 ] && [ -n "$dns_owner" ]; then
+            # Separate the two bursts, without sleeping inside a writer lock.
+            cleanup_priority_dns
+            cleanup_runtime_dedupe_lock
+            sleep 2
+            yield_to_redirect && acquire_runtime_dedupe_lock || return 0
+        fi
     fi
     [ -z "$dns_owner" ] || cleanup_priority_dns
     # Scan after applying priorities so this tick sees hosts re-added by DNS.

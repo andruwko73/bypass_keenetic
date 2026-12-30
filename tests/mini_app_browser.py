@@ -108,6 +108,15 @@ def main(output=None):
 
     fixture._clear_pool = fixture._delete_pool_key = fake
     fixture._resume_cancelled_pool_probe = lambda source: (True, "")
+    proxy_changes = []
+
+    def switch_proxy(paused, source):
+        assert source == "mini"
+        proxy_changes.append(paused)
+        return True, "ok"
+
+    fixture._client_proxy_paused = lambda: bool(proxy_changes and proxy_changes[-1])
+    ctx.update(set_client_proxy_paused=switch_proxy, client_proxy_paused=fixture._client_proxy_paused)
     fixture._pause_call_learning = fake
     ctx.update(
         start_web_command=lambda command: (True, ""),
@@ -440,6 +449,14 @@ def main(output=None):
             fixture._has_pool_probe_resume_payload = lambda: False
             fixture._get_pool_probe_progress = lambda: {}
             hit("nav:home")
+            contains("Выключить прокси")
+            verify_layout()
+            review("toggleProxy", True)
+            contains("Включить прокси")
+            verify_layout()
+            review("toggleProxy")
+            contains("Выключить прокси")
+            assert proxy_changes == [True, False]
             contains("В сети")
             hit("nav:keys")
             hit("tab:1")
