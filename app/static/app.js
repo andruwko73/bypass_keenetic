@@ -3025,10 +3025,14 @@
             renderTopbarStatus(snapshot);
         }
 
-        function showProxySwitch(paused) {
+        function showProxySwitch(health) {
+            const paused = health.proxy_paused;
             const form = document.getElementById('proxy-pause-form');
             if (!form || typeof paused !== 'boolean') return;
-            const label = paused ? 'Включить прокси' : 'Выключить прокси';
+            const mode = health.proxy_mode || (paused ? 'off' : 'normal');
+            form.dataset.mode = mode;
+            if (health.proxy_revision) form.elements.proxy_revision.value = health.proxy_revision;
+            const label = mode === 'telegram_only' ? 'Только Telegram' : paused ? 'Включить прокси' : 'Выключить прокси';
             const control = form.querySelector('button');
             if (control.dataset.originalHtml) control.dataset.originalHtml = label;
             else control.textContent = label;
@@ -3042,7 +3046,7 @@
             if (!health) {
                 return;
             }
-            showProxySwitch(health.proxy_paused);
+            showProxySwitch(health);
             const memory = document.getElementById('router-memory-text');
             if (memory) {
                 memory.textContent = health.memory_text || 'недоступно';
@@ -3612,7 +3616,7 @@
             }
         }
 
-        function confirmAction(title, message) {
+        function confirmAction(title, message, mode) {
             if (!title && !message) {
                 return Promise.resolve(true);
             }
@@ -3622,7 +3626,26 @@
             const cancelButton = document.getElementById('confirm-cancel');
             const acceptButton = document.getElementById('confirm-accept');
             if (!modal || !cancelButton || !acceptButton) {
+                if (mode) return Promise.resolve(false);
                 return Promise.resolve(window.confirm(message || title || 'Подтвердить действие?'));
+            }
+            const alt = document.getElementById('confirm-alt');
+            const initial = acceptButton.textContent;
+            const danger = acceptButton.classList.contains('danger');
+            const controls = [cancelButton, acceptButton];
+            if (mode) {
+                if (!alt || !['normal','off','telegram_only'].includes(mode)) return Promise.resolve(false);
+                title = mode === 'normal' ? 'Выключить прокси?' : mode === 'off' ? 'Прокси выключен' : 'Только Telegram';
+                message = 'Для всех устройств дома. Открытые соединения могут сохранить прежний маршрут. Сайты на общем IP с Telegram могут идти через тот же прокси. ' +
+                    (mode === 'off' ? 'Можно вернуть все маршруты или оставить только Telegram.' :
+                     'При полном отключении Telegram может стать недоступен. Вернуть прокси можно через местную панель или мобильную сеть.');
+                alt.hidden = false;
+                alt.textContent = mode === 'telegram_only' ? 'Выключить полностью' : 'Оставить только Telegram';
+                alt.classList.toggle('danger', mode === 'telegram_only');
+                acceptButton.classList.toggle('danger', mode === 'normal');
+                acceptButton.textContent = mode === 'normal' ? 'Выключить полностью' : 'Включить прокси';
+                alt.parentElement.classList.add('proxy-options');
+                controls.push(alt);
             }
             titleNode.textContent = title || 'Подтверждение';
             messageNode.textContent = message || 'Подтвердите действие';
@@ -3634,12 +3657,20 @@
                     if (event.key === 'Escape') { event.preventDefault(); cleanup(false); }
                     if (event.key === 'Tab') {
                         event.preventDefault();
-                        (document.activeElement === cancelButton ? acceptButton : cancelButton).focus();
+                        const next = controls.indexOf(document.activeElement) + (event.shiftKey ? -1 : 1);
+                        controls[(next + controls.length) % controls.length].focus();
                     }
                 }
                 document.addEventListener('keydown', keyboard);
                 function cleanup(result) {
                     modal.classList.add('hidden');
+                    if (mode) {
+                        alt.removeEventListener('click', onAlt);
+                        alt.hidden = true;
+                        alt.parentElement.classList.remove('proxy-options');
+                        acceptButton.textContent = initial;
+                        acceptButton.classList.toggle('danger', danger);
+                    }
                     cancelButton.removeEventListener('click', onCancel);
                     acceptButton.removeEventListener('click', onAccept);
                     modal.removeEventListener('click', onBackdrop);
@@ -3648,7 +3679,9 @@
                     resolve(result);
                 }
                 function onCancel() { cleanup(false); }
-                function onAccept() { cleanup(true); }
+                function onAlt() { cleanup(mode === 'telegram_only' ? '1' : '2'); }
+                function onAccept() { cleanup(mode ? (mode === 'normal' ? '1' : '0') : true); }
+                if (mode) alt.addEventListener('click', onAlt);
                 function onBackdrop(event) {
                     if (event.target === modal) {
                         cleanup(false);
@@ -3974,7 +4007,9 @@
                     const confirmTitle = (button && button.dataset.confirmTitle) || form.dataset.confirmTitle || '';
                     const confirmMessage = (button && button.dataset.confirmMessage) || form.dataset.confirmMessage || '';
                     const actionUrl = (button && button.getAttribute('formaction')) || form.getAttribute('action');
-                    confirmAction(confirmTitle, confirmMessage).then(function(confirmed) {
+                    const proxyMode = action === 'proxy-pause' ? form.dataset.mode : '';
+                    confirmAction(confirmTitle, confirmMessage, proxyMode).then(function(confirmed) {
+                        if (proxyMode && confirmed) formData.set('paused', confirmed);
                         if (!confirmed) {
                             return;
                         }
@@ -4057,7 +4092,7 @@
                                 delayMs: action === 'command' ? 5000 : 9000
                             });
                             if (action === 'proxy-pause') {
-                                showProxySwitch(payload.proxy_paused);
+                                showProxySwitch(payload);
                                 refreshRouterHealth(true);
                             }
                             if (ok && (action === 'service-route' || action === 'custom-check-delete' || action === 'custom-check-add')) {

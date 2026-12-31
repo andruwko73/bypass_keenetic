@@ -115,7 +115,12 @@ def main(output=None):
         proxy_changes.append(paused)
         return True, "ok"
 
-    fixture._client_proxy_paused = lambda: bool(proxy_changes and proxy_changes[-1])
+    def state():
+        mode = proxy_changes[-1] if proxy_changes else "normal"
+        return dict(proxy_paused=mode!="normal", proxy_mode=mode, proxy_revision=str(len(proxy_changes)))
+    fixture._client_proxy_state = state
+    ctx["client_proxy_state"] = state
+    fixture._client_proxy_paused = lambda: state()["proxy_paused"]
     ctx.update(set_client_proxy_paused=switch_proxy, client_proxy_paused=fixture._client_proxy_paused)
     fixture._pause_call_learning = fake
     ctx.update(
@@ -370,14 +375,14 @@ def main(output=None):
                     )
                 page.set_viewport_size(dict(width=390, height=844))
 
-            def review(button, risk=False):
+            def review(button, risk=False, alternative=False):
                 hit(button)
                 page.locator("#modal [data-a=yes]").wait_for()
                 if risk:
                     assert "risk" in page.locator("#modal [data-a=yes]").get_attribute(
                         "class"
                     )
-                hit("yes")
+                hit("proxyAlt" if alternative else "yes")
                 page.locator("#modal [data-a=execute]").wait_for()
                 if risk:
                     assert "risk" in page.locator(
@@ -456,7 +461,12 @@ def main(output=None):
             verify_layout()
             review("toggleProxy")
             contains("Выключить прокси")
-            assert proxy_changes == [True, False]
+            review("toggleProxy", alternative=True)
+            contains("Только Telegram")
+            verify_layout()
+            review("toggleProxy")
+            contains("Выключить прокси")
+            assert proxy_changes == ["off","normal","telegram_only","normal"]
             contains("В сети")
             hit("nav:keys")
             hit("tab:1")

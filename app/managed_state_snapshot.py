@@ -17,6 +17,7 @@ LINK_CONTENT_DIR_NAME = 'link-content'
 # Persistent state owned or modified by bypass_keenetic. Transient command,
 # progress, worker and log files are deliberately excluded from rollback.
 MANAGED_PATHS = (
+    '/opt/etc/bypass-proxy.paused',
     '/opt/etc/bk_mini',
     '/opt/etc/bk_mini.json',
     '/etc/resolv.conf',

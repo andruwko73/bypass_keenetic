@@ -1315,6 +1315,13 @@ handle_rollback_exit() {
   exit "\$rollback_exit_code"
 }
 
+# A previous version cannot interpret a selective routing marker.
+# Returning to a regular or fully paused mode must be explicit.
+if [ -f /opt/etc/bypass-proxy.paused/telegram ] &&
+   ! grep -q -- '--telegram-only)' "\$BACKUP_DIR/100-redirect.sh" 2>/dev/null; then
+  write_rollback_update_status false 100 Ошибка "Перед откатом включите обычный режим прокси или выключите его полностью"
+  exit 1
+fi
 rollback_status_active=1
 write_rollback_update_status true 10 Подготовка "Проверяем и восстанавливаем резервную копию"
 trap 'handle_rollback_exit "\$?"' EXIT
@@ -2428,6 +2435,8 @@ if [ "$1" = "-remove" ]; then
     remove_path /opt/bin/unblock_update.sh
     remove_path /opt/bin/unblock_ipset.sh
     remove_path /opt/etc/unblock.dnsmasq
+    rm -f /opt/etc/bypass-proxy.paused/telegram /opt/etc/bypass-proxy.paused/.next /opt/etc/bypass-proxy.paused.next/telegram
+    rmdir /opt/etc/bypass-proxy.paused.next 2>/dev/null || true
     rmdir /opt/etc/bypass-proxy.paused 2>/dev/null || true
     remove_path /opt/etc/dnsmasq.conf
     remove_path /opt/tmp/tor

@@ -1,5 +1,9 @@
 #!/bin/sh
 [ "$1" != "start" ] && exit 0
+# DNS answers for the optional Telegram-only client mode. Keep DNS warm
+# across switches without copying an entire mixed service set.
+ipset create bk_tgd4 hash:net timeout 600 maxelem 2048 -exist
+ipset create bk_tgd6 hash:net family inet6 timeout 600 maxelem 2048 -exist
 ipset create unblocksh hash:net -exist
 ipset create unblockshudp hash:net -exist
 ipset create unblockvmess hash:net -exist

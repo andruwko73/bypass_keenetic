@@ -74,6 +74,19 @@ bypass_runtime_network_ready() {
     paused=0
     if [ -d /opt/etc/bypass-proxy.paused ]; then
         paused=1
+        if [ -f /opt/etc/bypass-proxy.paused/telegram ]; then
+            case "$nat_rules" in
+                *"-A PREROUTING -j BK_TG_TCP"*) ;;
+                *) bypass_guard_fail 'Не найдено правило Telegram'; return 1 ;;
+            esac
+            for tg_name in bk_tgn4 bk_tgd4; do
+                ipset list "$tg_name" >/dev/null 2>&1 &&
+                    printf '%s\n' "$nat_rules" | grep -q -- "--match-set $tg_name dst -j REDIRECT" ||
+                    { bypass_guard_fail 'Не найден набор Telegram'; return 1; }
+            done
+        else
+            case "$nat_rules" in *"-j BK_TG_TCP"*) bypass_guard_fail 'Остался маршрут Telegram'; return 1 ;; esac
+        fi
         case "$nat_rules" in *COMMIT*) ;; *) bypass_guard_fail 'не удалось проверить NAT'; return 1 ;; esac
         if printf '%s\n' "$nat_rules" | grep -Eq '^-A PREROUTING .*--match-set unblock(sh|vmess|vless2?|troj|hy2)(udp|priority)? dst .*-j REDIRECT'; then
             bypass_guard_fail 'при выключенном прокси остались перенаправления'
@@ -100,16 +113,37 @@ bypass_apply_runtime_network_rules() {
     ipset_script="${BYPASS_IPSET_BOOT_SCRIPT:-/opt/etc/ndm/fs.d/100-ipset.sh}"
     redirect_script="${BYPASS_REDIRECT_SCRIPT:-/opt/etc/ndm/netfilter.d/100-redirect.sh}"
     network_rules_attempt=0
+    # A good NAT snapshot cannot vouch for a failed mangle/IPv6 operation.
+    # Unavailable optional families are a successful no-op in the hook.
+    pending_ipset=1 pending_nat=1 pending_mangle=1 pending_six=1
     while [ "$network_rules_attempt" -lt 4 ]; do
         network_rules_attempt=$((network_rules_attempt + 1))
-        [ ! -x "$ipset_script" ] || "$ipset_script" start >/dev/null 2>&1 || true
-        if [ -x "$redirect_script" ]; then
-            table=nat "$redirect_script" >/dev/null 2>&1 || true
-            table=mangle "$redirect_script" >/dev/null 2>&1 || true
-            type=ip6tables table=filter "$redirect_script" >/dev/null 2>&1 || true
+        if [ "$pending_ipset" = 1 ]; then
+            if [ ! -x "$ipset_script" ] || "$ipset_script" start >/dev/null 2>&1; then
+                pending_ipset=0
+            fi
         fi
-        bypass_runtime_network_ready && return 0
-        sleep 2
+        if [ "$pending_ipset" = 0 ] && [ -x "$redirect_script" ]; then
+            if [ "$pending_nat" = 1 ] && type=iptables table=nat "$redirect_script" >/dev/null 2>&1; then
+                pending_nat=0
+            fi
+            if [ "$pending_mangle" = 1 ] && type=iptables table=mangle "$redirect_script" >/dev/null 2>&1; then
+                pending_mangle=0
+            fi
+            if [ "$pending_six" = 1 ] && type=ip6tables table=filter "$redirect_script" >/dev/null 2>&1; then
+                pending_six=0
+            fi
+        elif [ ! -x "$redirect_script" ]; then
+            pending_nat=0 pending_mangle=0 pending_six=0
+        fi
+        if [ "$pending_ipset$pending_nat$pending_mangle$pending_six" != 0000 ]; then
+            BYPASS_RUNTIME_GUARD_REASON="Не применены сетевые правила (ipset/nat/mangle/IPv6 $pending_ipset$pending_nat$pending_mangle$pending_six)"
+        elif bypass_runtime_network_ready; then
+            return 0
+        else
+            pending_ipset=1 pending_nat=1 pending_mangle=1
+        fi
+        [ "$network_rules_attempt" -ge 4 ] || sleep 2
     done
     return 1
 }

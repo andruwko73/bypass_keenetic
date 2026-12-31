@@ -10,11 +10,14 @@ ip4t() {
 pause_dir=/opt/etc/bypass-proxy.paused
 proxy_action=
 case "${1:-}" in
+    --telegram-only) proxy_action=telegram ;;
     --pause-proxy) proxy_action=pause ;;
     --resume-proxy) proxy_action=resume ;;
 esac
 if [ -n "$proxy_action" ]; then
     type=iptables table=nat BYPASS_REDIRECT_VERIFY_CACHE=0
+elif [ -f "$pause_dir/telegram" ]; then
+    type=iptables table=nat
 elif [ -d "$pause_dir" ] && [ "${type:-iptables}" = ip6tables ]; then
     exit 0
 fi
@@ -87,7 +90,7 @@ finish_redirect() {
         (umask 077; printf '%s %s\n' "$redirect_now" "$reason" > "$REDIRECT_LOCK_DIR/miss") &&
             mv -f "$REDIRECT_LOCK_DIR/miss" "$REDIRECT_LOCK_DIR.unverified" || rm -f "$REDIRECT_LOCK_DIR/miss"
     fi
-    rm -f "$REDIRECT_LOCK_DIR/pid" "$REDIRECT_LOCK_DIR/started_at"
+    rm -f "$REDIRECT_LOCK_DIR/pid" "$REDIRECT_LOCK_DIR/started_at" "$REDIRECT_LOCK_DIR/selection" "$REDIRECT_LOCK_DIR/addresses"
     rmdir "$REDIRECT_LOCK_DIR" 2>/dev/null || return 0
     if [ "${BK_REDIRECT_RECHECK:-0}" != 1 ]; then
         rmdir "$redirect_pending" 2>/dev/null || return 0
@@ -113,6 +116,7 @@ trap finish_redirect EXIT
 if [ -z "$proxy_action" ] && [ -d "$pause_dir" ]; then
     if [ "${type:-iptables}" = ip6tables ]; then exit 0; fi
     proxy_action=paused
+    if [ -f "$pause_dir/telegram" ]; then proxy_action=selective; fi
     BYPASS_REDIRECT_VERIFY_CACHE=0
 fi
 trap 'exit 1' INT TERM
@@ -481,9 +485,8 @@ ipv6:$required6"}
     members=$(printf '%s\n' "$sets" | awk '$1=="live" || $1=="foreign"' | sha256sum) || exit 1
     # Split the seal so the cause of a miss can be counted locally. These
     # digests never contain credentials, addresses or executable commands.
-    seal() {
-        sha256sum | awk 'length($1)==64 {print $1; ok=1} END {if (!ok) exit 1}'
-    }
+    # Avoid one extra awk process per SHA. Verify all seven digests below
+    # (including membership and mangle) before using any cached state.
     inputs=$(
     {
         set -- "$0"
@@ -499,19 +502,32 @@ ipv6:$required6"}
         done
         # Only policy variables. Never hash the whole environment or key contents.
         env | LC_ALL=C sort | sed -n '/^BYPASS_/p;/^TELEGRAM_CALL_/p;/^CALL_SIGNAL_/p;/^CALL_CLIENT_/p;/^UDP_QUIC_/p;/^CHROME_REMOTE_DESKTOP_/p' || exit 1
-    } 2>/dev/null | seal) || exit 1
+    } 2>/dev/null | sha256sum) || exit 1
     network=$({
         ip -4 addr show br0 || exit 1
         ip rule show || exit 1
         ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
         cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
-    } 2>/dev/null | seal) || exit 1
+    } 2>/dev/null | sha256sum) || exit 1
     ipv4=$(
         printf '%s\n' "$tables" | awk '
             /^\*mangle$/ { hidden=1 }
+            # A trailing ACCEPT in an ACCEPT-policy FORWARD chain cannot
+            # change forwarding. Keep the exact order of every other rule.
+            # Never discard a rule ahead of another verdict, jump or log.
+            /^\*filter$/ { filter=1; accept=0 }
+            filter && $1==":FORWARD" { accept=($2=="ACCEPT") }
+            filter && accept && $1=="-A" && $2=="FORWARD" {
+                if ($0 ~ /^-A FORWARD -p (tcp|udp) -m (tcp|udp) --dport [0-9]+ -j ACCEPT$/ &&
+                    $4==$6 && $8>0 && $8<=65535) {
+                    tail=tail $0 "\n"
+                    next
+                }
+                if (tail!="") { printf "%s",tail; tail="" }
+            }
             !hidden { print }
-            /^COMMIT$/ { hidden=0 }
-        ' | seal) || exit 1
+            /^COMMIT$/ { hidden=0; filter=0; tail="" }
+        ' | sha256sum) || exit 1
     ipv6=$({
         if [ -n "$TELEGRAM_CALL_LEARN_CHAIN" ] && command -v ip6tables >/dev/null 2>&1; then
             ip6tables-save -t filter | awk -v sets="$required6" -v enabled="$BYPASS_IPV6_FALLBACK_ENABLED" '
@@ -541,13 +557,18 @@ ipv6:$required6"}
         elif [ -n "$required6" ] && [ "$BYPASS_IPV6_FALLBACK_ENABLED" != 0 ]; then
             exit 1
         fi
-    } 2>/dev/null | seal) || exit 1
+    } 2>/dev/null | sha256sum) || exit 1
     # Kernel-owned sets can change when DHCP renews. Preserve every header,
     # ordered set, custom call target and managed entry. Changes in the
     # membership of unrelated hash sets cannot alter our rule generator.
     policy_sets=$(printf '%s\n' "$sets" | awk '$1!="live" && $1!="foreign"' |
-        LC_ALL=C sort | seal) || exit 1
-    common="r3.$inputs.$network.$policy_sets.$ipv4.$ipv6"
+        LC_ALL=C sort | sha256sum) || exit 1
+    for field in "$inputs" "$network" "$policy_sets" "$ipv4" "$ipv6" "$members" "$digest"; do
+        hash=${field%% *}
+        [ "${#hash}" = 64 ] || exit 1
+        case "$hash" in *[!0-9a-f]*) exit 1 ;; esac
+    done
+    common="r3.${inputs%% *}.${network%% *}.${policy_sets%% *}.${ipv4%% *}.${ipv6%% *}"
     printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
 )
 
@@ -2051,8 +2072,166 @@ pause_proxy_routes() {
         six=$(ip6tables-save -t filter) || return 1
         if printf '%s\n' "$six" | grep -Eq '^-A FORWARD .*--match-set unblock(sh6|vmess6|vless6|vless2v6|troj6|hy26) dst .*--dport 443 -j (DROP|REJECT)'; then return 1; fi
     fi
-    [ -d "$pause_dir" ] || mkdir -m 700 "$pause_dir"
+    [ "${1:-}" = stage ] || [ -d "$pause_dir" ] || mkdir -m 700 "$pause_dir"
 }
+
+# Dedicated chains use only generated destinations. Never use a mixed
+# protocol set, the shared call learning set or a global QUIC rule here.
+tg_chain() {
+    case "$1" in
+        nat) tg_bin=iptables tg_root=PREROUTING tg_name=BK_TG_TCP ;;
+        mangle) tg_bin=iptables tg_root=PREROUTING tg_name=BK_TG_UDP ;;
+        filter) tg_bin=ip6tables tg_root=FORWARD tg_name=BK_TG_V6 ;;
+    esac
+}
+
+tg_clear() {
+    for tbl in nat mangle filter; do
+        tg_chain "$tbl"
+        command -v "$tg_bin" >/dev/null 2>&1 || continue
+        dump=$("$tg_bin-save" -t "$tbl") || return 1
+        case "$dump" in *":$tg_name "*) ;; *) continue ;; esac
+        while "$tg_bin" -w -t "$tbl" -C "$tg_root" -j "$tg_name" 2>/dev/null; do
+            "$tg_bin" -w -t "$tbl" -D "$tg_root" -j "$tg_name" || return 1
+        done
+        "$tg_bin" -w -t "$tbl" -F "$tg_name" &&
+            "$tg_bin" -w -t "$tbl" -X "$tg_name" || return 1
+    done
+}
+
+tg_inputs() (
+    set -o pipefail || exit 1
+    {
+        sha256sum "$0" "$UNBLOCK_DIR"/shadowsocks.txt "$UNBLOCK_DIR"/vmess.txt \
+            "$UNBLOCK_DIR"/vless.txt "$UNBLOCK_DIR"/vless-2.txt "$UNBLOCK_DIR"/trojan.txt \
+            "$UNBLOCK_DIR"/hysteria2.txt "${DNSMASQ_OUTPUT_FILE:-/opt/etc/unblock.dnsmasq}" \
+            "${BOT_DIR:-/opt/etc/bot}/dns_route_generator.py" \
+            "${BOT_DIR:-/opt/etc/bot}/service_catalog.py" || exit 1
+        if [ -f "$UDP_POLICY_CONFIG" ]; then sha256sum "$UDP_POLICY_CONFIG" || exit 1; fi
+        printf '%s\n' "$vless2_key_path" "$hysteria2_key_path"
+    } | sha256sum
+)
+
+tg_fingerprint() (
+    set -o pipefail || exit 1
+    {
+        for f in 4 6; do
+            ipset list -n "bk_tgd$f" || exit 1
+            ipset save "bk_tgn$f" | LC_ALL=C sort || exit 1
+        done
+        iptables-save | awk '
+            /^\*/ { part=$0 }
+            /^-A PREROUTING / && (part=="*nat" || part=="*mangle") {
+                if (!seen[part]++) print
+                if (/ -j BK_TG_/) print
+                if (/ -j BYPASS_TG_CALL_| --match-set unblock.* -j REDIRECT/) exit 1
+            }
+            /^-A BK_TG_/ { print }
+            /^COMMIT$/ { done[part]=1 }
+            END { if (!done["*nat"] || !done["*mangle"]) exit 1 }
+        ' || exit 1
+        ip rule show || exit 1
+        ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
+        if command -v ip6tables >/dev/null 2>&1; then
+            ip6tables-save -t filter | awk '/^-A FORWARD / && !seen++ || /BK_TG_V6/ { print }' || exit 1
+        fi
+    } | sha256sum
+)
+
+tg_prepare() {
+    dir=$REDIRECT_LOCK_DIR
+    export UNBLOCK_DIR
+    python3 -B "${BOT_DIR:-/opt/etc/bot}/dns_route_generator.py" --telegram-plan >"$dir/selection" || return 1
+    read -r tg_owner <"$dir/selection" || return 1
+    tg_port=$(telegram_call_target_port "$tg_owner")
+    tg_udp=$(telegram_call_tproxy_port "$tg_owner")
+    [ -n "$tg_port" ] && [ -n "$tg_udp" ] || return 1
+    if [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ]; then
+        ensure_telegram_call_tproxy_support || return 1
+    fi
+    for f in 4 6; do
+        family=inet
+        [ "$f" = 4 ] || family=inet6
+        ipset create "bk_tgd$f" hash:net family "$family" timeout 600 maxelem 2048 -exist || return 1
+        for suffix in '' _next; do
+            ipset create "bk_tgn$f$suffix" hash:net family "$family" -exist || return 1
+        done
+        ipset flush "bk_tgn${f}_next" || return 1
+    done
+    sed '1d' "$dir/selection" >"$dir/addresses" && ipset restore <"$dir/addresses" || return 1
+    for f in 4 6; do
+        ipset swap "bk_tgn${f}_next" "bk_tgn$f" || return 1
+        ipset destroy "bk_tgn${f}_next" || return 1
+    done
+}
+
+tg_install() {
+    for tbl in nat mangle filter; do
+        tg_chain "$tbl"
+        if [ "$tbl" = filter ]; then
+            [ "$tg_ipv6" != 0 ] && command -v ip6tables >/dev/null 2>&1 || continue
+        fi
+        "$tg_bin" -w -t "$tbl" -N "$tg_name" || return 1
+        for set in bk_tgn bk_tgd; do
+            case "$tbl" in
+                nat)
+                    set -- -p tcp -m set --match-set "${set}4" dst -j REDIRECT --to-ports "$tg_port" ;;
+                mangle)
+                    if [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" != 1 ]; then
+                        iptables -w -t nat -A BK_TG_TCP -p udp -m set --match-set "${set}4" dst \
+                            -j REDIRECT --to-ports "$tg_port" || return 1
+                        continue
+                    fi
+                    set -- -p udp -m set --match-set "${set}4" dst -j TPROXY --on-port "$tg_udp" \
+                        --tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK" ;;
+                filter)
+                    set -- -m set --match-set "${set}6" dst -j REJECT ;;
+            esac
+            "$tg_bin" -w -t "$tbl" -A "$tg_name" "$@" &&
+                "$tg_bin" -w -t "$tbl" -C "$tg_name" "$@" || return 1
+        done
+        "$tg_bin" -w -t "$tbl" -I "$tg_root" 1 -j "$tg_name" &&
+            "$tg_bin" -w -t "$tbl" -C "$tg_root" -j "$tg_name" || return 1
+    done
+}
+
+tg_activate() {
+    tg_ipv6=$BYPASS_IPV6_FALLBACK_ENABLED
+    tg_before=$(tg_inputs) || return 1
+    tg_cache=$redirect_state.telegram
+    if [ "$proxy_action" = selective ] && [ -r "$tg_cache" ] &&
+       [ "$(cat "$tg_cache")" = "$tg_before $(tg_fingerprint || echo invalid)" ]; then
+        return 0
+    fi
+    tg_prepare || return 1
+    tg_clear || return 1
+    proxy_action=pause
+    pause_proxy_routes stage && tg_install || return 1
+    tg_after=$(tg_fingerprint) && [ "$tg_before" = "$(tg_inputs)" ] || return 1
+    (umask 077; printf '%s %s\n' "$tg_before" "$tg_after" >"$tg_cache") || return 1
+    # Publish the selected mode atomically. Until this rename a reboot
+    # must restore the previously confirmed mode, never an accidental pause.
+    if [ ! -d "$pause_dir" ]; then
+        staged="$pause_dir.next"
+        [ ! -L "$staged" ] || return 1
+        [ -d "$staged" ] || mkdir -m 700 "$staged" || return 1
+        (umask 077; printf '%s\n' "$tg_owner" >"$staged/telegram") &&
+            mv "$staged" "$pause_dir" || return 1
+    elif [ "$(cat "$pause_dir/telegram" 2>/dev/null)" != "$tg_owner" ]; then
+        (umask 077; printf '%s\n' "$tg_owner" >"$pause_dir/.next") &&
+            mv -f "$pause_dir/.next" "$pause_dir/telegram" || return 1
+    fi
+}
+
+if [ "$proxy_action" = telegram ] || [ "$proxy_action" = selective ]; then
+    refresh_legacy_and_dns
+    tg_activate
+    exit $?
+fi
+if [ "$proxy_action" = pause ] || [ "$proxy_action" = resume ]; then
+    tg_clear || exit 1
+    rm -f "$redirect_state.telegram"
+fi
 
 if [ "$proxy_action" = paused ]; then
     # A WAN change may flush DNS while traffic remains direct.
@@ -2061,6 +2240,7 @@ if [ "$proxy_action" = paused ]; then
 fi
 if [ "$proxy_action" = pause ]; then
     pause_proxy_routes || exit 1
+    rm -f "$pause_dir/.next" "$pause_dir/telegram" || exit 1
     exit 0
 fi
 
@@ -2160,6 +2340,7 @@ if [ "$proxy_action" = resume ] && [ "$redirect_failed" = 0 ]; then
         live_mangle=$(iptables-save -t mangle) || exit 1
         case "$live_mangle" in *"-j $TELEGRAM_CALL_TPROXY_CHAIN"*) ;; *) exit 1 ;; esac
     fi
+    rm -f "$pause_dir/.next" "$pause_dir/telegram" || exit 1
     [ ! -d "$pause_dir" ] || rmdir "$pause_dir" || exit 1
 fi
 exit "$redirect_failed"

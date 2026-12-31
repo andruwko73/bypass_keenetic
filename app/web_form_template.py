@@ -4,7 +4,7 @@ import os
 import threading
 
 
-ASSET_CACHE_REVISION = 'service-order-2'
+ASSET_CACHE_REVISION = 'proxy-modes-3'
 _asset_cache_lock = threading.Lock()
 _static_asset_cache = {}
 
@@ -261,12 +261,15 @@ def render_web_form(
     from web_form_blocks import web_list_route_menu_html
     list_route_menu = web_list_route_menu_html(csrf_input_html)
     paused = bool((router_health or {}).get('proxy_paused'))
-    proxy_label = 'Включить прокси' if paused else 'Выключить прокси'
+    selective = (router_health or {}).get('proxy_mode') == 'telegram_only'
+    revision = html.escape(str((router_health or {}).get('proxy_revision') or ''), quote=True)
+    proxy_label = 'Только Telegram' if selective else 'Включить прокси' if paused else 'Выключить прокси'
     proxy_warning = 'Новые подключения всех домашних устройств, включая Telegram, пойдут напрямую. Если Mini App станет недоступен, включите прокси в веб-панели или через мобильную сеть.'
     proxy_confirm = 'Снова использовать сохранённые маршруты для всех устройств?' if paused else proxy_warning
-    quick_start_forms = [f'''<form method="post" action="/proxy_pause" id="proxy-pause-form" data-async-action="proxy-pause"
+    quick_start_forms = [f'''<form method="post" action="/proxy_pause" id="proxy-pause-form" data-async-action="proxy-pause" data-mode="{'telegram_only' if selective else 'off' if paused else 'normal'}"
                                   data-confirm-title="{proxy_label}?" data-confirm-message="{proxy_confirm}" data-pause-warning="{proxy_warning}">
                                 {csrf_input_html}
+                                <input type="hidden" name="proxy_revision" value="{revision}">
                                 <input type="hidden" name="paused" value="{0 if paused else 1}">
                                 <button type="submit">{proxy_label}</button>
                             </form>''']
@@ -649,6 +652,7 @@ def render_web_form(
                 <p id="confirm-message">Подтвердите действие</p>
                 <div class="confirm-actions">
                     <button type="button" id="confirm-cancel" class="secondary-button">Отмена</button>
+                    <button type="button" id="confirm-alt" hidden></button>
                     <button type="button" id="confirm-accept" class="danger">Подтвердить</button>
                 </div>
             </div>

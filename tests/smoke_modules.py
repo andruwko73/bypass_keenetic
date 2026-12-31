@@ -5316,6 +5316,13 @@ def test_codex_version_matches_commit_count():
     assert f'# ВЕРСИЯ СКРИПТА v{expected}' in example
 
 
+def _bash_drive(path):
+    # Git Bash and WSL expose the same Windows volume under different roots.
+    executable = (shutil.which('bash') or '').lower().replace('\\', '/')
+    prefix = '' if '/git/' in executable else '/mnt'
+    return f'{prefix}/{path[0].lower()}{path[2:]}'
+
+
 def test_dnsmasq_upstream_selection_uses_only_available_local_proxies(tmp_path):
     bootstrap = (ROOT / 'script.sh').read_text(encoding='utf-8')
     start = bootstrap.index('dns_local_udp_listener_available()')
@@ -5325,7 +5332,7 @@ def test_dnsmasq_upstream_selection_uses_only_available_local_proxies(tmp_path):
     def shell_path(path):
         value = str(Path(path).resolve()).replace('\\', '/')
         if re.match(r'^[A-Za-z]:/', value):
-            return f'/mnt/{value[0].lower()}{value[2:]}'
+            return _bash_drive(value)
         return value
 
     template = (APP_ROOT / 'dnsmasq.conf').read_text(encoding='utf-8')
@@ -5408,7 +5415,7 @@ def test_dnsmasq_fallback_upstream_selection_skips_failed_udp_resolvers(tmp_path
     target.write_bytes((APP_ROOT / 'dnsmasq.conf').read_text(encoding='utf-8').replace('\r', '').encode('utf-8'))
     shell_target = str(target.resolve()).replace('\\', '/')
     if re.match(r'^[A-Za-z]:/', shell_target):
-        shell_target = f'/mnt/{shell_target[0].lower()}{shell_target[2:]}'
+        shell_target = _bash_drive(shell_target)
     command = f'''{functions}
 dnsovertlsport=40500
 dnsoverhttpsport=40508
@@ -5499,7 +5506,7 @@ def test_unblock_dnsmasq_routes_youtube_to_single_owner(tmp_path):
     def shell_path(path):
         value = str(Path(path).resolve()).replace('\\', '/')
         if re.match(r'^[A-Za-z]:/', value):
-            return f'/mnt/{value[0].lower()}{value[2:]}'
+            return _bash_drive(value)
         return value
 
     def shell_quote(value):
@@ -5955,7 +5962,7 @@ def test_transactional_update_runtime_guard_covers_start_and_network_recovery(tm
     redirect_script.write_text(
         '#!/bin/sh\n'
         'printf "redirect table=%s type=%s\\n" "${table:-}" "${type:-}" >> "$TEST_CALL_LOG"\n'
-        '[ "${table:-}" = "nat" ] && : > "$TEST_NAT_STATE"\n',
+        'if [ "${table:-}" = "nat" ]; then : > "$TEST_NAT_STATE"; fi\n',
         encoding='utf-8',
     )
     for path in (fake_bin / 'iptables-save', fake_bin / 'ipset', fake_bin / 'python3', ipset_boot, redirect_script):
@@ -6000,6 +6007,12 @@ fi
 '''
     subprocess.run([bash, '-c', validation_harness], env=env, check=True)
 
+    # Scope this check to lock recovery. A host ip6tables must never
+    # see the earlier stub that treats all sets as present.
+    for name in ('ip6tables', 'ip6tables-save', 'ipset'):
+        tool = fake_bin / name
+        tool.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        tool.chmod(0o755)
     stale_lock = tmp_path / 'stale-redirect.lock'
     stale_lock.mkdir()
     (stale_lock / 'pid').write_text('999999\n', encoding='utf-8')

@@ -87,8 +87,10 @@ def main(output=None):
             def switch(route):
                 body = route.request.post_data or ""
                 assert route.request.method == "POST" and "csrf_token=" in body
-                changes.append("paused=1" in body)
-                route.fulfill(json={"ok": True, "proxy_paused": changes[-1]})
+                target = "off" if "paused=1" in body else "telegram_only" if "paused=2" in body else "normal"
+                changes.append(target)
+                route.fulfill(json={"ok": True, "proxy_mode": target, "proxy_paused": target != "normal",
+                                    "proxy_revision": str(len(changes))})
 
             page.route(base + "/proxy_pause", switch)
             buttons.first.click()
@@ -98,7 +100,17 @@ def main(output=None):
                 buttons.first.click()
                 page.locator("#confirm-accept").click()
                 box.get_by_text(label, exact=True).wait_for()
-            assert changes == [True, False]
+            for width in (360, 390, 768, 1366):
+                page.set_viewport_size({"width": width,"height": 844})
+                buttons.first.click()
+                page.keyboard.press("Escape")
+                buttons.first.click()
+                page.locator("#confirm-alt").click()
+                box.get_by_text("Только Telegram", exact=True).wait_for()
+                buttons.first.click()
+                page.locator("#confirm-accept").click()
+                box.get_by_text("Выключить прокси", exact=True).wait_for()
+            assert changes == ["off", "normal"] + ["telegram_only","normal"] * 4
             page.route(
                 base + "/mini-access*",
                 lambda r: r.fulfill(status=200, body="OK", content_type="text/plain"),

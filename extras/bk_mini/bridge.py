@@ -391,7 +391,7 @@ class Bridge:
             proxy = select(b.proxy_mode, PROTOS, "none")
             data = dict(
                 version=b.APP_VERSION_LABEL,
-                proxy_paused=getattr(b, "_client_proxy_paused", lambda: False)(),
+                **getattr(b, "_client_proxy_state", lambda: dict(proxy_paused=False, proxy_mode="normal", proxy_revision=""))(),
                 recovery=getattr(b, "_route_recovery_status", lambda: "")(),
                 mode=mode,
                 proxy=proxy,
@@ -407,7 +407,7 @@ class Bridge:
                 current = b._load_current_keys()
                 data.update(
                     active={p: bool(current.get(p)) for p in PROTOS},
-                    revision=opaque(mode, proxy, current, b.bot_ready, data["proxy_paused"]),
+                    revision=opaque(mode, proxy, current, b.bot_ready, data["proxy_revision"]),
                 )
                 data["routes"] = self.routes(False)["items"]
             return data
@@ -973,7 +973,9 @@ class Bridge:
                 require(value in ("advanced", "simple", "web_only"))
             if key == "content":
                 require(list_safe(value))
-            if key in ("add_check", "direct_allowed", "paused", "send_router_hwid"):
+            if key == "paused" and op == "proxy_pause":
+                require(value in ("0", "1", "2"))
+            elif key in ("add_check", "direct_allowed", "paused", "send_router_hwid"):
                 require(value in ("0", "1"))
             if key == "url":
                 require(
@@ -1042,12 +1044,15 @@ class Bridge:
             "changed",
         )
         if op == "proxy_pause":
-            require(snap["proxy_paused"] != (args["paused"] == "1"), 409, "changed")
+            target = {"0": "normal", "1": "off", "2": "telegram_only"}[args["paused"]]
+            require(snap["proxy_revision"] and snap["proxy_mode"] != target, 409, "changed")
         if op == "route_intersections_resolve":
             require((snap.get("files") or 0) > 0, 409, "changed")
         require(not snap.get("readonly"), 409, "unavailable")
         form = {k: (v if isinstance(v, list) else [v]) for k, v in args.items()}
         form.pop("page", None)
+        if op == "proxy_pause":
+            form["proxy_revision"] = [snap["proxy_revision"]]
         if op == "save_unblock_list":
             file = args["list_name"]
             original = self.b._web_unblock_list_payload(file)["content"]

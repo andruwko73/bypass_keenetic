@@ -891,6 +891,12 @@
         .confirm-card h2{margin:0 0 10px;font-size:22px;}
         .confirm-card p{margin:0 0 18px;color:var(--muted);}
         .confirm-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+        #confirm-alt[hidden]{display:none}
+        .confirm-actions.proxy-options{grid-template-columns:1fr}
+        .proxy-options button{min-height:44px;white-space:normal}
+        .proxy-options #confirm-accept{grid-row:1}
+        .proxy-options #confirm-alt{grid-row:2}
+        .proxy-options #confirm-cancel{grid-row:3}
         @media (min-width: 1024px){
             /* A short check result should size to its content.  Only the surrounding
                protocol area scrolls when the result is taller than the viewport. */

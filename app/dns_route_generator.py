@@ -68,12 +68,56 @@ def domain_in_set(domain, entries):
     return False
 
 
-def render(routes, *, owner, priority=PRIORITY, udp_policy='', call_policy=''):
+def telegram_policy(routes):
+    """Use exact service membership, never the complete protocol or a parent CIDR."""
+    from service_catalog import service_route_entries, normalize_route_entry
+    targets = {normalize_route_entry(e) for e in service_route_entries('telegram')}
+    selected = {}
+    for protocol, filename in ROUTE_FILES:
+        entries = {normalize_route_entry(normalize_domain(line.partition('#')[0].strip()))
+                   for line in routes[filename].splitlines()}
+        owned = entries & targets
+        if owned:
+            selected[protocol] = owned
+    domains, nets = set(), set()
+    for group in selected.values():
+        for entry in group:
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                if re.fullmatch(r'[a-z0-9.-]+', entry):
+                    domains.add(entry)
+            else:
+                if network.is_global:
+                    nets.add(network)
+    return next(iter(selected)) if len(selected) == 1 else '', domains, nets
+
+
+def telegram_plan(env):
+    """Only called on mode change or invalidated route inputs."""
+    root = Path(env.get('UNBLOCK_DIR', '/opt/etc/unblock'))
+    routes = {f: (root / f).read_text(encoding='utf8') for _, f in ROUTE_FILES}
+    proto, domains, nets = telegram_policy(routes)
+    if not proto or not nets or not domains:
+        raise ValueError('Missing or split Telegram route')
+    output = Path(env.get('DNSMASQ_OUTPUT_FILE', '/opt/etc/unblock.dnsmasq'))
+    tagged = {line.split('/')[1] for line in output.read_text().splitlines()
+              if line.startswith('ipset=/') and line.endswith(',bk_tgd4,bk_tgd6')}
+    if tagged != domains:
+        raise ValueError('DNS generation changed')
+    print(proto)
+    for net in sorted(nets, key=str):
+        print('add bk_tgn%d_next %s' % (net.version, net))
+
+
+def render(routes, *, owner, priority=PRIORITY, udp_policy='', call_policy='', selective=False):
     udp = policy_matcher(udp_policy)
     calls = policy_matcher(call_policy)
     priority_domains = [normalize_domain(d) for d in priority.split()]
     priority_set = set(priority_domains)
     result = {}
+
+    dedicated = telegram_policy(routes)[1] if selective else set()
 
     def append(domain, index):
         if not domain:
@@ -83,6 +127,8 @@ def render(routes, *, owner, priority=PRIORITY, udp_policy='', call_policy=''):
             targets.append(SETS[index] + 'udp')
         if calls(domain):
             targets.append('bypass_call_signal_' + CALLS[index])
+        if domain in dedicated:
+            targets.extend(('bk_tgd4', 'bk_tgd6'))
         result['ipset=/' + domain + '/' + ','.join(targets)] = None
 
     for index, (protocol, filename) in enumerate(ROUTE_FILES):
@@ -409,7 +455,7 @@ def generate(env=None, *, refresh=False):
             state = {}
         old = output.read_bytes() if output.exists() else None
         cached = state.get('input') == signature and old is not None and state.get('output') == digest(old)
-        rendered = old if cached else render(**inputs)
+        rendered = old if cached else render(**inputs, selective=output == Path('/opt/etc/unblock.dnsmasq'))
         if not cached and snapshot(env)[0] != signature:
             raise RuntimeError('Route inputs changed during generation')
         changed = old != rendered
@@ -480,12 +526,16 @@ def generate(env=None, *, refresh=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--refresh', action='store_true')
+    parser.add_argument('--telegram-plan', action='store_true')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args()
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     try:
+        if args.telegram_plan:
+            telegram_plan(os.environ)
+            return 0
         result = generate(refresh=args.refresh)
         print(json.dumps(result) if args.json else ('DNS-правила обновлены.' if result['changed'] else 'DNS-правила проверены; изменений нет.'))
     except (Exception, KeyboardInterrupt) as error:

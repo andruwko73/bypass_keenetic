@@ -30,6 +30,41 @@ jobs:
           python -m pytest -q -s tests/test_router_process_cost.py tests/test_python_launcher.py tests/test_runtime_resilience.py tests/test_cpu_events.py tests/test_route_worker_cache.py --junitxml="$RUNNER_TEMP/launcher.xml"
           python -c 'import sys, xml.etree.ElementTree as ET; sys.exit(bool(ET.parse(sys.argv[1]).findall(".//skipped")))' "$RUNNER_TEMP/launcher.xml"
 
+  secrets-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Secret scan
+        run: python tests/secret_scan.py
+
+  installation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Installation test dependencies
+        run: python -m pip install pytest pyTelegramBotAPI requests pysocks
+      - name: First installation contracts (separate from update and rollback)
+        run: |
+          python -m pytest tests/test_install_bootstrap.py tests/test_installer_handover.py -q
+          sudo apt-get update -qq
+          sudo apt-get install -y busybox-static
+          BYPASS_TEST_SHELL="/usr/bin/busybox ash" python -m pytest tests/test_install_bootstrap.py -q
+          python -m pip install --target "$RUNNER_TEMP/install-deps" pyTelegramBotAPI==4.29.1 requests==2.32.5 PySocks==1.7.1 aiohttp==3.12.15
+          for scenario in existing missing-asset fresh; do
+            sudo python3 tests/install_sandbox.py --repo "$GITHUB_WORKSPACE" --busybox /usr/bin/busybox --dependencies "$RUNNER_TEMP/install-deps" --scenario "$scenario"
+          done
+          sudo python3 tests/install_sandbox.py --repo "$GITHUB_WORKSPACE" --busybox /usr/bin/busybox --dependencies "$RUNNER_TEMP/install-deps" --shell bash
+
   smoke:
     runs-on: ubuntu-24.04
     steps:
@@ -64,7 +99,7 @@ jobs:
         run: python -m pytest tests/test_proxy_state_recovery.py tests/test_manual_key_policy.py -q
 
       - name: Python smoke
-        run: python -m pytest tests/smoke_modules.py tests/test_multiple_subscriptions.py tests/test_proxy_share_parameters.py tests/test_update_cleanup.py tests/test_router_storage_kind.py tests/test_ipset_batch_parser.py tests/test_dns_route_generator.py tests/test_telegram_emergency_guard.py tests/test_router_health_cache.py tests/test_metrics_retention.py tests/test_cross_route_domains.py tests/test_proxy_apply_plan.py tests/test_proxy_apply_coordinator.py tests/test_proxy_apply_attestation.py tests/test_proxy_apply_state.py tests/test_xray_live_adapter.py tests/test_proxy_live_runtime.py tests/test_proxy_control_integration.py -q
+        run: python -m pytest -rs tests/test_ipv6_recovery.py tests/smoke_modules.py tests/test_multiple_subscriptions.py tests/test_proxy_share_parameters.py tests/test_update_cleanup.py tests/test_router_storage_kind.py tests/test_ipset_batch_parser.py tests/test_dns_route_generator.py tests/test_telegram_emergency_guard.py tests/test_router_health_cache.py tests/test_metrics_retention.py tests/test_cross_route_domains.py tests/test_proxy_apply_plan.py tests/test_proxy_apply_coordinator.py tests/test_proxy_apply_attestation.py tests/test_proxy_apply_state.py tests/test_xray_live_adapter.py tests/test_proxy_live_runtime.py tests/test_proxy_control_integration.py -q
 
       - name: Runtime overlap equivalence and scheduler cache
         run: python -m pytest tests/test_runtime_overlap_performance.py -q
@@ -117,21 +152,6 @@ jobs:
           python -m playwright install --with-deps chromium
           MINI_BROWSER="" python tests/mini_app_browser.py
           MINI_BROWSER="" python tests/mini_web_browser.py
-
-      - name: Secret scan
-        run: python tests/secret_scan.py
-
-      - name: First installation contracts (separate from update and rollback)
-        run: |
-          python -m pytest tests/test_install_bootstrap.py tests/test_installer_handover.py -q
-          sudo apt-get update -qq
-          sudo apt-get install -y busybox-static
-          BYPASS_TEST_SHELL="/usr/bin/busybox ash" python -m pytest tests/test_install_bootstrap.py -q
-          python -m pip install --target "$RUNNER_TEMP/install-deps" pyTelegramBotAPI==4.29.1 requests==2.32.5 PySocks==1.7.1 aiohttp==3.12.15
-          for scenario in existing missing-asset fresh; do
-            sudo python3 tests/install_sandbox.py --repo "$GITHUB_WORKSPACE" --busybox /usr/bin/busybox --dependencies "$RUNNER_TEMP/install-deps" --scenario "$scenario"
-          done
-          sudo python3 tests/install_sandbox.py --repo "$GITHUB_WORKSPACE" --busybox /usr/bin/busybox --dependencies "$RUNNER_TEMP/install-deps" --shell bash
 
       - name: Shell syntax
         run: |

@@ -2017,8 +2017,10 @@ def _failover_service_log(message, service, proto=''):
 
 def _current_failover_service_contracts():
     from failover_services import load_contracts
-    contracts = load_contracts(_load_custom_checks(), telegram_proto=_telegram_route_protocol(),
-                               youtube_proto=_youtube_route_protocol())
+    from os.path import isfile
+    selective = isfile('/opt/etc/bypass-proxy.paused/telegram')
+    contracts = load_contracts([] if selective else _load_custom_checks(), telegram_proto=_telegram_route_protocol(),
+                               youtube_proto='' if selective else _youtube_route_protocol())
     if _app_mode_telegram_enabled() and proxy_mode in contracts and not contracts[proxy_mode]['telegram']:
         contracts[proxy_mode]['telegram'] = True
         for contract in contracts.values():
@@ -2177,6 +2179,9 @@ def _attempt_chatgpt_route_failover():
 
 
 def _run_chatgpt_failover_cycle():
+    from os.path import isfile
+    if isfile('/opt/etc/bypass-proxy.paused/telegram'):
+        return False
     if not _app_mode_pool_enabled() or int(_mem_available_kb_light() or 0) < 65536:
         return False
     pending = any(item.get('failures', 0) >= 2 for item in _chatgpt_failover_states.values())
@@ -3845,6 +3850,9 @@ def _youtube_failover_pulse_allowed():
 
 
 def _run_youtube_failover_cycle():
+    from os.path import isfile
+    if isfile('/opt/etc/bypass-proxy.paused/telegram'):
+        return False
     if not YOUTUBE_ROUTE_FAILOVER_ENABLED or not _app_mode_pool_enabled():
         return False
     ran = False
@@ -9855,8 +9863,11 @@ def _router_health_snapshot(compact=False, sample_cpu=True, force_refresh=False,
         )
     else:
         payload = router_health.web_snapshot(_get_pool_probe_progress, compact=compact)
-    payload['proxy_paused'] = _client_proxy_paused()
-    if payload['proxy_paused']:
+    payload.update(_client_proxy_state())
+    if payload['proxy_mode'] == 'telegram_only':
+        payload['core_proxy_note'] = 'Только Telegram. Остальные подключения домашних устройств идут напрямую.'
+        payload['telegram_call_note'] = 'Прокси доступен для известных адресов Telegram.'
+    elif payload['proxy_paused']:
         payload['core_proxy_note'] = 'Прокси выключен. Новые подключения домашних устройств идут напрямую.'
         payload['telegram_call_note'] = 'Для звонков прокси также выключен.'
     payload['memory_timeline_enabled'] = bool(MEMORY_TIMELINE_ENABLED and MEMORY_TIMELINE_PATH)
@@ -10139,6 +10150,14 @@ def _service_route_protocol(service_key, fallback=''):
 
 
 def _telegram_route_protocol():
+    try:
+        with open('/opt/etc/bypass-proxy.paused/telegram', encoding='ascii') as marker:
+            owner = marker.readline(32).strip()
+            return owner if owner in POOL_PROTOCOL_ORDER else ''
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return ''
     if not _app_mode_telegram_enabled():
         return ''
     fallback = proxy_mode if proxy_mode in POOL_PROTOCOL_ORDER else ''
@@ -16075,20 +16094,47 @@ def _client_proxy_paused():
     return os.path.isdir('/opt/etc/bypass-proxy.paused')
 
 
+_proxy_epoch = os.urandom(12).hex()
+
+
+def _client_proxy_state():
+    mode = 'normal'
+    if _client_proxy_paused():
+        mode = 'telegram_only' if os.path.isfile('/opt/etc/bypass-proxy.paused/telegram') else 'off'
+    return dict(proxy_mode=mode, proxy_revision=mode + '.' + _proxy_epoch, proxy_paused=mode != 'normal')
+
+
 def _set_client_proxy_paused(paused, source):
+    global _proxy_epoch
     # Both panels hold mutation_gate. Always set an explicit target so that
     # a delayed confirmation or a duplicate request cannot invert the state.
-    previous = _client_proxy_paused()
-    if previous == paused:
+    previous = _client_proxy_state()['proxy_mode']
+    target = ('off' if paused else 'normal') if isinstance(paused, bool) else paused
+    commands = {'off': '--pause-proxy', 'normal': '--resume-proxy', 'telegram_only': '--telegram-only'}
+    if target not in commands or previous == target:
         return False, 'Режим уже изменился. Обновите страницу.'
     if _update_maintenance_active() or _get_web_command_state().get('running'):
         return False, 'Дождитесь завершения сервисной команды.'
 
+    if target == 'telegram_only':
+        try:
+            from dns_route_generator import ROUTE_FILES, telegram_policy
+            routes = {}
+            for _, name in ROUTE_FILES:
+                with open('/opt/etc/unblock/' + name, encoding='utf-8') as stream:
+                    routes[name] = stream.read()
+            proto, domains, nets = telegram_policy(routes)
+            if not proto or not domains or not nets:
+                return False, 'Проверьте карту сервисов. Нужен один маршрут Telegram с доменами и сетями.'
+            if not _load_current_keys().get(proto):
+                return False, 'Сначала выберите рабочий ключ на маршруте Telegram.'
+        except (OSError, ValueError):
+            return False, 'Не удалось прочитать маршруты Telegram.'
+
     def apply(target):
         try:
             proc = subprocess.run(
-                ['/bin/sh', '/opt/etc/ndm/netfilter.d/100-redirect.sh',
-                 '--pause-proxy' if target else '--resume-proxy'],
+                ['/bin/sh', '/opt/etc/ndm/netfilter.d/100-redirect.sh', commands[target]],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=40, check=False,
             )
@@ -16096,18 +16142,22 @@ def _set_client_proxy_paused(paused, source):
             return False
         if proc.returncode == 75:
             return None
-        return proc.returncode == 0 and _client_proxy_paused() == target
+        return proc.returncode == 0 and _client_proxy_state()['proxy_mode'] == target
 
-    ok = apply(paused)
+    ok = apply(target)
     if ok is None:
         return False, 'Сетевые правила обновляются. Повторите через несколько секунд.'
     if not ok:
-        if _client_proxy_paused() == previous and not apply(previous):
+        if not apply(previous):
             return False, 'Не удалось восстановить прежние правила. Проверьте подключение в веб-панели.'
         return False, 'Не удалось подтвердить переключение. Проверьте состояние прокси.'
-    _record_event(action='proxy_pause' if paused else 'proxy_resume', source=source,
-                  message='Прокси домашних устройств выключен' if paused else 'Прокси домашних устройств включён')
-    if paused:
+    _proxy_epoch = os.urandom(12).hex()
+    if target == 'telegram_only':
+        _record_event(action='proxy_telegram', source=source, message='Прокси только для Telegram')
+        return True, 'Только Telegram. Для остальных сервисов новые подключения идут напрямую.'
+    _record_event(action='proxy_pause' if target == 'off' else 'proxy_resume', source=source,
+                  message='Прокси домашних устройств выключен' if target == 'off' else 'Прокси домашних устройств включён')
+    if target == 'off':
         return True, 'Прокси выключен. Новые подключения всех устройств идут напрямую.'
     return True, 'Прокси включён. Действуют сохранённые маршруты.'
 
@@ -16168,6 +16218,7 @@ def _web_action_context():
         start_bot=_start_web_bot_action,
         set_client_proxy_paused=_set_client_proxy_paused,
         client_proxy_paused=_client_proxy_paused,
+        client_proxy_state=_client_proxy_state,
         start_web_command=_start_web_command,
         get_web_command_state=_get_web_command_state,
         save_unblock_list=_save_unblock_list,

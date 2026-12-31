@@ -167,12 +167,20 @@ def _set_proxy(ctx, data):
 
 
 def _proxy_pause(ctx, data):
-    if data.get('paused') not in (['0'], ['1']):
+    read = ctx.get('client_proxy_state')
+    if not read:
+        return _result('Обновите программу.', success=False)
+    state = read()
+    modes = {'0': 'normal', '1': 'off', '2': 'telegram_only'}
+    value = form_value(data, 'paused')
+    if value not in modes or data.get('paused') != [value]:
         return _result('Проверьте выбранный режим.', success=False)
+    if data.get('proxy_revision') != [state['proxy_revision']]:
+        return _result('Режим изменился. Обновите страницу.', success=False, extra=state)
     ok, message = _ctx(ctx, 'set_client_proxy_paused')(
-        data['paused'] == ['1'], 'mini' if ctx.get('mini') else 'web',
+        modes[value], 'mini' if ctx.get('mini') else 'web',
     )
-    return _result(message, success=ok, extra={'proxy_paused': _ctx(ctx, 'client_proxy_paused')()})
+    return _result(message, success=ok, extra=read())
 
 
 def _start(ctx, data):
