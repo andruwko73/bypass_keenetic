@@ -1,4 +1,4 @@
-# ВЕРСИЯ СКРИПТА v1.1126
+# ВЕРСИЯ СКРИПТА v1.1127
 
 token = 'MyBotFatherToken'  # ключ api бота
 usernames = ['MyTelegramLogin']  # Ваш логин в телеграмме без @, не бота.

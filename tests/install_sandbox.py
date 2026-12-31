@@ -3,7 +3,7 @@
 
 Real bootstrap/script/modules/files/wizard. Hardware commands, package manager
 and network probes are fixtures. This does NOT qualify native Keenetic/UBIFS.
-Requires root, unshare, mount, a static BusyBox and installed Python test deps.
+Requires root, unshare, mount, a static BusyBox, dnsmasq-base and Python test deps.
 Never run the installer outside the isolated child filesystem/network/PID tree.
 """
 import argparse
@@ -101,16 +101,51 @@ esac
         'dig': "printf '192.0.2.1\\n'", 'nslookup': "printf 'Address 1: 192.0.2.1\\n'",
         'ndmc': "printf 'model: KN-1012\\nrelease: 5.1.5\\n'",
         'ipset': 'exit 0',
-        'iptables': 'case " $* " in *" -C "*|*" -D "*) exit 1;; esac; exit 0',
+        # Capture the actual PREROUTING inserts. The installer must be able
+        # to re-read a complete table and confirm its own redirect plan.
+        'iptables': """case " $* " in *" -C "*|*" -D "*) exit 1;; esac
+if [ "$1 $2 $3 $4" = '-t nat -I PREROUTING' ] && [ "$6" = -w ]; then
+    position=$5
+    shift 6
+    case " $* " in
+        *" -m set --match-set "*" -j REDIRECT --to-ports "*)
+            touch /tmp/nat.rules
+            awk -v n="$position" -v rule="-A PREROUTING $*" '
+                NR == n {print rule} {print}
+                END {if (n==NR+1) print rule; if (n<1 || n>NR+1) exit 1}
+            ' /tmp/nat.rules >/tmp/nat.new && mv /tmp/nat.new /tmp/nat.rules || exit 1 ;;
+    esac
+fi
+exit 0""",
         'ip6tables': 'case " $* " in *" -C "*|*" -D "*) exit 1;; esac; exit 0',
-        'iptables-save': 'exit 0', 'ip6tables-save': 'exit 0',
-        'opkg': 'exit 0', 'xray': 'exit 0', 'ss-redir': 'exit 0', 'dnsmasq': 'exit 0',
+        'iptables-save': """[ "$*" = '-t nat' ] || exit 1
+echo '*nat'
+echo ':PREROUTING ACCEPT [0:0]'
+if [ -f /tmp/nat.rules ]; then cat /tmp/nat.rules; fi
+echo COMMIT""",
+        'ip6tables-save': 'exit 1',
+        'opkg': 'exit 0', 'xray': 'exit 0', 'ss-redir': 'exit 0',
         'netstat': 'exit 0', 'logger': 'exit 0',
     }
     for name, body in fixtures.items():
         write(root, '/opt/bin/' + name, '#!/bin/sh\n' + body + '\n')
-    for name in ('S10cron', 'S22shadowsocks', 'S22trojan', 'S24xray', 'S56dnsmasq'):
+    for name in ('S10cron', 'S22shadowsocks', 'S22trojan', 'S24xray',):
         write(root, '/opt/etc/init.d/' + name, '#!/bin/sh\nexit 0\n')
+    # Exercise the same DNS readiness checks as an installation. The
+    # private network namespace has no upstream or external interfaces.
+    (root / 'opt/sbin/dnsmasq').symlink_to('/usr/sbin/dnsmasq')
+    write(root, '/opt/etc/init.d/S56dnsmasq', '''#!/bin/sh
+set -e
+if [ -s /tmp/dnsmasq.pid ]; then
+    read -r pid < /tmp/dnsmasq.pid
+    if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = dnsmasq ]; then
+        kill "$pid"
+        sleep 1
+    fi
+fi
+[ "$1" != stop ] || exit 0
+exec /usr/sbin/dnsmasq --no-resolv --user=root --group=root --conf-file=/opt/etc/unblock.dnsmasq --bind-interfaces --listen-address=127.0.0.1 --pid-file=/tmp/dnsmasq.pid --log-facility=/tmp/dns.log
+''')
     write(root, '/opt/etc/crontab', '# unrelated scheduler entry\n', False)
     write(root, '/opt/etc/foreign-application', 'preserve exactly\n', False)
     if args.scenario == 'existing':
@@ -143,6 +178,18 @@ esac
                 assert target.is_file(), str(target)
                 assert target.read_bytes() == file.read_bytes(), str(target)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        # The launcher returns before its listener is necessarily bound.
+        # A failed HTTP response still fails the test immediately.
+        import socket
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                with socket.create_connection(('192.168.1.1', 8080), timeout=1):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.2)
         with opener.open('http://192.168.1.1:8080/', timeout=5) as response:
             html = response.read().decode()
         assert 'Сохранить и запустить' in html

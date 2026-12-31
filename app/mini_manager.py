@@ -22,11 +22,11 @@ PORT = 18529
 SOURCES = {
     "__init__.py": (39, "588f6ee8bf5c489f109aa84eeb53909688217a095a56c4385f506486771b719e"),
     "access.py": (9992, "da6a4ecf97e06a41885db79ae9d9c95919566927bdd5b2307a2e92c433a00c16"),
-    "bridge.py": (47820, "5a8669506c531b655cbb71b639b5517b0c14473769442e818685913d6ba9b407"),
+    "bridge.py": (48166, "3711db7124fc0a39de87c3a607ee67e3d40890c5d5a7184ea827ed8b1408ec93"),
     "server.py": (23310, "2acb05843d0c866a228db29de0942f34eb0dee619c322b2b16bbcbdb8824adf2"),
     "index.html": (858, "c115b4ea8dd91a226f31d669bfe8023355228eb75d6744c21c06d97e4a8ae4a0"),
     "mini.css": (21786, "daa067f118053cf97228dabb555fbd2cad7b3ccb7022607649f127f10ffa6645"),
-    "mini.js": (83175, "c1bbcfa34ea6e5ee1256f32489d082fd2fda52be4673b2fb0a5ed3419d544c26"),
+    "mini.js": (84866, "a0e6879129ced8e958b3004117dd9040a186083e04ddc64902ceb0e2da55943e"),
 }
 ASSETS = {"index.html", "mini.js", "mini.css"}
 FORMAT = 1

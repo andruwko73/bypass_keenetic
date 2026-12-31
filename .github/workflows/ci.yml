@@ -57,7 +57,7 @@ jobs:
         run: |
           python -m pytest tests/test_install_bootstrap.py tests/test_installer_handover.py -q
           sudo apt-get update -qq
-          sudo apt-get install -y busybox-static
+          sudo apt-get install -y busybox-static dnsmasq-base iproute2
           BYPASS_TEST_SHELL="/usr/bin/busybox ash" python -m pytest tests/test_install_bootstrap.py -q
           python -m pip install --target "$RUNNER_TEMP/install-deps" pyTelegramBotAPI==4.29.1 requests==2.32.5 PySocks==1.7.1 aiohttp==3.12.15
           for scenario in existing missing-asset fresh; do
@@ -82,6 +82,11 @@ jobs:
 
       - name: Install Python smoke dependencies
         run: python -m pip install --upgrade pytest pyTelegramBotAPI requests pysocks
+
+      - name: Check Mini App source manifest
+        run: |
+          python extras/mini_package.py --sync
+          git diff --exit-code -- app/mini_manager.py
 
       - name: Python compile
         run: python -m compileall -q .
