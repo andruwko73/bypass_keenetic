@@ -660,10 +660,37 @@ parse_list_entries() {
 			sub(/\/$/, "", s)
 			return s
 		}
-		function udp_domain(s, i) {
+		# Keep the legacy dot-as-wildcard suffix semantics. For simple ASCII
+		# patterns the match must start after a literal dot, have exactly
+		# the pattern length and end in the same two literal characters.
+		function policy_add(d, k) {
+			exact[d]=1
+			if (d ~ /^[a-z0-9_.-]*[a-z0-9_-][a-z0-9_-]$/) {
+				k=length(d) SUBSEP substr(d,length(d)-1)
+				simple[d]=1
+				counts[k]++
+				fixed[k,counts[k]]=d
+			} else special[++special_count]=d
+		}
+		function udp_domain(s, i, k, tail, n) {
 			if (!have_policy) return 0
-			for (i=1; i<=domain_count; i++)
-				if (s == domains[i] || s ~ ("\\." domains[i] "$")) return 1
+			if (s in exact) return 1
+			for (i=1; i<=special_count; i++)
+				if (s ~ ("\\." special[i] "$")) return 1
+			if (s ~ /[^ -~]/) {
+				for (i in simple) if (s ~ ("\\." i "$")) return 1
+				return 0
+			}
+			tail=s
+			while ((n=index(tail,".")) != 0) {
+				tail=substr(tail,n+1)
+				if (tail in simple) return 1
+				if (length(tail)<2) break
+				k=length(tail) SUBSEP substr(tail,length(tail)-1)
+				if (!(k in counts)) continue
+				for (i=1; i<=counts[k]; i++)
+					if (tail ~ ("^" fixed[k,i] "$")) return 1
+			}
 			return 0
 		}
 		function touch(path) {
@@ -692,7 +719,7 @@ parse_list_entries() {
 					if (d ~ /^[0-9.]+(\/[0-9]+)?$/) direct_policy[d]=1
 					d=policy_norm(entry)
 					if (d != "" && d !~ /[:\/]/ && d !~ /^[0-9.]+$/)
-						domains[++domain_count]=d
+						policy_add(d)
 				}
 				close(policy)
 			}
@@ -791,31 +818,6 @@ entry_count_for_tmp_set() {
 	awk -v tmp_set="$tmp_set" '$1 == "add" && $2 == tmp_set { count++ } END { print count + 0 }' "$sorted_restore_file"
 }
 
-filter_restore_exact_overlap() {
-	loser_set="$1"
-	winner_set="$2"
-	source_file="$3"
-	target_file="$4"
-	[ -n "$loser_set" ] && [ -n "$winner_set" ] && [ -s "$source_file" ] || return 0
-	awk -v loser="$loser_set" -v winner="$winner_set" '
-		$1 == "add" && $2 == winner { winner_value[$3]=1 }
-		{
-			line[NR]=$0
-			command[NR]=$1
-			set_name[NR]=$2
-			value[NR]=$3
-		}
-		END {
-			for (idx=1; idx<=NR; idx++) {
-				if (command[idx] == "add" && set_name[idx] == loser && (value[idx] in winner_value)) {
-					continue
-				}
-				print line[idx]
-			}
-		}
-	' "$source_file" > "$target_file"
-}
-
 remove_runtime_overlap_from_set() {
 	if [ -n "${overlap_batch_file:-}" ]; then
 		printf '%s %s\n' "$1" "$2" >> "$overlap_batch_file"
@@ -852,32 +854,30 @@ finish_overlap_batch() {
 dedupe_vless_runtime_restore() {
 	[ "$RUNTIME_IPSET_DEDUPE_ENABLED" = "0" ] && return 0
 	[ -s "$sorted_restore_file" ] || return 0
-	youtube_route="$(youtube_route_protocol)"
-	case "$youtube_route" in
-		vless|vless2) ;;
+	case "$(youtube_route_protocol)" in
+		vless2) winner=vless2; loser=vless ;;
+		vless) winner=vless; loser=vless2 ;;
 		*) return 0 ;;
 	esac
+	# Two streaming reads of one file. Index only the winners, by family
+	# and transport, and leave order, non-VLESS sets and non-adds intact.
 	filtered_restore_file="$tmp_dir/restore.sorted.runtime-deduped"
-	case "$youtube_route" in
-		vless2)
-			filter_restore_exact_overlap "tmp_unblockvless_$$" "tmp_unblockvless2_$$" "$sorted_restore_file" "$filtered_restore_file"
-			filter_restore_exact_overlap "tmp_unblockvlessudp_$$" "tmp_unblockvless2udp_$$" "$filtered_restore_file" "$filtered_restore_file.next"
-			mv "$filtered_restore_file.next" "$filtered_restore_file"
-			filter_restore_exact_overlap "tmp_unblockvless6_$$" "tmp_unblockvless2v6_$$" "$filtered_restore_file" "$filtered_restore_file.next"
-			mv "$filtered_restore_file.next" "$filtered_restore_file"
-			;;
-		vless)
-			filter_restore_exact_overlap "tmp_unblockvless2_$$" "tmp_unblockvless_$$" "$sorted_restore_file" "$filtered_restore_file"
-			filter_restore_exact_overlap "tmp_unblockvless2udp_$$" "tmp_unblockvlessudp_$$" "$filtered_restore_file" "$filtered_restore_file.next"
-			mv "$filtered_restore_file.next" "$filtered_restore_file"
-			filter_restore_exact_overlap "tmp_unblockvless2v6_$$" "tmp_unblockvless6_$$" "$filtered_restore_file" "$filtered_restore_file.next"
-			mv "$filtered_restore_file.next" "$filtered_restore_file"
-			;;
-		*)
-			return 0
-			;;
-	esac
-	mv "$filtered_restore_file" "$sorted_restore_file"
+	awk -v win="$winner" -v lose="$loser" -v suffix="_$$" '
+		function register_sets(owner, groups, prefix) {
+			prefix="tmp_unblock" owner
+			groups[prefix suffix]=1
+			groups[prefix "udp" suffix]=2
+			groups[prefix (owner=="vless2" ? "v6" : "6") suffix]=3
+		}
+		BEGIN { register_sets(win,w); register_sets(lose,l) }
+		NR==FNR {
+			if ($1=="add" && ($2 in w)) seen[w[$2],$3]=1
+			next
+		}
+		$1=="add" && ($2 in l) && ((l[$2],$3) in seen) { next }
+		{ print }
+	' "$sorted_restore_file" "$sorted_restore_file" > "$filtered_restore_file" &&
+		mv "$filtered_restore_file" "$sorted_restore_file"
 }
 
 dedupe_vless_runtime_ipsets() {
@@ -1009,8 +1009,8 @@ if [ "$batch_dns" = "1" ]; then
 	cat "$tmp_dir/dns.restore" >> "$restore_file"
 fi
 
-sort -u "$restore_file" > "$sorted_restore_file"
-dedupe_vless_runtime_restore
+sort -u "$restore_file" > "$sorted_restore_file" &&
+	dedupe_vless_runtime_restore || fail_status "Cannot prepare restore; old ipset contents preserved."
 if [ -s "$sorted_restore_file" ]; then
 	ipset restore -exist < "$sorted_restore_file" >/dev/null 2>&1 || fail_status "ipset restore to temporary sets failed; old ipset contents preserved."
 	dedupe_vless_runtime_ipsets

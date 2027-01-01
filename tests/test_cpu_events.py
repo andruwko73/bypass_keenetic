@@ -621,7 +621,7 @@ def test_scheduler_verifies_exact_postimage(monkeypatch, interference, reuse):
     def command(argv, **kwargs):
         return SimpleNamespace(stdout=next(replies), returncode=int(interference == 'failed' and argv[1] == 'del'))
 
-    def cleanup(*, strict, run_command, delete_batch):
+    def cleanup(*, strict, run_command, delete_batch, read_members):
         assert strict
         run_command(['ipset', 'save'])
         rc = run_command(['ipset', 'del', 'a', '192.0.2.1']).returncode
@@ -1308,7 +1308,7 @@ def test_verified_batch_deletes_only_exact_pair(monkeypatch, fault):
         writes.append(kw['input'])
         return SimpleNamespace(returncode=int(fault == 'partial'))
 
-    def cleanup(*, strict, run_command, delete_batch):
+    def cleanup(*, strict, run_command, delete_batch, read_members):
         run_command(['ipset', 'save'])
         targets = ['192.0.2.1\nflush', members[1]] if fault == 'invalid' else members
         ok = delete_batch('unblockvless', targets)
@@ -1878,6 +1878,9 @@ probe() (
     after=r3.files.net.sets.new.v6:now:graph:ready
     case "$mode" in
         expired) age=900 ;;
+        expired_ready) age=900; redirect_before=r3.files.net.sets.lost.v6:now:graph:ready ;;
+        expired_wrong) age=900; redirect_before=r3.files.net.sets.lost.v6:now:wrong:ready ;;
+        pending) redirect_pending=busy; mkdir -p busy ;;
         changed) layout=other ;;
         legacy) old_layout= ;;
         config) after=r3.edit.net.sets.new.v6:now:graph:ready ;;
@@ -1895,11 +1898,11 @@ probe() (
     """ + post + """
     exit 0
 )
-for case_name in ok expired changed legacy config route sets family order lost manual disabled race failed; do
+for case_name in ok expired expired_ready expired_wrong pending changed legacy config route sets family order lost manual disabled race failed; do
     probe "$case_name"
 done
 """
-    assert run(tmp_path, script) == ['stored ok']
+    assert run(tmp_path, script) == ['stored ok', 'stored expired_ready']
 
 
 def test_new_dns_member_survives_between_analysis_and_live_pair(monkeypatch):
@@ -1911,7 +1914,7 @@ def test_new_dns_member_survives_between_analysis_and_live_pair(monkeypatch):
         calls.append(argv)
         return SimpleNamespace(stdout=arrival, returncode=0)
 
-    def cleanup(*, strict, run_command, delete_batch):
+    def cleanup(*, strict, run_command, delete_batch, read_members):
         assert run_command(['ipset', 'save']).stdout == before
         run_command(['ipset', 'save'])
         pytest.fail('a changed pair must invalidate the plan before deletion')
@@ -1986,3 +1989,103 @@ echo "$signature"
     for broken in ('', 'COMMIT\n', nat + nat, nat + '*raw\n', nat + 'trailing\n'):
         (tmp_path / 'rules').write_text(broken, newline='\n')
         assert run(tmp_path, script) == ['invalid']
+
+
+def test_nat_repair_must_match_current_members_and_previous_order(tmp_path):
+    policy = HOOK[HOOK.index('            # Only IPv4 and'):HOOK.index('            # A previous fixed point')]
+    confirm = HOOK[HOOK.index('nat_repair_confirmed()'):HOOK.index('if [ -n "$nat_target" ] && reconcile')]
+    job = confirm + """
+probe() (
+    last_digest=r3.files.net.sets.old.v6:before:graph:ready
+    redirect_before=r3.files.net.sets.lost.v6:now:graph:ready
+    repaired_signature=r3.files.net.sets.old.v6:now:graph:ready
+    redirect_pending=queued
+    age=20 nat_target= proxy_action= try_nat=1
+    case "$1" in
+        aged) age=900 ;;
+        reset_dns) try_nat=0 ;;
+        disabled) BYPASS_REDIRECT_DYNAMIC_SETS=0 ;;
+        manual) proxy_action=resume ;;
+        policy) redirect_before=r3.files.new.sets.lost.v6:now:graph:ready ;;
+        family) redirect_before=r3.files.net.sets.lost.other:now:graph:ready ;;
+        order) redirect_before=r3.files.net.sets.lost.v6:now:other:ready ;;
+        stale) repaired_signature=$last_digest ;;
+        moved) repaired_signature=r3.files.net.sets.old.v6:later:graph:ready ;;
+    esac
+    """ + policy + """
+    case "$1" in
+        queued) mkdir queued ;;
+    esac
+    mode=$1
+    redirect_signature() {
+        [ "$mode" != race ] || return 1
+        [ "$mode" != late ] || mkdir queued
+        echo "$repaired_signature"
+    }
+    if [ -n "$nat_target" ] && nat_repair_confirmed; then echo "$mode"; fi
+    if [ -d queued ]; then rmdir queued; fi
+)
+for event in ok aged reset_dns disabled manual policy family order stale moved race queued late; do
+    probe "$event"
+done
+"""
+    assert run(tmp_path, job) == ['ok']
+
+
+def test_cleanup_choice_agrees_with_service_coverage():
+    rng = random.Random(72)
+    for service in ('telegram', 'youtube', 'chatgpt_services', 'discord'):
+        entries = sorted(service_routes.service_route_entries(service))
+        assert entries
+        for step in range(50):
+            lists = {}
+            for i, name in enumerate(service_routes.PROTOCOL_ROUTES.values()):
+                count = (len(entries) if i < step else 0) if step < 3 else rng.randrange(len(entries) + 1)
+                lists[name] = set(rng.sample(entries, count))
+            state = service_routes.service_route_state(service, route_entries=lists)
+            scores = state['routes']
+            best = max(x['matched'] for x in scores.values())
+            owners = [p for p in scores if best and scores[p]['matched'] == best]
+            expected = owners[0] if len(owners) == 1 else ''
+            assert service_routes._intersection_target_for_service(service, lists) == expected
+
+
+@pytest.mark.parametrize('event', ['ok', 'header', 'member', 'priority', 'incomplete', 'partial'])
+def test_cleanup_reads_live_snapshot_before_and_after_batch(monkeypatch, event):
+    data = {p: set() for p in service_routes.PROTOCOL_ROUTES}
+    data['vless'] = set(service_routes.service_route_entries('telegram'))
+    data['vless-2'] = set(service_routes.service_route_entries('youtube'))
+    monkeypatch.setattr(service_routes, '_read_all_routes', lambda *a, **k: data)
+    addresses = ['149.154.167.51', '149.154.167.52']
+    raw = dump({'unblockvless': addresses, 'unblockvless2': addresses})
+    priority = next(iter(next(iter(routes.ROUTE_PRIORITY_IPSET_SETS.values())).values()))
+    current = {
+        'header': raw.replace('create unblockvless hash:net', 'create unblockvless hash:ip'),
+        'member': raw + 'add unblockvless 192.0.2.17\n',
+        'priority': raw + f'add {priority} 192.0.2.17\n',
+        'incomplete': raw.rsplit('create ', 1)[0],
+    }.get(event, raw)
+    writes = []
+
+    def command(argv, **kwargs):
+        nonlocal current
+        if argv == ['ipset', 'save']:
+            return SimpleNamespace(returncode=0, stdout=current)
+        assert argv == ['ipset', 'restore']
+        writes.extend(kwargs['input'].splitlines())
+        for line in writes[:1 if event == 'partial' else None]:
+            current = current.replace('add ' + line[4:] + '\n', '')
+        return SimpleNamespace(returncode=0)
+
+    if event == 'ok':
+        result, checked = service_routes.verified_runtime_cleanup(SETS, initial=raw, run_command=command)
+        assert result['deleted_members'] == 2
+        assert checked == dump({'unblockvless': addresses})
+        assert len(writes) == 2
+    elif event == 'partial':
+        _, checked = service_routes.verified_runtime_cleanup(SETS, initial=raw, run_command=command)
+        assert checked is None and len(writes) == 2
+    else:
+        with pytest.raises(RuntimeError):
+            service_routes.verified_runtime_cleanup(SETS, initial=raw, run_command=command)
+        assert not writes

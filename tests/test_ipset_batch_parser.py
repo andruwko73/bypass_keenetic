@@ -161,3 +161,46 @@ fail_status() { exit 41; }
     assert result.returncode == 41
     assert not (tmp_path / "must-not-resolve").exists()
 
+
+def test_policy_index_preserves_dot_and_regex_semantics(tmp_path):
+    policy = "site.example\nalpha.net\nabc[d]\nxy\nb.c\nmy-1.test\n"
+    names = ["site.example", "img.site.example", "foo.sitexexample", "noalpha.net",
+             "abc[d]", "a.abc[d]", "a.abcd", "a.bxc", "api.xy", "my-1.test", "z.my-1.test"]
+    text = "\n".join(names) + "\n"
+    assert run_parser(tmp_path / "new", text, policy) == run_parser(
+        tmp_path / "old", text, policy, legacy=True
+    )
+
+
+@pytest.mark.parametrize("first,second", [("vless", "vless2"), ("vless2", "vless")])
+def test_single_restore_keeps_transports_separate(tmp_path, first, second):
+    shell = bash_binary()
+    if shell is None:
+        pytest.skip("Bash unavailable")
+    block = shell_function(SCRIPT.read_text("utf-8"), "dedupe_vless_runtime_restore")
+    def v6(name):
+        return name + ("6" if name == "vless" else "v6")
+    keep = [(second, "192.0.2.4"), (first + "udp", "192.0.2.4"),
+            (second + "udp", "192.0.2.5"), (first, "192.0.2.5"),
+            (v6(first), "2001:db8::1"), ("sh", "192.0.2.5")]
+    drop = [(second, "192.0.2.5"), (second + "udp", "192.0.2.4"), (v6(second), "2001:db8::1")]
+    def render(values):
+        return "".join("add tmp_unblock" + key + "_$$ " + addr + "\n" for key, addr in values)
+    code = block + "\ntmp_dir=.\nsorted_restore_file=sorted\nyoutube_route_protocol() { echo " + first + "; }\n"
+    code += "cat > sorted <<EOT\n" + render(drop + keep) + "EOT\n"
+    code += "cat > expected <<EOT\n" + render(keep) + "EOT\ndedupe_vless_runtime_restore\ncmp sorted expected\n"
+    (tmp_path / "job").write_bytes(code.encode())
+    subprocess.run([shell, "job"], cwd=tmp_path, check=True, timeout=10)
+
+
+def test_host_and_subnet_membership_keeps_kernel_semantics(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'app'))
+    from route_ipset_batch import NetIndex
+
+    index = NetIndex(['192.0.2.5/24', '0.0.0.1', '2001:db8::/64'])
+    for value in ('192.0.2.10', '192.0.2.0/24', '0.0.0.1/32', '2001:db8::10', '2001:db8::/64'):
+        assert index.contains(value)
+    for value in ('192.0.2.0/25', '192.0.3.1', '::1', '2001:db8::/65', '2001:db8:1::'):
+        assert not index.contains(value)
+    with pytest.raises(ValueError):
+        index.contains('192.0.2.256')

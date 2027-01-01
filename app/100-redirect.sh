@@ -87,6 +87,18 @@ finish_redirect() {
         elif [ -d "$redirect_pending" ]; then reason=pending
         elif [ "$redirect_before" = "$redirect_after" ]; then reason=incomplete
         fi
+        if [ "$reason" = changed ]; then
+            # A single bounded record in tmpfs, no rules, addresses or hashes.
+            (umask 077; awk -v t="$redirect_now" -v a="$redirect_before" -v b="$redirect_after" '
+                BEGIN {
+                    if (split(a,x,/[.:]/)!=9 || split(b,y,/[.:]/)!=9) exit 1
+                    split("schema files routing sets ipv4 ipv6 members mangle shape",labels," ")
+                    printf "%s",t
+                    for (i=1;i<=9;i++) if (x[i]!=y[i]) printf " %s",labels[i]
+                    print ""
+                }' > "$REDIRECT_LOCK_DIR/change") &&
+                mv -f "$REDIRECT_LOCK_DIR/change" "$REDIRECT_LOCK_DIR.change" || rm -f "$REDIRECT_LOCK_DIR/change"
+        fi
         (umask 077; printf '%s %s\n' "$redirect_now" "$reason" > "$REDIRECT_LOCK_DIR/miss") &&
             mv -f "$REDIRECT_LOCK_DIR/miss" "$REDIRECT_LOCK_DIR.unverified" || rm -f "$REDIRECT_LOCK_DIR/miss"
     fi
@@ -388,6 +400,7 @@ redirect_signature() {
             if (section=="*nat") nat=1
             if (section=="*mangle") mangle=1
         }
+        full=="initial" && section=="*nat" && $1=="-A" && / --dport 53 -j DNAT/ { dns=1 }
         section=="*filter" && $1==":FORWARD" { forward=1 }
         section=="*mangle" && $1=="-A" {
             for (i=3;i<NF;i++) {
@@ -434,6 +447,7 @@ redirect_signature() {
             else if (!any) print "reset"
             else if (target && jump[learn] && jump[proxy]) print "ready"
             else print "other"
+            if (full=="initial") print dns ? "present" : "absent"
             if (verify==1) for (i=1;i<=nm;i++) print rows[i]
         }
     ') || exit 1
@@ -448,6 +462,7 @@ redirect_signature() {
         fi
         read -r shape || exit 1
         case "$shape" in ready|reset|other) ;; *) exit 1 ;; esac
+        if [ "${1:-}" = initial ]; then read -r dns_status || exit 1; fi
         if [ "$check_reset" = 1 ]; then mangle=$(cat) || exit 1; fi
     } <<EOF_SCAN
 $scan
@@ -605,6 +620,7 @@ ipv6:$required6"}
         case "$layout" in *[!0-9a-f]*) exit 1 ;; esac
         printf '%s ' "$layout"
     fi
+    if [ "${1:-}" = initial ] && [ "$dns_status" = absent ]; then printf 'no-dns '; fi
     common="r3.${inputs%% *}.${network%% *}.${policy_sets%% *}.${ipv4%% *}.${ipv6%% *}"
     printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
 }
@@ -696,7 +712,13 @@ mangle_only=0
 if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
     read -r redirect_now _ < /proc/uptime
     redirect_now=${redirect_now%%.*}
-    if redirect_before=$(redirect_signature) && [ -n "$redirect_before" ]; then
+    if redirect_before=$(redirect_signature initial) && [ -n "$redirect_before" ]; then
+        # A partial protocol repair cannot restore DNS after a NAT reset.
+        # A missing redirect can only force more verification, never a skip.
+        try_nat=1
+        case "$redirect_before" in
+            no-dns\ *) try_nat=0; redirect_before=${redirect_before#* } ;;
+        esac
         if [ -f "$redirect_state" ] && {
             read -r last_digest last_second && { read -r old_layout || old_layout=; }
         } < "$redirect_state" &&
@@ -706,13 +728,19 @@ if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
                 redirect_note skip
                 exit 0
             fi
-            # Try a local NAT repair only when all policy inputs, sets,
-            # IPv6 and the complete mangle table still agree.
-            if [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
+            # Only IPv4 and (when enabled) dynamic membership may differ.
+            # The prior graph, set definitions and all policy must be intact.
+            old_tail=${last_digest##*.}
+            new_tail=${redirect_before##*.}
+            if [ "$try_nat" = 1 ] && [ "$age" -lt 900 ] && [ "${last_digest##*:}" = ready ] &&
                [ "${last_digest%.*.*:*}" = "${redirect_before%.*.*:*}" ] &&
                [ "${last_digest%%:*}" != "${redirect_before%%:*}" ] &&
-               [ "${last_digest##*.}" = "${redirect_before##*.}" ]; then
-                nat_target="$last_digest"
+               [ "${old_tail%%:*}" = "${new_tail%%:*}" ] &&
+               [ "${old_tail#*:*:}" = "${new_tail#*:*:}" ] &&
+               { [ "$old_tail" = "$new_tail" ] ||
+                 { [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+                   [ -z "$proxy_action" ] && [ ! -d "$redirect_pending" ]; }; }; then
+                nat_target="${last_digest%%:*}:${redirect_before#*:}"
             fi
             # A previous fixed point is a target, never permission to
             # skip a reset. Only a completely detached call graph qualifies.
@@ -1949,8 +1977,19 @@ $repair_sets
 fi
 
 youtube_route="$(youtube_route_protocol)"
+# A DNS update between hooks changes membership even when the NAT
+# repair exactly restored every rule. Require the current membership on
+# both live reads and the prior ordered graph. Do not extend its lifetime.
+nat_repair_confirmed() {
+    [ "$repaired_signature" = "$nat_target" ] || return 1
+    [ "$nat_target" = "$last_digest" ] && return 0
+    local again
+    [ -z "$proxy_action" ] && [ ! -d "$redirect_pending" ] &&
+        again=$(redirect_signature) && [ "$again" = "$nat_target" ] &&
+        [ ! -d "$redirect_pending" ]
+}
 if [ -n "$nat_target" ] && reconcile_protocol_redirects "$youtube_route" partial &&
-   repaired_signature=$(redirect_signature) && [ "$repaired_signature" = "$nat_target" ]; then
+   [ "$redirect_failed" = 0 ] && repaired_signature=$(redirect_signature) && nat_repair_confirmed; then
     redirect_now="$last_second" redirect_commit "$repaired_signature"
     redirect_note repair
     exit 0
@@ -2355,7 +2394,12 @@ if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
     # foreign layout only after the complete repair, never before it.
     # Verify all inputs, IPv6 and the full mangle graph and re-read the
     # exact (including UPnP and membership) result before committing it.
-    if [ -z "$proxy_action" ] && [ -n "$age" ] && [ "$age" -lt 900 ] &&
+    # An expired seal still forces the full rebuild. If the preimage
+    # already had the exact healthy graph, allow confirmation after that
+    # rebuild only with the same layout and a second identical live read.
+    if [ -z "$proxy_action" ] && [ -n "$age" ] && [ ! -d "$redirect_pending" ] &&
+       { [ "$age" -lt 900 ] || { [ "${redirect_before##*:}" = ready ] &&
+            [ "${redirect_before#*:*:}" = "${last_digest#*:*:}" ]; }; } &&
        [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
        [ "${redirect_after##*:}" = ready ] && [ "${#old_layout}" = 64 ] &&
        [ "$new_layout" = "$old_layout" ] &&
@@ -2368,7 +2412,8 @@ if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
         input_policy=${redirect_before%%:*}
         if [ "${current_policy##*.}" = "${prior_policy##*.}" ] &&
            [ "${current_policy##*.}" = "${input_policy##*.}" ] &&
-           checked_again=$(redirect_signature) && [ "$checked_again" = "$redirect_after" ]; then
+           checked_again=$(redirect_signature) && [ "$checked_again" = "$redirect_after" ] &&
+           [ ! -d "$redirect_pending" ]; then
             redirect_commit "$redirect_after"
             exit 0
         fi

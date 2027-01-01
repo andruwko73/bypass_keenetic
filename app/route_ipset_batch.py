@@ -6,27 +6,40 @@ explicit network as an exact prefix lookup. Preserve that distinction.
 import ipaddress
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 
 
+def network_key(value):
+    # Keep the exact prefix for an explicit network. Most entries are
+    # single IPv4 hosts, which need no Python network object.
+    if '/' not in value and ':' not in value:
+        try:
+            return 4, 32, int.from_bytes(socket.inet_pton(socket.AF_INET, value), 'big')
+        except OSError as exc:
+            raise ValueError('Invalid IPv4 host') from exc
+    net = ipaddress.ip_network(value, strict=False)
+    return net.version, net.prefixlen, int(net.network_address)
+
+
 class NetIndex:
     def __init__(self, entries):
-        self.exact = {ipaddress.ip_network(value, strict=False) for value in entries}
-        self.prefixes = {}
-        for net in self.exact:
-            self.prefixes.setdefault((net.version, net.prefixlen), set()).add(int(net.network_address))
+        self.prefixes = {4: {}, 6: {}}
+        for value in entries:
+            version, prefix, address = network_key(value)
+            self.prefixes[version].setdefault(prefix, set()).add(address)
 
     def contains(self, value):
-        net = ipaddress.ip_network(value, strict=False)
-        if net.prefixlen != net.max_prefixlen:
-            return net in self.exact
-        integer = int(net.network_address)
-        for (version, prefix), addresses in self.prefixes.items():
-            if version == net.version:
-                shift = net.max_prefixlen - prefix
-                if (integer >> shift) << shift in addresses:
-                    return True
+        version, prefix, address = network_key(value)
+        index = self.prefixes[version]
+        width = 32 if version == 4 else 128
+        if prefix != width:
+            return address in index.get(prefix, ())
+        for bits, networks in index.items():
+            shift = width - bits
+            if (address >> shift) << shift in networks:
+                return True
         return False
 
 
@@ -42,7 +55,7 @@ def members(dump, name):
         elif fields[0] == 'add':
             if len(fields) != 3 or fields[1] != name:
                 raise ValueError('Extended entries require kernel fallback')
-            ipaddress.ip_network(fields[2], strict=False)
+            network_key(fields[2])
             values.append(fields[2])
     return values
 

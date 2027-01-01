@@ -98,13 +98,16 @@ def _domain_key(entry):
 
 def _ip_network(entry):
     value = _entry_value(entry)
+    # Avoid two failed address parses per ordinary domain on cold workers.
+    if ':' not in value and not value.partition('/')[0].replace('.', '').isdigit():
+        return None
     try:
         return ipaddress.ip_network(value, strict=False)
     except Exception:
         return None
 
 
-def _service_match_index(service_sources=None):
+def _service_match_index(service_sources=None, *, ip_only=False):
     global _SERVICE_MATCH_INDEX_CACHE
     if service_sources is None and _SERVICE_MATCH_INDEX_CACHE is not None:
         return _SERVICE_MATCH_INDEX_CACHE
@@ -123,14 +126,15 @@ def _service_match_index(service_sources=None):
             key = _entry_key(entry)
             if key:
                 exact.setdefault(key, set()).add(match)
-            domain = _domain_key(entry)
-            if domain:
-                domains.append((domain, match))
+            if not ip_only:
+                domain = _domain_key(entry)
+                if domain:
+                    domains.append((domain, match))
             network = _ip_network(entry)
             if network:
                 networks.append((network, match))
     index = {'exact': exact, 'domains': domains, 'networks': networks}
-    if service_sources is None:
+    if service_sources is None and not ip_only:
         _SERVICE_MATCH_INDEX_CACHE = index
     return index
 
@@ -564,7 +568,7 @@ def _runtime_candidates(members):
     return keep
 
 
-def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subprocess.run, strict=False):
+def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subprocess.run, strict=False, read_members=None):
     set_names = {
         set_name
         for sets in ROUTE_IPSET_SETS.values()
@@ -575,7 +579,9 @@ def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subproces
         for sets_by_kind in ROUTE_PRIORITY_IPSET_SETS.values()
         for set_name in sets_by_kind.values()
     )
-    members_by_set = read_runtime_ipset_members_map(set_names, run_command=run_command, strict=strict)
+    members_by_set = read_members(set_names) if read_members else read_runtime_ipset_members_map(
+        set_names, run_command=run_command, strict=strict,
+    )
     members_by_set = _runtime_candidates(members_by_set)
     priority_members = {}
     for route, sets_by_kind in ROUTE_PRIORITY_IPSET_SETS.items():
@@ -629,15 +635,17 @@ def _runtime_ipset_intersections(*, max_issues=MAX_ISSUES, run_command=subproces
     return issues
 
 
-def analyze_runtime_route_intersections(*, run_command=subprocess.run, strict=False):
+def analyze_runtime_route_intersections(*, run_command=subprocess.run, strict=False, read_members=None):
     """Maintenance report independent of static/UI report limits.
 
     Service attribution and overlap safety rules are shared with the full report.
     Deletion callers still re-read current members before each cleanup pair.
     """
-    issues = _runtime_ipset_intersections(run_command=run_command, strict=strict)
+    issues = _runtime_ipset_intersections(run_command=run_command, strict=strict, read_members=read_members)
     if issues:
-        service_index = _service_match_index()
+        # The kernel samples come from parsed networks, never domain names.
+        # Do not populate the full UI index with this reduced view.
+        service_index = _service_match_index(ip_only=True)
         match_cache = {}
         for issue in issues:
             _annotate_issue_services(issue, service_index, match_cache=match_cache)

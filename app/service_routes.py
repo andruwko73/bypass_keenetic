@@ -418,42 +418,22 @@ def repair_service_route_catalog_drift(
     }
 
 
-def _unique_complete_protocol_for_service(service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=None):
-    state = service_route_state(service_key, unblock_dir=unblock_dir, route_entries=route_entries)
-    complete = [
-        proto for proto in (state.get('complete_protocols') or [])
-        if proto in PROTOCOL_ROUTES
-    ]
-    if len(complete) == 1:
-        return complete[0], state
-    return '', state
-
-
-def _intersection_target_for_service(service_key, *, unblock_dir=UNBLOCK_DIR, route_entries=None):
-    complete_protocol, state = _unique_complete_protocol_for_service(
-        service_key,
-        unblock_dir=unblock_dir,
-        route_entries=route_entries,
-    )
-    if complete_protocol:
-        return complete_protocol, state
-    scores = []
+def _intersection_target_for_service(service_key, route_entries):
+    # A unique complete assignment always has the highest score. Ties
+    # (including two complete assignments) and no matches have no owner.
+    # Presentation labels and shared-domain hints do not enter this decision.
+    try:
+        entries = _service_state_entries(service_key)
+    except ValueError:
+        return ''
+    highest, owner = 0, ''
     for proto in ROUTE_ORDER:
-        route_state = (state.get('routes') or {}).get(proto) or {}
-        try:
-            matched = int(route_state.get('matched') or 0)
-        except Exception:
-            matched = 0
-        if matched > 0:
-            scores.append((matched, -ROUTE_ORDER.index(proto), proto))
-    if not scores:
-        return '', state
-    scores.sort(reverse=True)
-    if len(scores) == 1:
-        return scores[0][2], state
-    if scores[0][0] > scores[1][0]:
-        return scores[0][2], state
-    return '', state
+        count = len(entries & (route_entries.get(PROTOCOL_ROUTES[proto]) or set()))
+        if count > highest:
+            highest, owner = count, proto
+        elif count == highest:
+            owner = ''
+    return owner
 
 
 def _service_item_id_set(service_items):
@@ -484,12 +464,10 @@ def _issue_service_keys(issue, service_item_ids=None):
 def _service_targets(service_keys, *, unblock_dir=UNBLOCK_DIR, route_entries=None):
     targets = {}
     missing_targets = []
+    if route_entries is None:
+        route_entries = _read_all_routes(unblock_dir)
     for service_key in service_keys:
-        target_protocol, _state = _intersection_target_for_service(
-            service_key,
-            unblock_dir=unblock_dir,
-            route_entries=route_entries,
-        )
+        target_protocol = _intersection_target_for_service(service_key, route_entries)
         if not target_protocol:
             missing_targets.append(service_key)
             continue
@@ -622,20 +600,59 @@ def _ipv4_pair_candidates(left, right):
     """Prune only disjoint ranges from the freshly reread pair, never a report."""
     import socket
 
-    # A host-only IPv4 pair needs neither interval sorting nor two sweeps.
-    # Require the same strict parser as the range path before comparing
-    # strings. Mixed addresses and masks still go through the full check.
+    # A few CIDRs in a large host list do not require sorting every host.
+    # Keep every network and exact match. Drop a unique host only if it is
+    # outside every peer prefix. The caller still applies both priorities.
     if isinstance(left, set) and isinstance(right, set):
         try:
             parse, family = socket.inet_pton, socket.AF_INET
+
+            def prefixes(values):
+                out = []
+                for value in values:
+                    if '/' not in value:
+                        continue
+                    address, bits = value.split('/')
+                    length = int(bits)
+                    if not 0 <= length <= 32 or str(length) != bits or len(out) == 8:
+                        raise ValueError('use interval scan')
+                    size = 1 << (32 - length)
+                    start = int.from_bytes(parse(family, address), 'big') & -size
+                    out.append((start, start + size - 1))
+                return out
+
+            a, b = prefixes(left), prefixes(right)
+            shared = left & right
+
+            def select(values, peers):
+                import bisect
+                ranges = []
+                for lo, hi in sorted(peers):
+                    if ranges and lo <= ranges[-1][1] + 1:
+                        ranges[-1][1] = max(hi, ranges[-1][1])
+                    else:
+                        ranges.append([lo, hi])
+                starts = [lo.to_bytes(4, 'big') for lo, _ in ranges]
+                ends = [hi.to_bytes(4, 'big') for _, hi in ranges]
+                keep = shared.copy()
+                for value in values:
+                    if '/' in value:
+                        keep.add(value)
+                        continue
+                    addr = parse(family, value)
+                    if starts and starts[0] <= addr <= ends[-1]:
+                        if addr <= ends[bisect.bisect_right(starts, addr) - 1]:
+                            keep.add(value)
+                return keep
+
+            if a or b:
+                return select(left, b), select(right, a)
             for values in (left, right):
                 for value in values:
                     parse(family, value)
+            return shared, shared
         except (AttributeError, ValueError, OverflowError, OSError, TypeError):
             pass
-        else:
-            shared = left & right
-            return shared, shared
 
     def spans(values):
         out = []
@@ -763,7 +780,7 @@ def _runtime_cleanup_pairs_for_issue(issue, target_protocol):
 
 
 def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=False, check_routes=None,
-                                  delete_batch=None):
+                                  delete_batch=None, read_members=None):
     import route_intersections
 
     loser_set = pair.get('loser_set') or ''
@@ -771,9 +788,9 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=Fa
     kind = pair.get('kind') or ''
     loser_priority_set = _runtime_priority_set(pair.get('loser_route'), kind)
     winner_priority_set = _runtime_priority_set(pair.get('winner_route'), kind)
-    members = route_intersections.read_runtime_ipset_members_map(
-        (loser_set, winner_set, loser_priority_set, winner_priority_set),
-        run_command=run_command, strict=strict,
+    required = (loser_set, winner_set, loser_priority_set, winner_priority_set)
+    members = read_members(required) if read_members else route_intersections.read_runtime_ipset_members_map(
+        required, run_command=run_command, strict=strict,
     )
     loser_members = members.get(loser_set, set())
     winner_members = members.get(winner_set, set())
@@ -898,25 +915,37 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
     changed = False
 
     def records(text):
-        rows = set()
+        # Validate all headers, including foreign sets, but store and compare
+        # only managed membership. Counters and timeout countdowns can drift.
+        headers, members, seen = {}, {}, set()
         for line in text.splitlines():
             fields = line.split()
-            if len(fields) < 3 or fields[0] not in ('create', 'add'):
+            if len(fields) < 3:
                 raise ValueError('Incomplete ipset save')
-            if fields[1] in wanted:
-                # Ignore countdowns and counters, just as the scheduler does.
-                item = tuple(fields) if fields[0] == 'create' else ('add', fields[1], fields[2])
-                if item in rows:
-                    raise ValueError('Duplicate ipset record')
-                rows.add(item)
-        return rows
+            op, name = fields[0], fields[1]
+            if op == 'create':
+                if name in seen:
+                    raise ValueError('Duplicate ipset header')
+                seen.add(name)
+                if name in wanted:
+                    headers[name] = tuple(fields)
+                    members[name] = set()
+            elif op == 'add' and name in seen:
+                if name in wanted:
+                    bucket = members[name]
+                    if fields[2] in bucket:
+                        raise ValueError('Duplicate ipset record')
+                    bucket.add(fields[2])
+            else:
+                raise ValueError('Invalid ipset record or missing header')
+        return headers, members
 
     previous = None
 
     def tracked(argv, **kwargs):
         nonlocal expected, changed, initial, previous
         if argv[:2] == ['ipset', 'del'] and (
-                changed or not expected or ('add', *argv[2:]) not in expected):
+                changed or not expected or argv[3] not in expected[1].get(argv[2], ())):
             changed = True
             return subprocess.CompletedProcess(argv, 1)
         if initial is not None and argv == ['ipset', 'save']:
@@ -936,7 +965,7 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
                 raise RuntimeError('routing sets changed before cleanup')
             previous = result.stdout
         elif argv[:2] == ['ipset', 'del']:
-            expected.remove(('add', *argv[2:]))
+            expected[1][argv[2]].remove(argv[3])
             previous = None
         return result
 
@@ -944,7 +973,7 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
         nonlocal changed, previous
         items = [('add', name, member) for member in members]
         if (changed or not expected or name not in _runtime_set_index() or
-                any(row not in expected or _runtime_ip_network(row[2]) is None or
+                any(row[2] not in expected[1].get(name, ()) or _runtime_ip_network(row[2]) is None or
                     row[2].split() != [row[2]] or '%' in row[2] for row in items)):
             changed = True
             return False
@@ -954,12 +983,28 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
         if result.returncode:
             changed = True
             return False
-        expected.difference_update(items)
+        expected[1][name].difference_update(members)
         previous = None
         return True
 
+    def read_members(required):
+        # Each call must read the live sets through tracked. Only the first
+        # analysis may use the scheduler input. Never cache a delete plan.
+        result = tracked(['ipset', 'save'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         text=True, timeout=3, check=False)
+        if result.returncode or not result.stdout or not expected:
+            raise RuntimeError('ipset snapshot unavailable')
+        members = expected[1]
+        requested = {name for name in required if name}
+        missing = requested - members.keys()
+        if not any(name.endswith('6') for name in requested & members.keys()):
+            missing = {name for name in missing if not name.endswith('6')}
+        if missing:
+            raise RuntimeError('incomplete routing sets')
+        return {name: members.get(name, set()) for name in requested}
+
     result = cleanup_runtime_service_route_intersections(
-        strict=True, run_command=tracked, delete_batch=delete_batch,
+        strict=True, run_command=tracked, delete_batch=delete_batch, read_members=read_members,
     )
     if changed or not expected or not result['deleted_members'] or result['failed_members']:
         return result, None
@@ -978,11 +1023,12 @@ def cleanup_runtime_service_route_intersections(
     strict=False,
     run_command=subprocess.run,
     delete_batch=None,
+    read_members=None,
 ):
     if report is None:
         import route_intersections
         report = (route_intersections.analyze_runtime_route_intersections(
-            run_command=run_command, strict=strict,
+            run_command=run_command, strict=strict, read_members=read_members,
         ) if include_runtime else {'issues': []})
     service_item_ids = route_entries = None
     pair_keys = set()
@@ -1050,7 +1096,7 @@ def cleanup_runtime_service_route_intersections(
     applied = [
         _delete_runtime_pair_overlaps(
             pair, run_command=run_command, strict=strict,
-            check_routes=routes_unchanged if strict else None, delete_batch=delete_batch,
+            check_routes=routes_unchanged if strict else None, delete_batch=delete_batch, read_members=read_members,
         )
         for pair in pair_plans
     ]
