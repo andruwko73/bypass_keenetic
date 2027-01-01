@@ -200,8 +200,70 @@ def test_status_invalidated_during_build_cannot_repopulate_cache():
                load_current_keys=lambda: {}, store_status_api_cache=env['_store_web_status_api_cache'],
                status_cache_revision=lambda: env['web_status_api_cache'].get('revision', False),
                cached_status_snapshot=lambda _: env['_invalidate_web_status_api_cache']() or {})
-    _status_payload(ctx, 'compact=1')
+    assert _status_payload(ctx, 'compact=1')['status_pending']
     assert get('compact') is None
     ctx['cached_status_snapshot'] = lambda _: {'web': {'updated': True}}
     assert _status_payload(ctx, 'compact=1')['web']['updated']
     assert get('compact')['payload']['web']['updated']
+    env['_invalidate_web_status_api_cache']()
+    env.update(_process_rss_kb=lambda: 200, MEMORY_CLEANUP_RSS_KB=100)
+    assert _status_payload(ctx, 'compact=1')['web']['updated']
+    assert get('compact') is None
+    ctx['guard_status_payload'] = lambda p: env['_invalidate_web_status_api_cache']() or p
+    assert _status_payload(ctx, 'compact=1')['status_pending']
+
+
+def test_ready_status_guard_runs_outside_lock_and_clears_request():
+    from concurrent.futures import ThreadPoolExecutor
+    from web_get_actions import _status_payload
+    scope, ready = threading.local(), threading.Barrier(4)
+    lock = threading.Lock()
+
+    def guard(payload):
+        assert not lock.locked() and scope.values == {}
+        scope.values['id'] = threading.get_ident()
+        ready.wait(timeout=3)
+        return dict(payload, current=scope.values['id'])
+
+    ctx = dict(status_request=scope, status_build_locks={'full': lock}, status_api_cache_ttl=10,
+               guard_status_payload=guard, time_provider=lambda: 3,
+               get_status_api_cache=lambda _: dict(timestamp=2, payload={'web': {}}))
+
+    def request(_):
+        result = _status_payload(ctx)
+        assert not hasattr(scope, 'values')
+        return result['current']
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert len(set(pool.map(request, range(4)))) == 4
+
+
+def test_busy_status_no_duplicate_build_or_expired_result():
+    from web_get_actions import _status_payload
+
+    class Busy:
+        def acquire(self, timeout):
+            assert 0 < timeout <= 1
+            return False
+
+    ctx = dict(status_build_locks={'lite': Busy()}, status_api_cache_ttl=10,
+               load_current_keys=lambda: pytest.fail('duplicate build'), time_provider=lambda: 30,
+               get_status_api_cache=lambda _: dict(timestamp=1, payload={'old': True}))
+    response = _status_payload(ctx, 'compact=1&lite=1')
+    assert response['status_pending'] and 'old' not in response and 'router_health' not in response
+
+
+def test_youtube_owner_read_only_and_idempotent_on_commit(tmp_path, monkeypatch):
+    import youtube_route_owner as owner
+    state = tmp_path / 'owner.json'
+    events = []
+    store = owner._store_last_owner
+    monkeypatch.setattr(owner, '_store_last_owner', lambda path, key: events.append(key) or store(path, key))
+    for key, file in owner.ROUTE_FILES:
+        (tmp_path / file).write_text('\n'.join(owner.service_route_entries('youtube')) if key == 'vless2' else '')
+    args = dict(unblock_dir=tmp_path, state_path=state)
+    assert owner.resolve_youtube_route_owner(**args, persist=False)['protocol'] == 'vless2'
+    assert not events and not state.exists()
+    for _ in range(2):
+        assert owner.resolve_youtube_route_owner(**args)['protocol'] == 'vless2'
+    assert events == ['vless2']

@@ -250,10 +250,18 @@ def _custom_checks_store():
     return _custom_checks_store_module
 
 
+web_status_request = threading.local()
+
+
 def _load_custom_checks():
     if not _IMPORT_POOL_ENABLED:
         return []
-    return _custom_checks_store().load_custom_checks()
+    scope = getattr(web_status_request, 'values', None)
+    if scope is None:
+        return _custom_checks_store().load_custom_checks()
+    if 'checks' not in scope:
+        scope['checks'] = _custom_checks_store().load_custom_checks()
+    return scope['checks']
 
 
 def _custom_check_presets():
@@ -9671,12 +9679,13 @@ def _invalidate_web_status_api_cache():
     _invalidate_pool_summary_cache()
 
 
-def _reset_web_status_payloads():
+def _reset_web_status_payloads(*, invalidate=True):
     with web_status_api_cache_lock:
         web_status_api_cache['timestamp'] = 0
         web_status_api_cache['payload'] = None
         web_status_api_cache['payloads'] = {}
-        web_status_api_cache['revision'] = object()
+        if invalidate:
+            web_status_api_cache['revision'] = object()
 
 
 def _invalidate_pool_data_cache():
@@ -9776,6 +9785,15 @@ def _save_light_service_route_states(route_states, *, signature=None):
 
 
 def _load_light_service_route_states():
+    scope = getattr(web_status_request, 'values', None)
+    if scope is None:
+        return _read_light_service_route_states()
+    if 'routes' not in scope:
+        scope['routes'] = _read_light_service_route_states()
+    return scope['routes']
+
+
+def _read_light_service_route_states():
     signature_token = _service_route_signature_token()
     if not signature_token:
         return None
@@ -9844,7 +9862,8 @@ def _get_web_status_api_cache(cache_key='full'):
 def _store_web_status_api_cache(payload, timestamp=None, cache_key='full', *, revision=None):
     rss_kb = int(_process_rss_kb() or 0)
     if rss_kb and MEMORY_CLEANUP_RSS_KB > 0 and rss_kb >= MEMORY_CLEANUP_RSS_KB:
-        _reset_web_status_payloads()
+        # Memory pressure prevents retention, not delivery of a fresh response.
+        _reset_web_status_payloads(invalidate=False)
         return
     key = str(cache_key or 'full')
     cache_timestamp = time.time() if timestamp is None else timestamp
@@ -10463,20 +10482,20 @@ def _cached_protocol_status_for_key(
 
 
 def _light_youtube_route_protocol():
-    try:
+    scope = getattr(web_status_request, 'values', None)
+    if scope is None:
         return _youtube_route_protocol()
-    except Exception:
-        return ''
+    if 'youtube' not in scope:
+        try:
+            owner = _youtube_route_owner().resolve_youtube_route_owner(persist=False)['protocol']
+            scope['youtube'] = owner if owner in YOUTUBE_ROUTE_PROTOCOLS else ''
+        except Exception:
+            scope['youtube'] = ''
+    return scope['youtube']
 
 
 def _light_required_services_for_protocol(key_name, *, youtube_proto=None, route_states=None):
     key_name = str(key_name or '').strip()
-    if youtube_proto is None:
-        youtube_proto = _light_youtube_route_protocol()
-    fallbacks = {
-        'telegram': bool(_app_mode_telegram_enabled() and key_name == proxy_mode),
-        'youtube': bool(key_name and key_name == youtube_proto),
-    }
     if route_states is None:
         route_states = _load_light_service_route_states()
     services = []
@@ -10487,7 +10506,12 @@ def _light_required_services_for_protocol(key_name, *, youtube_proto=None, route
         if isinstance(state, dict):
             required = key_name in set(state.get('complete_protocols') or [])
         else:
-            required = fallbacks[service_id]
+            if service_id == 'telegram':
+                required = key_name == proxy_mode
+            else:
+                if youtube_proto is None:
+                    youtube_proto = _light_youtube_route_protocol()
+                required = bool(key_name and key_name == youtube_proto)
         if required:
             services.append(service_id)
     return tuple(services)
@@ -15548,14 +15572,13 @@ def _active_mode_status_snapshot_from_base(
     )
     key_probe_cache = None
     light_key_probe_cache = None
-    light_youtube_proto = None
-    if (not pool_locked and include_route_details) or cached is None or rebuild_pending_locked:
+    if (not pool_locked and include_route_details) or cached is None or not protocols or rebuild_pending_locked:
         for key_name, key_value in _ordered_protocol_items(current_keys):
             if key_name == proxy_mode:
                 continue
             if (
                 pool_locked and
-                cached is not None and
+                key_name in protocols and
                 protocols.get(key_name, {}).get('label') != 'Проверяется'
             ):
                 continue
@@ -15574,13 +15597,10 @@ def _active_mode_status_snapshot_from_base(
                 else:
                     if light_key_probe_cache is None:
                         light_key_probe_cache = _load_light_key_probe_cache()
-                    if light_youtube_proto is None:
-                        light_youtube_proto = _light_youtube_route_protocol()
                     protocols[key_name] = _light_cached_protocol_status_for_key(
                         key_name,
                         key_value,
                         key_probe_cache=light_key_probe_cache,
-                        youtube_proto=light_youtube_proto,
                         custom_checks=custom_checks,
                         route_states=route_states,
                     )
@@ -15599,7 +15619,6 @@ def _active_mode_status_snapshot_from_base(
                         _load_custom_checks(),
                         required_services=_light_required_services_for_protocol(
                             proxy_mode,
-                            youtube_proto=_light_youtube_route_protocol(),
                             route_states=route_states,
                         ),
                     )
@@ -15618,7 +15637,6 @@ def _active_mode_status_snapshot_from_base(
                         current_keys.get(proxy_mode, ''),
                         key_probe_cache=(light_key_probe_cache if light_key_probe_cache is not None
                                          else _load_light_key_probe_cache()),
-                        youtube_proto=_light_youtube_route_protocol(),
                         custom_checks=custom_checks,
                         route_states=route_states,
                     )
@@ -15653,7 +15671,6 @@ def _active_mode_status_snapshot_from_base(
                             _load_custom_checks(),
                             required_services=_light_required_services_for_protocol(
                                 proxy_mode,
-                                youtube_proto=_light_youtube_route_protocol(),
                                 route_states=route_states,
                             ),
                         )
@@ -15673,7 +15690,7 @@ def _active_mode_status_snapshot_from_base(
     }
 
 
-def _cached_status_snapshot(current_keys, allow_stale=False):
+def _cached_status_snapshot(current_keys, allow_stale=False, *, compact=False):
     signature = _status_snapshot_signature(current_keys)
     if (
         allow_stale and
@@ -15690,6 +15707,8 @@ def _cached_status_snapshot(current_keys, allow_stale=False):
     if cached is not None and not _status_snapshot_has_custom_services(cached):
         try:
             if _load_custom_checks():
+                if compact:
+                    return None  # Let the caller build a light placeholder and request a refresh.
                 snapshot = _placeholder_status_snapshot(current_keys, include_pool_details=True)
                 return _status_store_snapshot(status_snapshot_cache, signature, snapshot, now=time.time())
         except Exception as exc:
@@ -15786,7 +15805,7 @@ def _placeholder_status_snapshot(current_keys, include_pool_details=True):
     if not include_pool_details:
         return _active_mode_status_snapshot_from_base(
             current_keys,
-            _placeholder_status_snapshot(current_keys, include_pool_details=True),
+            {'protocols': {}},
             cache_only=True,
         )
     protocols = _placeholder_protocol_statuses(current_keys)
@@ -15814,7 +15833,6 @@ def _placeholder_status_snapshot(current_keys, include_pool_details=True):
                 custom_checks,
                 required_services=_light_required_services_for_protocol(
                     proxy_mode,
-                    youtube_proto=_light_youtube_route_protocol(),
                 ),
             )
         else:
@@ -16430,6 +16448,7 @@ def _web_get_context(handler):
         'consume_flash_message': _consume_web_flash_message,
         'load_current_keys': _load_current_keys,
         'cached_status_snapshot': _cached_status_snapshot,
+        'compact_status_snapshot': lambda keys: _cached_status_snapshot(keys, compact=True),
         'stale_status_snapshot': _stale_status_snapshot,
         'placeholder_status_snapshot': _placeholder_status_snapshot,
         'active_mode_status_snapshot': _active_mode_status_snapshot,
@@ -16437,6 +16456,8 @@ def _web_get_context(handler):
         'pool_probe_locked': pool_probe_lock.locked,
         'get_status_api_cache': _get_web_status_api_cache,
         'status_build_locks': web_status_build_locks,
+        'status_request': web_status_request,
+        'placeholder_web_status_snapshot': _placeholder_web_status_snapshot,
         'status_cache_revision': lambda: web_status_api_cache.get('revision', False),
         'store_status_api_cache': _store_web_status_api_cache,
         'guard_status_payload': _web_status_payload_with_polling_guard,

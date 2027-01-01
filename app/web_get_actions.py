@@ -81,48 +81,87 @@ def _status_payload(ctx, query=''):
     compact = str((params.get('compact') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
     lite = str((params.get('lite') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
     cache_key = ('lite' if compact else 'lite_full') if lite else ('compact' if compact else 'full')
-    # Synchronize only equivalent reads in this router's authenticated
-    # status cache. Command, refresh and Mini App paths never take this lock.
-    lock = (_ctx(ctx, 'status_build_locks') or {}).get(cache_key)
-    acquired = lock is not None and lock.acquire(timeout=1.0)
+    local = _ctx(ctx, 'status_request')
+    if local is not None:
+        local.values = {}
     try:
-        return _read_status(ctx, cache_key, compact, lite, store=lock is None or acquired)
+        return _read_status(ctx, cache_key, compact, lite)
     finally:
-        if acquired:
-            lock.release()
+        if local is not None:
+            del local.values
 
 
-def _read_status(ctx, cache_key, compact, lite, *, store):
-    revision = _call(ctx, 'status_cache_revision')
+def _status_inputs(ctx, cache_key, compact):
     now = _ctx(ctx, 'time_provider', time.time)()
-    cache_ttl = float(_ctx(ctx, 'status_api_cache_ttl', 0) or 0)
-    if compact and cache_ttl > 0:
-        cache_ttl = min(cache_ttl, float(_ctx(ctx, 'status_api_compact_cache_ttl', 15.0) or 15.0))
-    refresh_requested = False
-    pool_enabled = _ctx(ctx, 'pool_enabled', False)
-    progress = _ctx(ctx, 'get_pool_probe_progress', lambda: {})() if pool_enabled else {}
-    pool_probe_running = _pool_probe_running(progress)
-    pool_probe_paused = _pool_probe_paused(ctx, progress) if pool_enabled else False
-    cache_getter = _ctx(ctx, 'get_status_api_cache')
-    if cache_ttl > 0 and cache_getter and not pool_probe_running and not pool_probe_paused:
+    ttl = float(_ctx(ctx, 'status_api_cache_ttl', 0) or 0)
+    if compact:
+        ttl = min(ttl, float(_ctx(ctx, 'status_api_compact_cache_ttl', 15.0) or 15.0))
+    pool = _ctx(ctx, 'pool_enabled', False)
+    progress = _ctx(ctx, 'get_pool_probe_progress', lambda: {})() if pool else {}
+    running = _pool_probe_running(progress)
+    paused = _pool_probe_paused(ctx, progress) if pool else False
+    getter = _ctx(ctx, 'get_status_api_cache')
+    if ttl > 0 and getter and not running and not paused:
         try:
-            cached = cache_getter(cache_key)
+            cached = getter(cache_key)
         except TypeError:
-            cached = cache_getter()
-        if (
-            isinstance(cached, dict) and
-            cached.get('payload') is not None and
-            0 <= now - float(cached.get('timestamp') or 0) < cache_ttl
-        ):
-            return _guard_status_payload(ctx, cached['payload'])
+            cached = getter()
+        if (isinstance(cached, dict) and cached.get('payload') is not None
+                and 0 <= now - float(cached.get('timestamp') or 0) < ttl):
+            return cached['payload'], None
+    return None, (now, ttl, pool, progress, running, paused)
 
+
+def _status_pending(ctx, compact, lite):
+    progress = _ctx(ctx, 'get_pool_probe_progress', lambda: {})() if _ctx(ctx, 'pool_enabled') else {}
+    result = {
+        'web': _ctx(ctx, 'placeholder_web_status_snapshot', dict)(),
+        'protocols': {}, 'pool_summary': None if compact else {},
+        'pool_probe_running': _pool_probe_running(progress),
+        'pool_probe_paused': _pool_probe_paused(ctx, progress) if _ctx(ctx, 'pool_enabled') else False,
+        'pool_probe_progress': progress, 'status_pending': True,
+    }
+    if not lite:
+        result['router_health'] = {}
+    return result
+
+
+def _read_status(ctx, cache_key, compact, lite):
+    # Serialize misses only. Even a cache hit must refresh polling/owner
+    # evidence; never run that work while holding the per-variant lock.
+    lock = (_ctx(ctx, 'status_build_locks') or {}).get(cache_key)
+    revision = _call(ctx, 'status_cache_revision')
+    payload, inputs = _status_inputs(ctx, cache_key, compact)
+    if payload is None:
+        acquired = lock is not None and lock.acquire(timeout=1.0)
+        try:
+            if lock is not None:
+                revision = _call(ctx, 'status_cache_revision')
+                payload, inputs = _status_inputs(ctx, cache_key, compact)
+            if payload is None and (lock is None or acquired):
+                payload = _build_status(ctx, cache_key, compact, lite, revision, *inputs)
+        finally:
+            if acquired:
+                lock.release()
+    if payload is None or revision is not _call(ctx, 'status_cache_revision'):
+        return _status_pending(ctx, compact, lite)
+    guarded = _guard_status_payload(ctx, payload)
+    if revision is not _call(ctx, 'status_cache_revision'):
+        return _status_pending(ctx, compact, lite)
+    return guarded
+
+
+def _build_status(ctx, cache_key, compact, lite, revision, now, cache_ttl,
+                  pool_enabled, progress, pool_probe_running, pool_probe_paused):
+    refresh_requested = False
     command_state_getter = _ctx(ctx, 'get_web_command_state')
     try:
         web_command_running = bool(command_state_getter and command_state_getter().get('running'))
     except Exception:
         web_command_running = False
     current_keys = _ctx(ctx, 'load_current_keys')()
-    snapshot = _ctx(ctx, 'cached_status_snapshot')(current_keys)
+    reader = _ctx(ctx, 'compact_status_snapshot') if compact else None
+    snapshot = (reader or _ctx(ctx, 'cached_status_snapshot'))(current_keys)
     pool_probe_locked = _ctx(ctx, 'pool_probe_locked', lambda: False)
     if snapshot is None:
         stale_snapshot = _ctx(ctx, 'stale_status_snapshot')
@@ -180,7 +219,7 @@ def _read_status(ctx, cache_key, compact, lite, *, store):
             'pool_probe_paused': False,
             'pool_probe_progress': {},
         })
-        return _guard_status_payload(ctx, payload)
+        return payload
 
     payload.update({
         'pool_summary': None if compact else _ctx(ctx, 'pool_status_summary')(current_keys),
@@ -189,9 +228,8 @@ def _read_status(ctx, cache_key, compact, lite, *, store):
         'pool_probe_progress': progress,
         'timestamp': now,
     })
-    payload = _guard_status_payload(ctx, payload)
     cache_store = _ctx(ctx, 'store_status_api_cache')
-    if store and cache_ttl > 0 and cache_store and not pool_probe_running and not pool_probe_paused:
+    if cache_ttl > 0 and cache_store and not pool_probe_running and not pool_probe_paused:
         if revision is not None:
             cache_store(payload, now, cache_key, revision=revision)
         else:

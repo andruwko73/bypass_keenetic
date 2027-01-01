@@ -780,6 +780,58 @@ def _runtime_cleanup_pairs_for_issue(issue, target_protocol):
     return pairs
 
 
+def _runtime_pair_deletions(pair, members):
+    loser_members = members.get(pair['loser_set'], set())
+    winner_members = members.get(pair['winner_set'], set())
+    loser_priority = members.get(_runtime_priority_set(pair['loser_route'], pair['kind']), set())
+    winner_priority = members.get(_runtime_priority_set(pair['winner_route'], pair['kind']), set())
+    delete_members = _runtime_overlapping_loser_members(
+        loser_members,
+        winner_members,
+        loser_priority_members=loser_priority,
+        winner_priority_members=winner_priority,
+    )
+    service_networks = pair.get('service_networks')
+    if service_networks is not None:
+        delete_members = [
+            member for member in delete_members
+            if _runtime_network_overlaps_any(_runtime_ip_network(member), service_networks)
+        ]
+    return delete_members
+
+
+def _independent_vless_batch(plans, read_members, delete_batch, check_routes):
+    # The two families have disjoint members and read-only priority sets.
+    # Don't reorder dependent plans, mixed targets or non-host operations.
+    if len(plans) != 2 or {p['kind'] for p in plans} != {'tcp', 'udp'}:
+        return None
+    first = plans[0]
+    routes = (first['winner_route'], first['loser_route'])
+    if set(routes) != {PROTOCOL_ROUTES['vless'], PROTOCOL_ROUTES['vless2']} or any(
+            p['service_networks'] is not None or (p['winner_route'], p['loser_route']) != routes for p in plans):
+        return None
+    required = {p[role + '_set'] for p in plans for role in ('winner', 'loser')}
+    if len(required) != 4:
+        return None
+    required.update(_runtime_priority_set(route, kind) for route in routes for kind in ('tcp', 'udp'))
+    members = read_members(required, planning=True)
+    groups = [(p['loser_set'], _runtime_pair_deletions(p, members)) for p in plans]
+    if (not all(values for _, values in groups) or sum(len(values) for _, values in groups) > 32
+            or any('/' in v or ':' in v for _, values in groups for v in values)):
+        return None
+    read_members(required)  # Revalidate the entire input immediately before the one write.
+    if not check_routes():
+        raise RuntimeError('route assignments changed during cleanup')
+    ok = delete_batch(None, groups)
+    results = []
+    for pair, (_, values) in zip(plans, groups):
+        count = len(values)
+        item = dict(pair, overlap_members=count, deleted_members=count if ok else 0, failed_members=0 if ok else count)
+        item.pop('service_networks', None)
+        results.append(item)
+    return results
+
+
 def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=False, check_routes=None,
                                   delete_batch=None, read_members=None):
     import route_intersections
@@ -793,22 +845,7 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=Fa
     members = read_members(required) if read_members else route_intersections.read_runtime_ipset_members_map(
         required, run_command=run_command, strict=strict,
     )
-    loser_members = members.get(loser_set, set())
-    winner_members = members.get(winner_set, set())
-    loser_priority = members.get(loser_priority_set, set())
-    winner_priority = members.get(winner_priority_set, set())
-    delete_members = _runtime_overlapping_loser_members(
-        loser_members,
-        winner_members,
-        loser_priority_members=loser_priority,
-        winner_priority_members=winner_priority,
-    )
-    service_networks = pair.get('service_networks')
-    if service_networks is not None:
-        delete_members = [
-            member for member in delete_members
-            if _runtime_network_overlaps_any(_runtime_ip_network(member), service_networks)
-        ]
+    delete_members = _runtime_pair_deletions(pair, members)
     deleted = 0
     failed = 0
     # Check the targets again after reading the live pair. An edit must
@@ -909,17 +946,37 @@ def verified_route_digest(text, names):
     return hashlib.sha256(text.encode('ascii')).hexdigest(), filtered.hexdigest(), hashlib.sha256(stream.encode('ascii')).hexdigest()
 
 
-def repeated_host_rows(initial, verified, deleted):
-    """A hint for the identical input only. Never persist a delete list."""
+def repeated_host_rows(initial, verified, deleted, names=None):
+    """Bounded hints for revalidation in the scheduler. Never persist them."""
     import hashlib
     if not 0 < deleted <= 32 or len(initial) > 524288 or not initial.isascii():
         return None
     if not initial.endswith('\n') or not verified.endswith('\n'):
         return None
-    after = iter(verified.splitlines(keepends=True))
+    extra = ()
+    left, right = initial, verified
+    if names:
+        # Position hints are safe only on exact byte matches. For a changed
+        # input retain bounded identities, never positions from a previous set.
+        if len(verified) > 524288 or not verified.isascii():
+            return None
+        import re
+        wanted = set(names)
+        if not set(_runtime_set_index()) <= wanted:
+            return None
+        # Ignore only foreign member lines. All headers stay part of the proof.
+        headers = re.findall(r'^create ([^ \n]+) ', initial, re.M)
+        if not wanted.issubset(headers) or len(set(headers)) != len(headers):
+            return None
+        if set(headers) - wanted:
+            foreign = re.compile(r'^add (?!(' + '|'.join(map(re.escape, wanted)) + r') )[^\n]+\n', re.M)
+            left = foreign.sub('', initial)
+            right = foreign.sub('', verified)
+    after = iter(right.splitlines(keepends=True))
     expected = next(after, None)
     rows = []
-    for number, line in enumerate(initial.splitlines(keepends=True), 1):
+    identities = []
+    for number, line in enumerate(left.splitlines(keepends=True), 1):
         if line == expected:
             expected = next(after, None)
             continue
@@ -929,10 +986,20 @@ def repeated_host_rows(initial, verified, deleted):
                 '/' in fields[2] or len(rows) >= deleted):
             return None
         rows.append(str(number))
+        if names:
+            import socket
+            try:
+                socket.inet_pton(socket.AF_INET, fields[2])
+            except (ValueError, OSError):
+                return None
+            identities.append(fields[1] + ':' + fields[2])
     if expected is not None or len(rows) != deleted:
         return None
-    return (hashlib.sha256(initial.encode()).hexdigest(),
-            hashlib.sha256(verified.encode()).hexdigest(), ','.join(rows))
+    if names:
+        headers = ''.join(re.findall(r'^create [^\n]+\n', left, re.M))
+        extra = (hashlib.sha256(headers.encode()).hexdigest(), ','.join(identities))
+    raw = hashlib.sha256(initial.encode()).hexdigest() if left == initial and right == verified else '-'
+    return (raw, hashlib.sha256(verified.encode()).hexdigest(), ','.join(rows)) + extra
 
 
 def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None):
@@ -998,29 +1065,32 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
 
     def delete_batch(name, members):
         nonlocal changed, previous
-        items = [('add', name, member) for member in members]
-        if (changed or not expected or name not in _runtime_set_index() or
-                any(row[2] not in expected[1].get(name, ()) or _runtime_ip_network(row[2]) is None or
-                    row[2].split() != [row[2]] or '%' in row[2] for row in items)):
+        groups = members if name is None else [(name, members)]
+        index = _runtime_set_index()
+        if (changed or not expected or any(group not in index for group, _ in groups) or
+                any(v not in expected[1].get(group, ()) or _runtime_ip_network(v) is None or
+                    v.split() != [v] or '%' in v for group, values in groups for v in values)):
             changed = True
             return False
-        commands = ''.join(f'del {name} {member}\n' for member in members)
+        commands = ''.join(f'del {group} {v}\n' for group, values in groups for v in values)
         result = run_command(['ipset', 'restore'], input=commands, text=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
         if result.returncode:
             changed = True
             return False
-        expected[1][name].difference_update(members)
+        for group, values in groups:
+            expected[1][group].difference_update(values)
         previous = None
         return True
 
-    def read_members(required):
+    def read_members(required, *, planning=False):
         # Each call must read the live sets through tracked. Only the first
         # analysis may use the scheduler input. Never cache a delete plan.
-        result = tracked(['ipset', 'save'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         text=True, timeout=3, check=False)
-        if result.returncode or not result.stdout or not expected:
-            raise RuntimeError('ipset snapshot unavailable')
+        if not planning:
+            result = tracked(['ipset', 'save'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=3, check=False)
+            if result.returncode or not result.stdout or not expected:
+                raise RuntimeError('ipset snapshot unavailable')
         members = expected[1]
         requested = {name for name in required if name}
         missing = requested - members.keys()
@@ -1120,7 +1190,10 @@ def cleanup_runtime_service_route_intersections(
     def routes_unchanged():
         return route_entries == _read_all_routes(unblock_dir)
 
-    applied = [
+    applied = None
+    if strict and read_members and delete_batch and report.get('issues'):
+        applied = _independent_vless_batch(pair_plans, read_members, delete_batch, routes_unchanged)
+    applied = applied or [
         _delete_runtime_pair_overlaps(
             pair, run_command=run_command, strict=strict,
             check_routes=routes_unchanged if strict else None, delete_batch=delete_batch, read_members=read_members,

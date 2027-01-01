@@ -7351,7 +7351,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert '_placeholder_status_snapshot(current_keys, include_pool_details=False)' in source
     assert 'def _status_snapshot_has_custom_services(snapshot):' in source
     assert 'if cached is not None and not _status_snapshot_has_custom_services(cached):' in source
-    assert "_active_mode_status_snapshot_from_base(\n            current_keys,\n            _placeholder_status_snapshot(current_keys, include_pool_details=True)," in source
+    assert "_active_mode_status_snapshot_from_base(\n            current_keys,\n            {'protocols': {}}," in source
     assert 'if not pool_enabled:\n            status_refresh_pending = False' not in source
     assert 'def _web_light_pool_summary' not in source
     assert 'def _light_pool_status_summary(current_keys, key_pools, key_probe_cache, custom_checks=None)' in source

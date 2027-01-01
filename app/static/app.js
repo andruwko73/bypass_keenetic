@@ -3186,7 +3186,7 @@
                 .then(function(response) { return response.json(); })
                 .then(function(payload) {
                     if (payload.ok === false || document.hidden) return;
-                    const pending = updateWebStatus(payload);
+                    const pending = payload.status_pending || updateWebStatus(payload);
                     if (pending) {
                         statusPollUntil = Math.max(statusPollUntil, Date.now() + 30000);
                     } else {

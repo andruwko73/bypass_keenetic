@@ -2205,3 +2205,102 @@ redirect_signature layout || exit 1
         (nat, allow, skip.replace(' -o ', ' -i ')),
     ]:
         assert scan(mapping, forward, extra)[0] != layout
+
+
+@pytest.mark.parametrize('case,expected', [
+    ('timeout', '0 1'), ('reorder', '0 1'), ('unrelated', '0 1'),
+    ('header', '1 0'), ('lost', '1 0'), ('nomatch', '1 0'), ('policy', '1 0'),
+    ('winner', '1 0'), ('repair', '1 0'), ('race', '1 0'), ('post', '3 1'),
+    ('restore', '3 1'), ('priority', '1 0'), ('deadline', '1 0'),
+])
+def test_changed_snapshot_uses_current_host_identity_only(tmp_path, case, expected):
+    a, b = 'unblockvless', 'unblockvless2'
+    ip = '192.0.2.3'
+    new = '198.51.100.5'
+    foreign = 'create extra hash:ip timeout 20\nadd extra 203.0.113.3 timeout '
+    first = dump({a: [ip], b: [ip]}) + foreign + '19\n'
+    checked = dump({a: [ip]}) + foreign + '18\n'
+    before, after, rows, headers, pairs = service_routes.repeated_host_rows(first, checked, 1, SETS)
+    assert pairs == b + ':' + ip
+    assert not service_routes.repeated_host_rows(first, checked, 33, SETS)
+    assert not service_routes.repeated_host_rows(first, checked, 1, SETS + ['absent'])
+    scan = dump({a: [ip], b: [new, ip]}) + foreign + '14\n'
+    if case == 'reorder':
+        scan = dump({a: [ip], b: [ip, new]}) + foreign + '12\n'
+    if case == 'timeout':
+        scan = first.replace('19\n', '15\n')
+    if case == 'winner':
+        scan = scan.replace('add ' + a + ' ' + ip + '\n', '')
+    if case == 'header':
+        scan = scan.replace('hash:net', 'hash:ip')
+    if case == 'nomatch':
+        scan = scan.replace(new, new + ' nomatch')
+    if case == 'lost':
+        scan = scan.replace('create ' + a + ' hash:net family inet\n', '')
+    if case == 'repair':
+        (tmp_path / 'repair').mkdir()
+    (tmp_path / 'scan').write_bytes(scan.encode())
+    (tmp_path / 'next').write_bytes(scan.replace('add ' + b + ' ' + ip + '\n', '').encode())
+    fn = SCHED[SCHED.index('try_repeated_overlap()'):SCHED.index('run_service_runtime_dedupe()')]
+    result = run(tmp_path, fn.replace('ulimit -f 1024', ':') + f"""
+RUNTIME_DEDUPE_LOCK_DIR=. REDIRECT_LOCK_DIR=./repair ROUTE_IPSET_SIGNATURE_SETS='{' '.join(SETS)}'
+repeat_rows={rows} repeat_before={before} repeat_after={after} repeat_headers={headers} repeat_pairs={pairs}
+repeat_code=valid policy_before=valid repeat_ts=1 now=2 DEDUP_FORCE_INTERVAL_SECONDS=900
+repeat_result=final last_signature=final repeat_source=input dedupe_input=input
+mode={case}
+[ "$mode" != deadline ] || now=901
+[ "$mode" != priority ] || dedupe_input=new
+stage_mark() {{ :; }}
+unblock_ipset_running() {{ return 1; }}
+repeat_policy() {{ if [ "$mode" = policy ]; then echo new; else echo valid; fi; }}
+ipset() {{
+    if [ "$1" = restore ]; then
+        cat > applied
+        [ "$mode" != restore ]
+    elif [ -e applied ]; then
+        sed 's/timeout 14$/timeout 10/' next
+        if [ "$mode" = post ]; then echo 'add unblockvless 192.0.2.8'; fi
+    else
+        cat scan
+        if [ "$mode" = race ]; then echo 'add unblockvless 192.0.2.8'; fi
+    fi
+}}
+try_repeated_overlap
+status=$?
+applied=0
+[ ! -e applied ] || applied=1
+echo "$status $applied"
+""")
+    assert result == [expected]
+    if expected.endswith(' 1'):
+        assert (tmp_path / 'applied').read_text().splitlines() == ['del ' + b + ' ' + ip]
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_tcp_udp_single_restore_still_verifies_both(monkeypatch, partial):
+    data = {p: set() for p in service_routes.PROTOCOL_ROUTES}
+    data['vless'] = set(service_routes.service_route_entries('telegram'))
+    data['vless-2'] = set(service_routes.service_route_entries('youtube'))
+    monkeypatch.setattr(service_routes, '_read_all_routes', lambda *a, **k: data)
+    addr = ['149.154.167.51']
+    raw = dump({n: addr for n in ('unblockvless', 'unblockvless2', 'unblockvlessudp', 'unblockvless2udp')})
+    current, calls = raw, []
+
+    def command(argv, **kwargs):
+        nonlocal current
+        calls.append(argv[1])
+        if argv[1] == 'save':
+            return SimpleNamespace(returncode=0, stdout=current)
+        rows = kwargs['input'].splitlines()
+        assert sorted(rows) == ['del unblockvless2 ' + addr[0], 'del unblockvless2udp ' + addr[0]]
+        for row in rows[:1 if partial else None]:
+            current = current.replace('add ' + row[4:] + '\n', '')
+        return SimpleNamespace(returncode=0)
+
+    result, checked = service_routes.verified_runtime_cleanup(SETS, initial=raw, run_command=command)
+    assert calls == ['save', 'restore', 'save']
+    if partial:
+        assert checked is None
+    else:
+        assert result['deleted_members'] == 2
+        assert checked == dump({'unblockvless': addr, 'unblockvlessudp': addr})

@@ -45,7 +45,8 @@ def _store_last_owner(state_path, protocol):
     if protocol not in ROUTE_PROTOCOLS or not state_path:
         return
     directory = os.path.dirname(state_path)
-    temporary_path = f'{state_path}.tmp.{os.getpid()}'
+    from threading import get_ident
+    temporary_path = f'{state_path}.tmp.{os.getpid()}.{get_ident()}'
     try:
         if directory:
             os.makedirs(directory, exist_ok=True)
@@ -59,7 +60,7 @@ def _store_last_owner(state_path, protocol):
             pass
 
 
-def resolve_youtube_route_owner(*, unblock_dir=UNBLOCK_DIR, state_path=STATE_PATH):
+def resolve_youtube_route_owner(*, unblock_dir=UNBLOCK_DIR, state_path=STATE_PATH, persist=True):
     """Resolve YouTube ownership without guessing a protocol.
 
     A unique complete or partial owner becomes the last confirmed owner.  If a
@@ -82,12 +83,14 @@ def resolve_youtube_route_owner(*, unblock_dir=UNBLOCK_DIR, state_path=STATE_PAT
 
     complete = [protocol for matched, protocol in coverage if matched == len(expected)]
     if len(complete) == 1:
-        _store_last_owner(state_path, complete[0])
+        if persist and _read_last_owner(state_path) != complete[0]:
+            _store_last_owner(state_path, complete[0])
         return {'protocol': complete[0], 'source': 'complete'}
     best_count = max((matched for matched, _protocol in coverage), default=0)
     best = [protocol for matched, protocol in coverage if matched == best_count and matched > 0]
     if len(best) == 1:
-        _store_last_owner(state_path, best[0])
+        if persist and _read_last_owner(state_path) != best[0]:
+            _store_last_owner(state_path, best[0])
         return {'protocol': best[0], 'source': 'partial'}
     previous = _read_last_owner(state_path)
     if previous:
