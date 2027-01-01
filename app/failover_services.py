@@ -28,6 +28,43 @@ def claim_stalled_probe_fallback(clock=time.monotonic):
     return True
 
 
+class ScreenedCandidate:
+    """One successful full Telegram screen, local to one serialized attempt."""
+    def __init__(self, proto, key, revision, original, deadline, authenticated, ticket=None):
+        self.ticket = ticket
+        self.identity = (proto, key, revision, authenticated)
+        self.original = original
+        self.pool_digest = self.contract_inputs = None
+        now = time.monotonic()
+        self.expires = now + 8
+        self.stop = deadline - 20
+
+    def member(self, path):
+        # Re-read under the pool lock. Never authorize from a recovery file
+        # or a timestamp if the active pool is missing or malformed.
+        from key_pool_store import normalize_key_pools
+        raw = Path(path).read_bytes()
+        digest = hashlib.sha256(raw).digest()
+        if digest != self.pool_digest:
+            value = json.loads(raw.decode('utf-8'))
+            proto, key = self.identity[:2]
+            if not isinstance(value, dict) or key not in normalize_key_pools(value).get(proto, ()):
+                return False
+            self.pool_digest = digest
+        return True
+
+    def remaining(self):
+        return self.stop - time.monotonic()
+
+    def matches(self, proto, key, contract, authenticated):
+        return (self.remaining() > 0 and contract.get('telegram') is True and
+                self.identity == (proto, key, contract.get('revision'), authenticated))
+
+    def consume(self):
+        expires, self.expires = self.expires, 0
+        return time.monotonic() < expires and self.remaining() > 0
+
+
 def service_label(service):
     return {'chatgpt_services': 'ChatGPT / Codex', 'discord': 'Discord',
             'meta': 'Instagram / Facebook', 'telegram': 'Telegram', 'youtube': 'YouTube',
@@ -71,19 +108,27 @@ def build_contracts(checks, routes, *, telegram_proto='', youtube_proto=''):
     policies = {p: compile_route_entries(entries) for p, entries in routes.items()}
     result = {p: {'custom': [], 'telegram': p == telegram_proto,
                   'youtube': p == youtube_proto} for p in PROTOCOL_ROUTE_NAMES}
+    # Only reuse within this exact policy snapshot. Preserve order, duplicate
+    # URLs and all owners of shared targets.
+    owners = {}
     for check in checks:
         targets = check.get('urls') or [check.get('url', '')]
+        for url in targets:
+            if url not in owners:
+                owners[url] = target_owners(url, policies)
         for proto in result:
-            selected = [url for url in targets if proto in target_owners(url, policies)]
+            selected = [url for url in targets if proto in owners[url]]
             if selected:
                 item = dict(check, url=selected[0], urls=selected)
                 result[proto]['custom'].append(item)
     revision = signature({'checks': checks, 'routes': {p: sorted(v) for p, v in routes.items()},
                           'telegram': telegram_proto, 'youtube': youtube_proto})
+    legacy_signature = custom_checks_signature(checks)
+    legacy_checks = {c['id']: check_signature(c) for c in checks}
     for contract in result.values():
         contract['revision'] = revision
-        contract['legacy_signature'] = custom_checks_signature(checks)
-        contract['legacy_checks'] = {c['id']: check_signature(c) for c in checks}
+        contract['legacy_signature'] = legacy_signature
+        contract['legacy_checks'] = legacy_checks.copy()
     return result
 
 
@@ -174,7 +219,7 @@ class RouteRecoveryGate:
             return now >= self._rejected.get((proto, key_id), 0)
 
 
-def load_contracts(checks, *, telegram_proto='', youtube_proto='', unblock_dir='/opt/etc/unblock'):
+def load_contracts(checks, *, telegram_proto='', youtube_proto='', unblock_dir='/opt/etc/unblock', memo=None):
     routes = {}
     for proto, route in PROTOCOL_ROUTE_NAMES.items():
         path = Path(unblock_dir, route + '.txt')
@@ -182,7 +227,15 @@ def load_contracts(checks, *, telegram_proto='', youtube_proto='', unblock_dir='
             routes[proto] = path.read_text(encoding='utf-8').splitlines()
         except FileNotFoundError:
             routes[proto] = []
-    return build_contracts(checks, routes, telegram_proto=telegram_proto, youtube_proto=youtube_proto)
+    if memo is not None:
+        from copy import deepcopy
+        inputs = (signature(checks), routes, telegram_proto, youtube_proto)
+        if memo.contract_inputs == inputs:
+            return deepcopy(memo.contracts)
+    result = build_contracts(checks, routes, telegram_proto=telegram_proto, youtube_proto=youtube_proto)
+    if memo is not None:
+        memo.contracts, memo.contract_inputs = deepcopy(result), inputs
+    return result
 
 
 def candidate_priority(entry, contract, now):

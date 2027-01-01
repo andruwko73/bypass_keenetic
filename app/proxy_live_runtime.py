@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 
 from proxy_apply_attestation import AttestationStore
-from proxy_apply_coordinator import StaleApply, _atomic_json, core_process_identity
+from proxy_apply_coordinator import recovery_phase, StaleApply, _atomic_json, core_process_identity
 from proxy_apply_plan import ChangeKind, PlanAction, classify_config_change, config_fingerprint, plan_proxy_apply
 from proxy_apply_state import ApplyFileBundle, ApplyStateError, _regular
 from proxy_apply_result import ApplyRequirement
@@ -130,6 +130,7 @@ class ProxyLiveRuntime:
         return (disk is not None and json.loads(disk) == self.config_for_load(logical) and
                 state['observed'] == self._observe(state['targets']))
 
+    @recovery_phase('attest')
     def require_confirmed(self, current):
         """Never translate failed observation/I/O into permission to restart."""
         self._owned()
@@ -344,6 +345,7 @@ class ProxyLiveRuntime:
         self.coordinator.recover_abandoned_manual(minimum_generation=(state or {}).get('generation', 0))
         return result
 
+    @recovery_phase('retire')
     def _detach_previous(self, state, target, ticket):
         """Detach a qualified idle-or-active handler without calling Close.
 
@@ -407,6 +409,7 @@ class ProxyLiveRuntime:
     # Manual hot changes share the same authoritative read as automatic ones.
     confirm_manual_on_apply = True
 
+    @recovery_phase('apply')
     def try_apply(self, protocol, key, *, current, desired, ticket, verify, precheck,
                   require_health=True, recover_manual=None):
         """Return a completed mode or an explicit common-core restart requirement.
@@ -511,6 +514,7 @@ class ProxyLiveRuntime:
                 'process_identity': identity, 'generation': ticket.generation,
             })
 
+        @recovery_phase('persist')
         def persist(target):
             new_state = deepcopy(state)
             new_state.update(logical=desired, fingerprint=config_fingerprint(desired),

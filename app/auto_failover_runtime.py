@@ -461,14 +461,8 @@ def attempt_auto_failover(
                     _clear_forced_recovery(state)
                     log(f'Auto-failover: {exc}')
                     return False
-                record_key_probe(
-                    proto,
-                    key_value,
-                    tg_ok=False,
-                    yt_ok=None,
-                    verification_kind='runtime',
-                    allow_recent_success_downgrade=True,
-                )
+                # A local installation/verification error is not evidence
+                # of a Telegram outage on the candidate.
                 log(f'Auto-failover: ошибка установки {proto} ключа; пробуем следующий кандидат: {exc}')
                 if not restore_original_key():
                     return False
@@ -492,16 +486,13 @@ def attempt_auto_failover(
                         read_timeout=max(float(read_timeout or 0), 8.0),
                     )
             except Exception as exc:
-                confirm_ok, confirm_message = False, f'candidate activation failed: {exc}'
+                confirm_ok, confirm_message = None, f'candidate activation failed: {exc}'
             if confirm_ok is not True:
-                record_key_probe(
-                    proto,
-                    key_value,
-                    tg_ok=False,
-                    yt_ok=None,
-                    verification_kind='runtime',
-                    allow_recent_success_downgrade=True,
-                )
+                if confirm_ok is False:
+                    record_key_probe(
+                        proto, key_value, tg_ok=False, yt_ok=None,
+                        verification_kind='runtime', allow_recent_success_downgrade=True,
+                    )
                 status = 'unavailable' if confirm_ok is None else 'failed'
                 log(
                     f'Auto-failover: candidate {proto} passed temporary Xray screening but {status} '
@@ -554,8 +545,8 @@ def attempt_auto_failover(
             state['last_attempt'] = time_provider()
             decision('skip', 'Auto-failover: нет кандидата с подтверждёнными сервисами маршрута; текущий ключ сохранён.')
             return False
-        if not restore_original_key():
-            return False
+        # Every rejected attempt has already restored the old route before
+        # continuing. Reapplying it here would run another disk transaction.
         log(
             f'Auto-failover: {attempted_candidates} candidate(s) did not pass confirmation on the permanent proxy; '
             f'previous {proxy_mode} configuration restored without marking it working.'

@@ -132,11 +132,11 @@ def test_both_automations_confirm_route_services_before_commit():
 
 
 @pytest.mark.parametrize('proto', PROTOCOLS)
-@pytest.mark.parametrize('outcome', ['reject','unknown','success','stale','exception'])
+@pytest.mark.parametrize('outcome', ['reject','unknown','success','stale','exception','no_primary','failed_primary'])
 def test_permanent_service_guard_restores_without_falsifying_telegram(proto,outcome):
     state={'last_ok':0,'last_fail':1,'last_attempt':0,'in_progress':False}
     installed=[];records=[];audit=[]
-    value={'reject':False,'unknown':None,'success':True,'stale':True,'exception':None}[outcome]
+    value={'reject':False,'unknown':None,'success':True,'stale':True,'exception':None}.get(outcome)
     def confirm(*args):
         if outcome=='exception':raise RuntimeError('worker failed')
         return value,'service guard'
@@ -150,7 +150,7 @@ def test_permanent_service_guard_restores_without_falsifying_telegram(proto,outc
         update_proxy=lambda p:(True,''),set_active_key=lambda *a:None,
         record_key_probe=lambda *a,**k:records.append(k),log=lambda m:None,
         grace_seconds=10,switch_cooldown_seconds=30,time_provider=lambda:20,
-        confirm_candidate=lambda *a:(True,'telegram works'),
+        confirm_candidate=lambda *a:({'no_primary': None, 'failed_primary': False}.get(outcome, True),'fixture'),
         confirm_services=confirm,
         candidate_still_valid=lambda *a:outcome!='stale',
         audit_key_switch=lambda *a:audit.append(a),
@@ -158,8 +158,8 @@ def test_permanent_service_guard_restores_without_falsifying_telegram(proto,outc
     assert result is (outcome=='success')
     if outcome=='stale':assert installed==[]
     elif outcome=='success':assert installed==['candidate'] and audit
-    else:assert installed[0:2]==['candidate','original'] and not audit
-    assert not any(row.get('tg_ok') is False for row in records)
+    else:assert installed==['candidate','original'] and not audit
+    assert any(row.get('tg_ok') is False for row in records) == (outcome == 'failed_primary')
 
 
 def bot_function(name, env):
@@ -209,3 +209,96 @@ def test_recent_telegram_does_not_hide_new_custom_failure():
     probe_cache.update_key_probe_cache_entry(cache,'vless','fixture',key_id='id',
         custom={'chatgpt_services':False},custom_checks=[CHECK],now=10001)
     assert cache['id']['custom']['chatgpt_services'] is False
+
+
+def test_operation_scope_checks_inputs_and_ttl(tmp_path, monkeypatch):
+    clock = [100.]
+    monkeypatch.setattr(policy.time, 'monotonic', lambda: clock[0])
+    proof = policy.ScreenedCandidate('vless', 'candidate', 'r', 'old', 220, True)
+    route = dict(telegram=True, revision='r')
+    assert proof.matches('vless', 'candidate', route, True)
+    assert not proof.matches('vless', 'candidate', dict(route, revision='s'), True)
+    assert not proof.matches('vless2', 'candidate', route, True)
+    assert not proof.matches('vless', 'other', route, True)
+    assert not proof.matches('vless', 'candidate', route, False)
+    assert proof.consume() and not proof.consume()
+    expired = policy.ScreenedCandidate('vless', 'candidate', 'r', 'old', 220, True)
+    clock[0] += 9
+    assert not expired.consume()
+    pools = tmp_path / 'pool.json'
+    pools.write_text(json.dumps({'vless': ['candidate']}))
+    assert proof.member(pools)
+    pools.write_text(json.dumps({'vless': ['different']}))
+    assert not proof.member(pools)
+    pools.write_text('[]')
+    assert not proof.member(pools)
+    clock[0] = 200
+    assert not proof.matches('vless', 'candidate', route, True)
+
+
+def test_shared_targets_and_unchanged_input_only(tmp_path, monkeypatch):
+    seen = []
+    owners = policy.target_owners
+    monkeypatch.setattr(policy, 'target_owners', lambda u, p: seen.append(u) or owners(u, p))
+    proof = policy.ScreenedCandidate('vless', 'candidate', 'r', 'old', 220, True)
+    def load():
+        return policy.load_contracts([CHECK, CHECK], memo=proof, unblock_dir=tmp_path)
+    paths = [tmp_path / (policy.PROTOCOL_ROUTE_NAMES[p] + '.txt') for p in ('vless', 'vless2')]
+    for path in paths:
+        path.write_text('chat.example.invalid')
+    first = load()
+    assert first['vless']['custom'] == first['vless2']['custom']
+    assert len(first['vless']['custom']) == 2
+    first['vless']['telegram'] = True
+    assert not load()['vless']['telegram']
+    assert seen == [CHECK['url']]
+    paths[0].write_text('edit.example.invalid')
+    changed = load()
+    assert not changed['vless']['custom'] and changed['vless2']['custom']
+    assert first['vless']['revision'] != changed['vless']['revision']
+
+
+def test_optional_work_yields_only_until_deadline():
+    env = dict(_chatgpt_failover_states={})
+    retry = bot_function('_maintenance_retry_at', env)
+    assert retry('subscription auto refresh', 10, 11, 60, 13) == 13
+    assert retry('subscription auto refresh', 10, 19, 60, 23) == 20
+    assert retry('subscription auto refresh', 10, 20, 60, 23) is None
+    assert retry('Telegram auto-failover', 10, 11, 60, 13) is None
+    env['_chatgpt_failover_states']['vless'] = dict(failures=1)
+    assert retry('ChatGPT / Codex auto-failover', 10, 11, 60, 13) is None
+
+
+def test_one_screen_never_survives_another_intent_or_deleted_member(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    route = dict(telegram=True, revision='r')
+    ticket = object()
+    monkeypatch.setattr(policy, 'time', SimpleNamespace(monotonic=lambda: 100.0))
+    proof = policy.ScreenedCandidate('vless', 'candidate', 'r', 'old', 220, True, ticket)
+    guard = SimpleNamespace(screened=proof)
+    path = tmp_path / 'pool.json'
+    path.write_text(json.dumps({'vless': ['candidate']}))
+    env = dict(_chatgpt_failover_guard=guard, KEY_POOLS_PATH=path,
+               key_pool_lock=threading.Lock(), _load_current_keys=lambda: {'vless': 'old'},
+               _current_failover_service_contracts=lambda: {'vless': route},
+               _failover_service_contracts={('telegram', 'vless'): dict(route)},
+               _app_mode_telegram_enabled=lambda: True,
+               proxy_apply_control=SimpleNamespace(active_ticket=lambda: ticket))
+    valid = bot_function('_failover_candidate_still_valid', env)
+    select = bot_function('_live_key_precheck', env)
+    confirm = bot_function('_confirm_failover_services', env)
+    assert select('vless', 'candidate')
+    assert confirm('vless', 'candidate', 'telegram')[0] is True
+    route['revision'] = 'changed'
+    env['_failover_service_contracts'][('telegram', 'vless')] = dict(route)
+    assert not valid('vless', 'candidate')
+    route['revision'] = 'r'
+    env['_failover_service_contracts'][('telegram', 'vless')] = dict(route)
+    assert valid('vless', 'candidate')
+    path.write_text('{}')
+    assert not valid('vless', 'candidate')
+    path.write_text(json.dumps({'vless': ['candidate']}))
+    ticket = object()
+    assert not valid('vless', 'candidate')

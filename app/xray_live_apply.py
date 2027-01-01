@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from proxy_apply_coordinator import recovery_phase
+
 
 API_TAG = 'bypass-api'
 API_INBOUND = 'bypass-api-in'
@@ -153,13 +155,51 @@ def managed_config(config, *, api_port, targets=None):
     return result
 
 
+def _read_balancer_reply(data):
+    """Accept only Xray's small unary GetBalancerInfo reply, otherwise use CLI."""
+    head, _, body = data.partition(b'\r\n\r\n')
+    headers = head.lower().split(b'\r\n')
+    length = int.from_bytes(body[1:5], 'big')
+    msg = body[5:5 + length]
+    trailers = body[5 + length:].lower().splitlines()
+    if (not headers or headers[0].strip() != b'http/2 200' or
+            b'content-type: application/grpc' not in headers or body[:1] != b'\0' or
+            [v for v in trailers if v.startswith(b'grpc-status:')] != [b'grpc-status: 0'] or
+            any(v not in (b'', b'grpc-message:', b'grpc-message: ', b'grpc-status: 0') for v in trailers)):
+        raise ValueError
+
+    # command.proto: balancer(1), override(5), target(2), principle_target(6).
+    # No unknown fields, compressed messages or multi-byte lengths.
+    def field(blob, tag):
+        if len(blob) < 2 or blob[0] != tag or blob[1] >= 128 or len(blob) < 2 + blob[1]:
+            raise ValueError
+        return blob[2:2 + blob[1]], blob[2 + blob[1]:]
+
+    balancer, rest = field(msg, 10)
+    override, tail = field(balancer, 42)
+    if rest:
+        raise ValueError
+    if tail:
+        _, tail = field(tail, 50)
+        if tail:
+            raise ValueError
+    if not override:
+        return ''
+    target, rest = field(override, 18)
+    if rest or not target:
+        raise ValueError
+    return target.decode('utf8')
+
+
 class XrayApi:
     def __init__(self, binary, *, port, directory, timeout=5, run=subprocess.run):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError('Invalid API listener')
         self.binary, self.port = str(binary), port
         self.directory, self.timeout, self.run = Path(directory), timeout, run
+        self._batch = None if run is subprocess.run and os.access('/opt/bin/curl', os.X_OK) else False
 
+    @recovery_phase('cli')
     def _command(self, command, *args, config=None, validate=False):
         path = None
         try:
@@ -185,6 +225,7 @@ class XrayApi:
                 except FileNotFoundError:
                     pass
 
+    @recovery_phase('validate')
     def validate(self, config):
         self._command('', config=config, validate=True)
 
@@ -208,6 +249,52 @@ class XrayApi:
         except (ValueError, KeyError, TypeError):
             raise LiveApplyError('Xray route state is unavailable') from None
 
+    def _read_targets(self, names):
+        # Only fixed loopback reads. Keep writes and individual confirmations
+        # on Xray's CLI. Never cache a route value between observations.
+        if self._batch is not False and 2 <= len(names) <= 6:
+            try:
+                observed = self._batch_targets(names)
+                if len(observed) != len(names) or observed.keys() != set(names):
+                    raise ValueError
+            except (ValueError, OSError, subprocess.SubprocessError):
+                self._batch = False
+            else:
+                if self._batch is None:
+                    reference = {tag: self.target(tag) for tag in names}
+                    if reference != observed:
+                        self._batch = False
+                        raise LiveApplyError('Inconsistent Xray route observations')
+                    self._batch = True
+                return observed
+        return {tag: self.target(tag) for tag in names}
+
+    @recovery_phase('batch')
+    def _batch_targets(self, names):
+        url = f'http://127.0.0.1:{self.port}/xray.app.router.command.RoutingService/GetBalancerInfo'
+        with tempfile.TemporaryDirectory(dir=self.directory) as work:
+            args = ['/opt/bin/curl', '-q', '--fail-early']
+            for index, tag in enumerate(names):
+                value = tag.encode('ascii')
+                if not 1 <= len(value) < 128:
+                    raise ValueError
+                message = bytes((10, len(value))) + value
+                Path(work, f'in{index}').write_bytes(b'\0' + len(message).to_bytes(4, 'big') + message)
+                if index:
+                    args.append('--next')
+                args.extend(['--http2-prior-knowledge', '--noproxy', '*', '--proto', '=http',
+                             '-fsi', '--max-time', str(self.timeout), '--max-filesize', '1024',
+                             '-H', 'Content-Type: application/grpc', '-H', 'te: trailers',
+                             '--data-binary', f'@in{index}', '-o', f'out{index}', url])
+            self.run(args, cwd=work, check=True, timeout=self.timeout + 2,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            result = {}
+            for index, tag in enumerate(names):
+                with open(Path(work, f'out{index}'), 'rb') as reply:
+                    result[tag] = _read_balancer_reply(reply.read(2048))
+            return result
+
+    @recovery_phase('snapshot')
     def snapshot(self, balancers):
         """Private observable state. It contains credentials; never log it."""
         try:
@@ -220,7 +307,7 @@ class XrayApi:
                 'outbounds': outbounds,
                 'inbounds': sorted(inbounds, key=lambda item: item['tag']),
                 'rules': rules,
-                'targets': {tag: self.target(tag) for tag in sorted(balancers)},
+                'targets': self._read_targets(sorted(balancers)),
             }
             return state
         except (ValueError, KeyError, TypeError):
@@ -238,6 +325,7 @@ class XrayApi:
     def add(self, outbound):
         self._command('ado', config={'outbounds': [outbound]})
 
+    @recovery_phase('select')
     def select(self, balancer, target):
         self._command('bo', '-b', balancer, target)
         if self.target(balancer) != target:

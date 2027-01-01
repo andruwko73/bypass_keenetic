@@ -80,7 +80,7 @@ def _status_payload(ctx, query=''):
     params = parse_qs(query or '', keep_blank_values=True)
     compact = str((params.get('compact') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
     lite = str((params.get('lite') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
-    cache_key = 'lite' if lite else ('compact' if compact else 'full')
+    cache_key = ('lite' if compact else 'lite_full') if lite else ('compact' if compact else 'full')
     now = _ctx(ctx, 'time_provider', time.time)()
     cache_ttl = float(_ctx(ctx, 'status_api_cache_ttl', 0) or 0)
     if compact and cache_ttl > 0:

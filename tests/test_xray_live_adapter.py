@@ -198,3 +198,73 @@ def test_api_timeout_cleans_private_file(tmp_path):
     with pytest.raises(LiveApplyError):
         api.validate({'outbounds': []})
     assert not list(tmp_path.iterdir())
+
+
+def test_loopback_balancers_correlate_then_read_fresh(tmp_path):
+    targets = {'one': 'first', 'two': ''}
+    commands = []
+    def run(args, *, cwd, **kwargs):
+        commands.append(args)
+        assert args[1:3] == ['-q', '--fail-early']
+        assert args.count('--next') == 1
+        assert len([a for a in args if a.startswith('http://127.0.0.1:18001/')]) == 2
+        for i, (tag, target) in enumerate(targets.items()):
+            assert Path(cwd, 'in' + str(i)).read_bytes()[7:] == tag.encode()
+            def field(number, data):
+                return bytes([number, len(data)]) + data
+            msg = field(10, field(42, field(18, target.encode()) if target else b''))
+            head = b'HTTP/2 200\r\nContent-Type: application/grpc\r\n\r\n'
+            Path(cwd, 'out' + str(i)).write_bytes(
+                head + b'\0' + len(msg).to_bytes(4, 'big') + msg + b'grpc-status: 0\r\n')
+    api = XrayApi('fixture', port=18001, directory=tmp_path, run=run)
+    api._batch = None
+    seen = []
+    api.target = lambda name: seen.append(name) or targets[name]
+    assert api._read_targets(list(targets)) == targets
+    targets['two'] = 'second'
+    assert api._read_targets(list(targets)) == targets
+    assert seen == list(targets) and len(commands) == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_incomplete_or_mismatched_observation_never_approves_a_switch(tmp_path):
+    api = XrayApi('fixture', port=18001, directory=tmp_path, run=lambda *a, **kw: None)
+    api._batch = True
+    api.target = lambda name: name
+    assert api._read_targets(['a', 'b']) == {'a': 'a', 'b': 'b'}
+    assert api._batch is False
+    api._batch = None
+    api._batch_targets = lambda names: {'a': 'a', 'b': 'changed'}
+    with pytest.raises(LiveApplyError):
+        api._read_targets(['a', 'b'])
+    assert api._batch is False
+    assert not list(tmp_path.iterdir())
+
+
+def test_require_complete_uncompressed_grpc_reply():
+    from xray_live_apply import _read_balancer_reply
+    ok = (b'HTTP/2 200\r\ncontent-type: application/grpc\r\n\r\n'
+          b'\0\0\0\0\4\n\2*\0grpc-status: 0\r\n')
+    assert _read_balancer_reply(ok) == ''
+    for bad in (ok[:-3], ok.replace(b'200', b'403'), ok + b'extra',
+                ok.replace(b'status: 0', b'status: 1'), ok.replace(b'\4\n', b'\5\n'),
+                ok.replace(b'\n\2*', b'\n\2!'), ok.replace(b'\0', b'\1', 1)):
+        with pytest.raises(ValueError):
+            _read_balancer_reply(bad)
+
+
+def test_bounded_profile_contains_only_counters(tmp_path):
+    import json
+    from proxy_apply_coordinator import recovery_profile, recovery_phase
+    @recovery_phase('screen')
+    def check(value):
+        return value
+    with recovery_profile(tmp_path):
+        check('fake-private-argument')
+        check('again')
+    saved = (tmp_path / 'last-recovery.json').read_text()
+    assert 'fake-private-argument' not in saved
+    assert json.loads(saved)['phases']['screen'][0] == 2
+    with recovery_profile(tmp_path):
+        check('next')
+    assert json.loads((tmp_path / 'last-recovery.json').read_text())['phases']['screen'][0] == 1

@@ -143,3 +143,19 @@ def test_write_sync_still_waits_for_apply_and_persists_active_key(views):
         assert writes[0]['vless'] == ['saved-key', 'active-key']
     finally:
         writer.join(3)
+
+
+def test_lite_queries_never_share_incompatible_pool_summary():
+    from web_get_actions import _status_payload
+    for order in ((True, False), (False, True)):
+        cache, calls = {}, []
+        ctx = dict(pool_enabled=True, status_api_cache_ttl=10, time_provider=lambda: 10,
+                   get_status_api_cache=cache.get, load_current_keys=lambda: {},
+                   store_status_api_cache=lambda p, t, k: cache.update({k: dict(timestamp=t, payload=p)}),
+                   cached_status_snapshot=lambda keys: {},
+                   pool_status_summary=lambda keys: calls.append('full') or {'ok': True})
+        for compact in order * 2:
+            result = _status_payload(ctx, 'lite=1&compact=' + str(int(compact)))
+            assert 'router_health' not in result
+            assert result['pool_summary'] == (None if compact else {'ok': True})
+        assert calls == ['full']

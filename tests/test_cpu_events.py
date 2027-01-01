@@ -1702,7 +1702,8 @@ def test_scheduler_keeps_cadence_and_does_not_hold_telegram():
     clock.wait = lambda sec: setattr(clock, 't', clock.t + sec)
     urgent, planned = [], []
 
-    def retry(name, due, now, interval):
+    def retry(name, due, now, interval, busy_until):
+        assert busy_until == 0
         if name == 'optional' and now - due < 9:
             return now + 1.5
 
@@ -1716,3 +1717,40 @@ def test_scheduler_keeps_cadence_and_does_not_hold_telegram():
     env['_start_background_maintenance_thread']()
     assert urgent == [100, 160, 220, 280, 340]
     assert planned == [109, 169, 229, 289, 349]
+
+
+def test_member_only_change_requires_a_second_stable_read(tmp_path):
+    start = HOOK.index('if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&')
+    post = HOOK[start:HOOK.index('if [ "$proxy_action" = resume ]', start)]
+    source = """
+redirect_before=r3.files.net.policy.v4.v6:old:layout:ready
+redirect_failed=0
+check_reset=0
+age=""
+redirect_commit() { echo "stored $1"; }
+redirect_signature() {
+    if [ -f second ]; then
+        [ "$next" != failed ] && echo "$next"
+    else
+        touch second
+        echo "$changed"
+    fi
+}
+probe() (
+    rm -f second
+    changed=$1 next=$2 BYPASS_REDIRECT_DYNAMIC_SETS=$3
+    """ + post + """
+    exit 0
+)
+fresh=r3.files.net.policy.v4.v6:new:layout:ready
+lost=r3.files.net.policy.lost.v6:new:layout:ready
+detached=r3.files.net.policy.v4.v6:new:layout:reset
+probe "$fresh" "$fresh" 1
+probe "$fresh" "$lost" 1
+probe "$fresh" "$fresh" 0
+probe "$fresh" "$redirect_before" 1
+probe "$fresh" failed 1
+probe "$lost" "$lost" 1
+probe "$detached" "$detached" 1
+"""
+    assert run(tmp_path, source) == ['stored r3.files.net.policy.v4.v6:new:layout:ready']

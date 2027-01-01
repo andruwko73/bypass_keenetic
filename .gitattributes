@@ -9,3 +9,6 @@ S99unblock text eol=lf
 *.py text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+extras/bk_mini/*.html text eol=lf
+extras/bk_mini/*.css text eol=lf
+extras/bk_mini/*.js text eol=lf

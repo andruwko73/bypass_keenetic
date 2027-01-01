@@ -17,6 +17,56 @@ import threading
 import time
 
 
+_recovery = threading.local()
+
+
+def _clocks():
+    cpu = os.times()
+    return (time.monotonic(), time.thread_time(), cpu.children_user + cpu.children_system)
+
+
+def recovery_phase(name):
+    """Inclusive wall, thread and process-wide reaped child CPU, in ms."""
+    def decorate(fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            stats = getattr(_recovery, 'stats', None)
+            if stats is None:
+                return fn(*args, **kwargs)
+            before = _clocks()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                row = stats.setdefault(name, [0, 0, 0, 0])
+                row[0] += 1
+                for i, (a, b) in enumerate(zip(before, _clocks()), 1):
+                    row[i] += round(1000 * (b - a))
+        return run
+    return decorate
+
+
+@contextmanager
+def recovery_profile(directory):
+    """Keep one local tmpfs report per actual recovery. Never log arguments."""
+    old = getattr(_recovery, 'stats', None)
+    if not directory or os.environ.get('BYPASS_RECOVERY_PROFILE') == '0':
+        yield
+        return
+    start = time.monotonic()
+    stats = _recovery.stats = {}
+    try:
+        yield
+    finally:
+        _recovery.stats = old
+        if directory and 'screen' in stats:
+            try:
+                _atomic_json(Path(directory) / 'last-recovery.json',
+                             {'start_ms': int(start * 1000), 'end_ms': int(time.monotonic() * 1000),
+                              'phases': stats})
+            except OSError:
+                pass  # Diagnostics cannot abort a completed switch.
+
+
 class ApplyBusy(RuntimeError):
     pass
 

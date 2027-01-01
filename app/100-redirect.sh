@@ -2313,18 +2313,26 @@ if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
             redirect_commit "$redirect_after"
             exit 0
         fi
-        # A full rebuild after loss of NAT or mangle necessarily changes
-        # the postimage. Only trust a previously verified, recent layout
-        # (including chain order, IPv6 and multiplicity). Neither a new
-        # policy nor concurrent DNS or route edits can certify themselves.
-        [ -n "$age" ] && [ "$age" -lt 900 ] &&
-            [ "${last_digest##*:}" = ready ] &&
-            [ "${redirect_after%%:*}" = "${last_digest%%:*}" ] &&
-            [ "${redirect_after#*:*:}" = "${last_digest#*:*:}" ] &&
-            [ "${redirect_after%.*.*:*}" = "${redirect_before%.*.*:*}" ] || exit 0
+        # A member change alone cannot change the generated rules. If
+        # tables changed too, still require the last verified ordered layout.
+        if [ "${redirect_after%%:*}" != "${redirect_before%%:*}" ] ||
+           [ "${redirect_after#*:*:}" != "${redirect_before#*:*:}" ]; then
+            [ -n "$age" ] && [ "$age" -lt 900 ] &&
+                [ "${last_digest##*:}" = ready ] &&
+                [ "${redirect_after%%:*}" = "${last_digest%%:*}" ] &&
+                [ "${redirect_after#*:*:}" = "${last_digest#*:*:}" ] &&
+                [ "${redirect_after%.*.*:*}" = "${redirect_before%.*.*:*}" ] || exit 0
+        fi
         before_tail=${redirect_before#*:}
         after_tail=${redirect_after#*:}
-        [ "${before_tail%%:*}" = "${after_tail%%:*}" ] || exit 0
+        if [ "${before_tail%%:*}" != "${after_tail%%:*}" ]; then
+            # Never bless a moving target or a detached call graph. Re-read
+            # all inputs, both families and members under the existing lock.
+            [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+                [ "${redirect_after##*:}" = ready ] &&
+                checked_again=$(redirect_signature) &&
+                [ "$checked_again" = "$redirect_after" ] || exit 0
+        fi
     fi
     # A failed restore can leave the same detached graph on both reads.
     # Never certify a missing call graph just because the snapshot was stable.
