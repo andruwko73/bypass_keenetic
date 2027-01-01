@@ -361,15 +361,25 @@ redirect_signature() {
     set -o pipefail 2>/dev/null || exit 1
     # One ordered read. Keep the mangle digest separate so a Keenetic reset
     # does not invalidate a previously verified NAT and policy configuration.
-    # These lines are data for comparison only, never replayed as commands.
-    graph=$(iptables-save 2>/dev/null | awk \
-        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
+    # Do not split a full dump with ash wildcard substitutions. Repeated
+    # scans cost more than the two linear awk passes on large rule tables.
+    tables=$(iptables-save 2>/dev/null | awk '
         /^#/ || !NF { next }
         /^\*/ { if (opened || seen[$0]++) exit 1; opened=1; n++ }
         !opened { exit 1 }
         /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
         /^COMMIT$/ { opened=0 }
         { print }
+        END { if (!n || opened) exit 1 }
+    ') || exit 1
+    mangle=$(printf '%s\n' "$tables" | awk '
+        /^\*mangle$/ { on=1 }
+        on { print }
+        /^COMMIT$/ { on=0 }
+    ') || exit 1
+    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
+    shape=$(printf '%s\n' "$tables" | awk \
+        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
         /^\*/ { section=$1; next }
         /^COMMIT$/ { section=""; next }
         $1==":PREROUTING" {
@@ -389,27 +399,12 @@ redirect_signature() {
             }
         }
         END {
-            if (!n || opened) exit 1
             if (!nat || !filter || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
             else if (!any) print "reset"
             else if (target && jump[learn] && jump[proxy]) print "ready"
             else print "other"
         }
     ') || exit 1
-    # Section markers are complete lines from the validated save, never
-    # fragments of a rule. Keep the original order for the layout check.
-    nl='
-'
-    shape=${graph##*"$nl"}
-    tables=${graph%"$nl"*}
-    frame="$nl$tables$nl"
-    mangle=
-    case "$frame" in
-        *"$nl*mangle$nl"*)
-            block="$nl"${frame#*"$nl*mangle$nl"}
-            mangle="*mangle${block%%"${nl}COMMIT$nl"*}${nl}COMMIT" ;;
-    esac
-    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
     if [ "$check_reset" = 1 ]; then
         [ "$shape" = ready ] && check_mangle_reset || exit 1
     fi

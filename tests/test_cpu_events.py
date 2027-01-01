@@ -1903,7 +1903,13 @@ echo "$signature"
 """
     other = '*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -m comment --comment "*mangle COMMIT"\nCOMMIT\n'
     body = '*mangle\n:PREROUTING ACCEPT [1:42]\n-A PREROUTING -j A\n-A PREROUTING -j B\nCOMMIT\n'
-    for rules in (body + other, other + body, other + body + '*raw\nCOMMIT\n'):
+    # UPnP can leave large neighbouring tables around the same mangle
+    # section. Exercise the real shell without a timing gate in CI.
+    large = '*nat\n' + ''.join(
+        f'-A PREROUTING -p tcp --dport {port} -j REDIRECT --to-ports 12345\n'
+        for port in range(2000, 3100)) + 'COMMIT\n'
+    for rules in (body + other, other + body, other + body + '*raw\nCOMMIT\n',
+                  large + body, body + large):
         (tmp_path / 'rules').write_text(rules)
         signature, = run(tmp_path, script)
         normalized = body.replace('[1:42]', '')
