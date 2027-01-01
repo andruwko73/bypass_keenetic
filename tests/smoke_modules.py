@@ -6548,7 +6548,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert '-p udp -m udp --dport "$client_udp_port" -m set --match-set "$TELEGRAM_CALL_CLIENT_SET" src -j "$TELEGRAM_CALL_LEARN_CHAIN"' not in active_call_prerouting
     assert 'install_telegram_call_tproxy_prerouting_rule -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src' not in redirect_script
     assert 'iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m udp -m set --match-set "$client_set" src --dport "$client_udp_port"' not in redirect_script
-    assert 'iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m udp -m set --match-set "$client_set" src --dport "$client_udp_port"' not in redirect_script
+    assert 'call_route_append -p udp -m udp -m set --match-set "$client_set" src --dport "$client_udp_port"' not in redirect_script
     assert 'iptables -t nat -I PREROUTING -p udp -m udp --dport "$client_udp_port" -m set --match-set "$client_set" src' not in redirect_script
     assert 'iptables -t "$table_name" -I PREROUTING -j "$chain_name"' not in redirect_script
     assert 'iptables -t mangle -I PREROUTING -j "$TELEGRAM_CALL_LEARN_CHAIN"' not in redirect_script
@@ -6557,10 +6557,12 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert '-j SET --add-set "$learned_set" dst --exist --timeout "$BYPASS_TELEGRAM_CALL_ADDRESS_TIMEOUT"' in redirect_script
     assert 'iptables -t mangle -A "$TELEGRAM_CALL_LEARN_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN' in redirect_script
     assert 'iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN' in redirect_script
-    assert 'iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN' in redirect_script
+    assert 'set -- -A "$TELEGRAM_CALL_ROUTE_CHAIN" "$@"' in redirect_script
+    assert 'flush_call_batch nat "$nat_rules" "$TELEGRAM_CALL_ROUTE_CHAIN"' in redirect_script
+    assert 'call_route_append -p udp -m set --match-set "$known_set" dst -j RETURN' in redirect_script
     assert '-m set --match-set "$learned_set" dst \\' in redirect_script
     assert '-j TPROXY --on-port "$tproxy_port" --tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK"' in redirect_script
-    assert 'iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"' in redirect_script
+    assert 'call_route_append -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"' in redirect_script
     signal_tproxy = 'iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$signal_set" dst'
     known_tproxy_return = 'iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN'
     learned_tproxy = 'iptables -t mangle -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$learned_set" dst'

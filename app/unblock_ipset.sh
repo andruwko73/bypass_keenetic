@@ -35,6 +35,7 @@ ipv6_resolve_auto_state=""
 
 lock_busy_exit() {
 	[ "$LOCK_BUSY_QUIET" = "1" ] || echo "unblock_ipset is already running."
+    [ "${UNBLOCK_IPSET_REQUIRE_APPLY:-0}" != 1 ] || exit 4
 	exit 0
 }
 
@@ -1061,7 +1062,8 @@ if [ -s "$tmp_dir/skipped_sets" ] || [ -s "$tmp_dir/fallback_sets" ]; then
 	message="${priority_issue:-ipset refresh completed with preserved/fallback sets.}"
 	logger -t "$TAG" "$message"
 	write_status partial "$message"
-	exit 0
+	# A recoverable partial refresh must not acknowledge a complete apply.
+	exit 3
 fi
 
 write_status success "ipset refresh completed."

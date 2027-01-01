@@ -127,9 +127,25 @@ if ! refresh_dns_backend "$backend"; then
 	exit 1
 fi
 
-if /opt/bin/unblock_ipset.sh; then
+if UNBLOCK_IPSET_REQUIRE_APPLY=1 /opt/bin/unblock_ipset.sh; then
+    # Older workers can return zero even when only some swaps succeeded.
+    status_file="${IPSET_STATUS_FILE:-/opt/tmp/bypass_ipset_status.json}"
+    if [ -f "$status_file" ] && grep -Eq '"status"[[:space:]]*:[[:space:]]*"partial"' "$status_file"; then
+        echo "Наборы адресов обновлены частично. Планировщик повторит проверку."
+        exit 3
+    fi
 	echo "Обновление ipset завершено."
 	exit 0
+else
+    status=$?
+    if [ "$status" = 4 ]; then
+        echo "Обновление наборов уже выполняется."
+        exit 4
+    fi
+    if [ "$status" = 3 ]; then
+        echo "Наборы адресов обновлены частично. Планировщик повторит проверку."
+        exit 3
+    fi
 fi
 
 echo "Не удалось обновить ipset; предыдущее рабочее содержимое сохранено."

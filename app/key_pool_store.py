@@ -2,6 +2,9 @@ import base64
 import json
 import os
 import tempfile
+from contextlib import contextmanager
+from functools import lru_cache
+from threading import local
 import time
 from urllib.parse import unquote, urlsplit
 
@@ -62,9 +65,28 @@ def dedupe_key_list(keys):
     return result
 
 
+_subscription_scan = local()
+
+
+@contextmanager
+def subscription_label_cache():
+    """Reuse pure label checks for one import on this thread only."""
+    if hasattr(_subscription_scan, 'check'):
+        yield
+        return
+    check = lru_cache(maxsize=512)(subscription_key_is_error_placeholder)
+    _subscription_scan.check = check
+    try:
+        yield
+    finally:
+        del _subscription_scan.check
+        check.cache_clear()
+
+
 def remove_subscription_error_placeholders(keys):
     normalized = dedupe_key_list(keys)
-    cleaned = [key_value for key_value in normalized if not subscription_key_is_error_placeholder(key_value)]
+    check = getattr(_subscription_scan, 'check', subscription_key_is_error_placeholder)
+    cleaned = [key_value for key_value in normalized if not check(key_value)]
     return cleaned, len(normalized) - len(cleaned)
 
 
@@ -173,8 +195,19 @@ def _atomic_write_key_pools(path, pools):
                 pass
 
 
-def save_key_pools(path, pools):
+def save_key_pools(path, pools, *, skip_identical=False):
     pools, _ = repair_key_pool_protocols(pools)
+    if skip_identical:
+        # Check both exact payloads, including a missing or damaged backup.
+        try:
+            for current in (path, f'{path}{RECOVERY_SUFFIX}'):
+                with open(current, 'r', encoding='utf-8') as stream:
+                    if json.load(stream) != pools:
+                        break
+            else:
+                return pools
+        except (OSError, ValueError, TypeError):
+            pass
     _atomic_write_key_pools(f'{path}{RECOVERY_SUFFIX}', pools)
     _atomic_write_key_pools(path, pools)
     return pools

@@ -248,19 +248,23 @@ def sync_subscription_keys_to_pool(pools, proto, fetched_keys, previous_managed_
 def _normalize_subscription_record(item, index=1):
     item = item if isinstance(item, dict) else {}
     url = str(item.get('url') or '').strip()
-    managed = key_pool_store.remove_subscription_error_placeholders(item.get('managed_keys') or [])[0]
+    raw = item.get('managed_keys') or []
+    managed = key_pool_store.remove_subscription_error_placeholders(raw)[0]
+    imported = item.get('imported_keys', raw) or []
     return {
         'id': hashlib.sha256(url.encode('utf-8')).hexdigest()[:20] if url else '',
         'name': ' '.join(str(item.get('name') or f'Подписка {index}').split())[:80],
         'url': url,
         'hwid_enabled': bool(item.get('hwid_enabled')),
+        **({'pending_probe_ids': [key for key in item['pending_probe_ids']
+                                  if isinstance(key, str) and re.fullmatch('[0-9a-f]{40}', key)]}
+           if isinstance(item.get('pending_probe_ids'), list) and item['pending_probe_ids'] else {}),
         'last_attempt_at': float(item.get('last_attempt_at') or 0),
         'last_success_at': float(item.get('last_success_at') or 0),
         'last_error': str(item.get('last_error') or '').strip(),
         'managed_keys': managed,
-        'imported_keys': key_pool_store.remove_subscription_error_placeholders(
-            item.get('imported_keys', managed) or []
-        )[0],
+        'imported_keys': (list(managed) if imported == raw else
+                          key_pool_store.remove_subscription_error_placeholders(imported)[0]),
     }
 
 
@@ -294,16 +298,18 @@ def normalize_subscription_state(payload):
     return state
 
 
-def iter_subscription_records(state):
-    for proto, item in normalize_subscription_state(state).items():
+def iter_subscription_records(state, *, normalized=False):
+    if not normalized or not all(isinstance(item, dict) and 'sources' in item for item in state.values()):
+        state = normalize_subscription_state(state)
+    for proto, item in state.items():
         for record in item['sources']:
             if record['url']:
                 yield proto, record
 
 
-def subscription_record_for_url(state, proto, url):
+def subscription_record_for_url(state, proto, url, *, normalized=False):
     url = str(url or '').strip()
-    return next((record for owner, record in iter_subscription_records(state)
+    return next((record for owner, record in iter_subscription_records(state, normalized=normalized)
                  if owner == proto and record['url'] == url), {})
 
 
@@ -327,12 +333,16 @@ def update_subscription_record(state, proto, **updates):
     if not str(updates.get('name') or '').strip():
         updates.pop('name', None)
     record.update(updates)
-    return normalize_subscription_state(state)
+    # Other sources have already been validated. Rebuild the legacy mirror.
+    index = records.index(record)
+    records[index] = _normalize_subscription_record(record, index + 1)
+    state[proto] = dict(records[0], sources=records)
+    return state
 
 
-def other_subscription_keys(state, proto, url):
+def other_subscription_keys(state, proto, url, *, normalized=False):
     return key_pool_store.dedupe_key_list([
-        key for owner, record in iter_subscription_records(state)
+        key for owner, record in iter_subscription_records(state, normalized=normalized)
         if owner == proto and record['url'] != str(url or '').strip()
         for key in record['managed_keys'] + record['imported_keys']
     ])
@@ -348,8 +358,9 @@ def remove_subscription_record(state, proto, subscription_id):
     return normalize_subscription_state(state)
 
 
-def serialize_subscription_state(state):
-    state = normalize_subscription_state(state)
+def serialize_subscription_state(state, *, normalized=False):
+    if not normalized:
+        state = normalize_subscription_state(state)
     return {'schema': 2, 'subscriptions': state}
 
 

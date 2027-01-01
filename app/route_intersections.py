@@ -3,7 +3,7 @@ import os
 import subprocess
 
 from service_catalog import SERVICE_LIST_SOURCES, normalize_route_entry, service_route_entries, shared_service_route_entries
-from unblock_lists import DEFAULT_ORDER, UNBLOCK_DIR, UNBLOCK_UPDATE_SCRIPT, read_unblock_list_entries, write_unblock_list_entries
+from unblock_lists import run_list_refresh, DEFAULT_ORDER, UNBLOCK_DIR, UNBLOCK_UPDATE_SCRIPT, read_unblock_list_entries, write_unblock_list_entries
 
 
 MAX_ISSUES = 120
@@ -784,7 +784,7 @@ def resolve_route_intersections(
     if callable(before_update):
         before_update()
     if update_script:
-        subprocess.run([update_script], check=False)
+        run_list_refresh(update_script)
     return {
         'target_route': target_route,
         'moved': len(affected),

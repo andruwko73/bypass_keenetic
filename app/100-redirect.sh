@@ -260,11 +260,8 @@ if [ "$type" = "ip6tables" ]; then
 fi
 [ "$table" != "mangle" ] && [ "$table" != "nat" ] && exit 0
 
-# Buffer only generated appends to the two private chains. Never interpret
-# iptables-save output as a command. Keep jumps and their order unchanged.
-batch_rules=""
-flush_call_batch() {
-    [ -n "$batch_rules" ] || return 0
+# Only locally generated insertions and appends, never a table dump.
+restore_additions() {
     local restore
     restore=iptables-restore
     # Some distributions select different defaults for insert and restore.
@@ -272,27 +269,46 @@ flush_call_batch() {
         *legacy*) if command -v iptables-legacy-restore >/dev/null; then restore=iptables-legacy-restore; fi ;;
         *nf_tables*) if command -v iptables-nft-restore >/dev/null; then restore=iptables-nft-restore; fi ;;
     esac
-    if ! printf '*mangle\n%sCOMMIT\n' "$batch_rules" | "$restore" -n 2>/dev/null; then
-        # Also handles missing/incompatible restore. Clear only our two
-        # chains before replay, in case a nonstandard restore wrote a prefix.
-        for owned_chain in "$TELEGRAM_CALL_LEARN_CHAIN" "$TELEGRAM_CALL_TPROXY_CHAIN"; do
-            iptables -w -t mangle -F "$owned_chain" || return 1
+    printf '*%s\n%sCOMMIT\n' "$1" "$2" | "$restore" -n 2>/dev/null
+}
+
+# Queue only locally generated appends to the three private chains.
+batch_rules="" nat_rules=""
+call_route_append() {
+    [ "$mangle_only" != 1 ] || return 0
+    local token
+    set -- -A "$TELEGRAM_CALL_ROUTE_CHAIN" "$@"
+    for token in "$@"; do
+        case "$token" in ""|*[!a-zA-Z0-9_.,:/!+-]*) redirect_failed=1; return 1 ;; esac
+    done
+    nat_rules="$nat_rules$*
+"
+}
+
+flush_call_batch() {
+    local family="$1" rules="$2" owned_chain line
+    shift 2
+    [ -n "$rules" ] || return 0
+    if ! restore_additions "$family" "$rules"; then
+        # A nonstandard restore may write a prefix. Reset only the same
+        # private chains that were reset before generating this batch.
+        for owned_chain in "$@"; do
+            iptables -w -t "$family" -F "$owned_chain" || return 1
         done
         while IFS= read -r line; do
             [ -n "$line" ] || continue
-            # Tokens were restricted before queuing; no glob or quoting syntax.
-            iptables -t mangle $line || return 1
+            iptables -t "$family" $line || return 1
         done <<EOF
-$batch_rules
+$rules
 EOF
     fi
-    batch_rules=""
 }
 
 # Record only the writes of this invocation, never replay kernel text.
 # A reset is eligible only if removing these exact, ordered additions from
 # the new snapshot reproduces every byte of the original mangle table.
 mangle_write() {
+    [ "${keep_mangle:-0}" != 1 ] || return 0
     if [ "${batch_appends:-0}" = 1 ] && [ "$1" = -A ]; then
         case "$2" in "$TELEGRAM_CALL_LEARN_CHAIN"|"$TELEGRAM_CALL_TPROXY_CHAIN") ;; *) redirect_failed=1; return 1 ;; esac
         for arg in "$@"; do
@@ -379,6 +395,26 @@ redirect_signature() {
     scan=$(iptables-save 2>/dev/null | LC_ALL=C awk \
         -v full="${1:-}" -v verify="${check_reset:-0}" \
         -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
+        # Keenetic may add a per-host forwarding return for a UPnP
+        # lease. Require both terminal rules for the same internal host,
+        # port, protocol, set and direction. Table order is not fixed.
+        function upnp_host(   n,k,ip) {
+            if ($1!="-A" || $2 !~ /^_NDM_UPNP_[A-Za-z0-9_]+$/ || NF!=17 ||
+                $0 ~ / (unblock|bypass_|BYPASS)/) return
+            if (section=="*nat" && $3=="-p" && $5=="-m" && $6=="set" &&
+                $7=="--match-set" && $10=="-m" && $11==$4 && $12=="--dport" &&
+                $14=="-j" && $15=="DNAT" && $16=="--to-destination" &&
+                $17 ~ /^[0-9.]+:[0-9]+$/ && $4 ~ /^(udp|tcp)$/) {
+                split($17,n,":")
+                nat_dst[n[1],$4,$8,$9,n[2]]=n[1] "/32"
+            }
+            if (section=="*filter" && $3=="-d" && $4 ~ /^[0-9.]+\/32$/ &&
+                $5=="-p" && $7=="-m" && $8=="set" && $9=="--match-set" &&
+                $12=="-m" && $13==$6 && $14=="--dport" && $16=="-j" && $17=="ACCEPT") {
+                split($4,ip,"/")
+                accepted[ip[1],$6,$10,$11,$15]=1
+            }
+        }
         function keep_layout() {
             if ($1=="-A" && $2 ~ /^_NDM_UPNP_[A-Za-z0-9_]+$/ &&
                 $0 ~ / --match-set / && $0 ~ / --dport / &&
@@ -395,7 +431,17 @@ redirect_signature() {
         /^\*/ { if (section || seen[$0]++) exit 1; section=$0; n++ }
         !section { exit 1 }
         /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
-        full=="layout" && keep_layout() { layout[++nl]=$0 }
+        full=="layout" {
+            if (keep_layout()) {
+                layout[++nl]=$0
+                if (section=="*filter" && $1=="-A" && $2 ~ /^_NDM_[A-Za-z0-9_]+_FWD$/ &&
+                    NF==8 && $3=="-d" && $4 ~ /^[0-9.]+\/32$/ && $5=="-o" &&
+                    $6 ~ /^[A-Za-z0-9_.-]+$/ && $7=="-j" && $8=="RETURN") {
+                    dest[nl]=$4
+                    occurrences[$4]++
+                }
+            } else if (NF==17) upnp_host()
+        }
         $1==":PREROUTING" {
             if (section=="*nat") nat=1
             if (section=="*mangle") mangle=1
@@ -440,7 +486,11 @@ redirect_signature() {
             for (i=1;i<=nm;i++) print rows[i] | hash
             if (close(hash)!=0) exit 1
             if (full=="layout") {
-                for (i=1;i<=nl;i++) print layout[i] | hash
+                for (k in nat_dst) if (k in accepted) lease[nat_dst[k]]=1
+                for (i=1;i<=nl;i++) {
+                    if (i in dest && dest[i] in lease && occurrences[dest[i]]==1) continue
+                    print layout[i] | hash
+                }
                 if (!nl || close(hash)!=0) exit 1
             }
             if (!nat || !forward || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
@@ -489,6 +539,9 @@ EOF_SCAN
         -v signals="$TELEGRAM_CALL_SIGNAL_SET $CALL_SIGNAL_SET_SHADOWSOCKS $CALL_SIGNAL_SET_VMESS $CALL_SIGNAL_SET_VLESS $CALL_SIGNAL_SET_VLESS2 $CALL_SIGNAL_SET_TROJAN $CALL_SIGNAL_SET_HYSTERIA2" \
         -v clients="$TELEGRAM_CALL_CLIENT_SET $CALL_CLIENT_SET_SHADOWSOCKS $CALL_CLIENT_SET_VMESS $CALL_CLIENT_SET_VLESS $CALL_CLIENT_SET_VLESS2 $CALL_CLIENT_SET_TROJAN $CALL_CLIENT_SET_HYSTERIA2" '
         BEGIN {
+            # Stream dynamic members directly to a single checksum.
+            # Only policy rows must be kept for sorting.
+            hash="sha256sum"; printf "%s","" | hash
             n=split(dns, names, " ")
             for (i=1;i<=n;i++) managed[names[i]]=1
             n=split(signals, names, " ")
@@ -519,7 +572,7 @@ EOF_SCAN
             if (dynamic==1 && (unordered[$2] || foreign[$2]) && $2 !~ /^(bypass_|unblock)/ &&
                 !($2 in exact) && !($2 in client)) {
                 if ((size+=length($0)+2)>524288) exit 1
-                print "foreign",$2,$3
+                print "foreign",$2,$3 | hash
             } else if (route[$2]) {
                 if (!used[$2]++) print "nonempty", $2
             } else {
@@ -527,7 +580,7 @@ EOF_SCAN
                 # Prefixes belong to the installer. DNS host records in
                 # declared targets never change the installed rule layout.
                 if (live[$2] || (signal[$2] && $3 ~ /^[0-9.]+$/ && $0 !~ / nomatch/))
-                    print "live",$2,$3
+                    print "live",$2,$3 | hash
                 else if (unordered[$2]) print "add",$2,$3,($0 ~ / nomatch/)
                 else print "ordered",$2,++seq[$2],$3
             }
@@ -540,13 +593,19 @@ EOF_SCAN
                 if (name ~ /^unblock(sh6|vmess6|vless6|vless2v6|troj6|hy26)$/)
                     required=required " " name
             print "ipv6:" required
+            fflush()
+            if (close(hash)!=0) exit 1
         }
     ') || exit 1
+    members=${sets##*"
+"}
+    case "$members" in *"  -"|*" *-") ;; *) exit 1 ;; esac
+    sets=${sets%"
+$members"}
     required6=${sets##*ipv6:}
     sets=${sets%"
 ipv6:$required6"}
     [ -n "$sets" ] || exit 1
-    members=$(printf '%s\n' "$sets" | awk '$1=="live" || $1=="foreign"' | sha256sum) || exit 1
     # Split the seal so the cause of a miss can be counted locally. These
     # digests never contain credentials, addresses or executable commands.
     # Avoid one extra awk process per SHA. Verify all seven digests below
@@ -606,7 +665,7 @@ ipv6:$required6"}
     # Kernel-owned sets can change when DHCP renews. Preserve every header,
     # ordered set, custom call target and managed entry. Changes in the
     # membership of unrelated hash sets cannot alter our rule generator.
-    policy_sets=$(printf '%s\n' "$sets" | awk '$1!="live" && $1!="foreign"' |
+    policy_sets=$(printf '%s\n' "$sets" |
         LC_ALL=C sort | sha256sum) || exit 1
     for field in "$inputs" "$network" "$policy_sets" "$ipv4" "$ipv6" "$members" "$digest"; do
         hash=${field%% *}
@@ -707,6 +766,7 @@ new_layout= old_layout=
 redirect_before=""
 age=""
 repair_target=""
+keep_mangle=0
 nat_target=""
 mangle_only=0
 if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
@@ -788,10 +848,17 @@ if [ -z "$local_ip" ]; then
     exit 0
 fi
 
+dns_rules=$(iptables-save -t nat 2>/dev/null) || dns_rules=
 for protocol in udp tcp; do
-	if [ -z "$(iptables-save 2>/dev/null | grep "$protocol --dport 53 -j DNAT")" ]; then
-	iptables -I PREROUTING -w -t nat -p "$protocol" --dport 53 -j DNAT --to "$local_ip"; fi
+    case "$dns_rules" in
+        *"$protocol --dport 53 -j DNAT"*) continue ;;
+    esac
+    if [ -z "$dns_rules" ] && iptables -t nat -C PREROUTING -w -p "$protocol" --dport 53 -j DNAT --to "$local_ip" 2>/dev/null; then
+        continue
+    fi
+    iptables -I PREROUTING -w -t nat -p "$protocol" --dport 53 -j DNAT --to "$local_ip" || redirect_failed=1
 done
+unset dns_rules
 }
 
 refresh_transparent_udp_quic_reject() {
@@ -839,6 +906,7 @@ quic_redirect_ports() (
         {
             if (!opened || done || $1!="-A") exit 1
             if ($2!="PREROUTING" || $0 !~ /REDIRECT/) next
+            if ($3=="-p" && $4=="tcp") next
             name=port=""
             for (i=3;i<NF;i++) {
                 if ($i=="--match-set") name=$(i+1)
@@ -1245,11 +1313,11 @@ reset_iptables_chain() {
 		iptables -t "$table_name" -F "$chain_name" 2>/dev/null || redirect_failed=1
 }
 
-# During a detached mangle repair no sets are created or destroyed.
+# On a detached mangle repair or a verified NAT-only repair, reuse names.
 # Cache only positive names for this pass. Older ipset versions, absent
 # names and failed reads fall back to a live lookup. Verify the final graph.
 call_set_exists() {
-    if [ "$mangle_only" = 1 ]; then
+    if [ "$mangle_only" = 1 ] || [ "${keep_mangle:-0}" = 1 ]; then
         case "$repair_sets" in
             *"
 $1
@@ -1498,13 +1566,15 @@ install_telegram_call_tproxy_prerouting_jumps() {
 
 refresh_telegram_call_prerouting_jumps() {
 	if [ "$mangle_only" != 1 ]; then
-		table_name=mangle chain_name="$TELEGRAM_CALL_LEARN_CHAIN" remove_telegram_call_prerouting_jumps
-		table_name=mangle chain_name="$TELEGRAM_CALL_TPROXY_CHAIN" remove_telegram_call_prerouting_jumps
+		if [ "${keep_mangle:-0}" != 1 ]; then
+			table_name=mangle chain_name="$TELEGRAM_CALL_LEARN_CHAIN" remove_telegram_call_prerouting_jumps
+			table_name=mangle chain_name="$TELEGRAM_CALL_TPROXY_CHAIN" remove_telegram_call_prerouting_jumps
+		fi
 		table_name=nat chain_name="$TELEGRAM_CALL_ROUTE_CHAIN" remove_telegram_call_prerouting_jumps
 	fi
 	install_telegram_call_prerouting_jumps
 	insert_index=""
-	install_telegram_call_tproxy_prerouting_jumps
+	[ "${keep_mangle:-0}" = 1 ] || install_telegram_call_tproxy_prerouting_jumps
 }
 
 cleanup_telegram_call_learning_rules() {
@@ -1547,8 +1617,10 @@ refresh_telegram_call_learning_rules() {
 		redirect_failed=1
 		return 1
 	fi
-	reset_iptables_chain mangle "$TELEGRAM_CALL_LEARN_CHAIN"
-	reset_iptables_chain mangle "$TELEGRAM_CALL_TPROXY_CHAIN"
+	if [ "${keep_mangle:-0}" != 1 ]; then
+		reset_iptables_chain mangle "$TELEGRAM_CALL_LEARN_CHAIN"
+		reset_iptables_chain mangle "$TELEGRAM_CALL_TPROXY_CHAIN"
+	fi
 	if [ "$mangle_only" != 1 ]; then
 		reset_iptables_chain nat "$TELEGRAM_CALL_ROUTE_CHAIN"
 		ensure_timeout_ipset "$TELEGRAM_CALL_CLIENT_SET" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || { redirect_failed=1; return 1; }
@@ -1558,16 +1630,16 @@ refresh_telegram_call_learning_rules() {
 			ensure_timeout_ipset "$client_set" "$BYPASS_TELEGRAM_CALL_CLIENT_TIMEOUT" 64 || { redirect_failed=1; return 1; }
 		done
 	fi
-	batch_appends=1
+	batch_rules="" nat_rules="" batch_appends=1
 	telegram_call_tproxy_ready=0
-	if ensure_telegram_call_tproxy_support; then
+	if [ "${keep_mangle:-0}" = 1 ] || ensure_telegram_call_tproxy_support; then
 		telegram_call_tproxy_ready=1
 	fi
 
 	for excluded_destination in $(telegram_call_excluded_destinations); do
 		mangle_write -A "$TELEGRAM_CALL_LEARN_CHAIN" -d "$excluded_destination" -j RETURN
 		mangle_write -A "$TELEGRAM_CALL_TPROXY_CHAIN" -d "$excluded_destination" -j RETURN
-		[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -d "$excluded_destination" -j RETURN
+		call_route_append -d "$excluded_destination" -j RETURN
 	done
 
 	for proto in $active_protocols; do
@@ -1612,14 +1684,14 @@ refresh_telegram_call_learning_rules() {
 		if [ "$BYPASS_TELEGRAM_CALL_SIGNAL_ROUTE_ENABLED" != "0" ]; then
 			for signal_port in $(telegram_call_signal_tcp_ports); do
 				if mobile_push_port_is_direct "$signal_port"; then
-					[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" -j RETURN
+					call_route_append -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" -j RETURN
 				else
-					[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" \
+					call_route_append -p tcp -m tcp -m set --match-set "$signal_set" dst --dport "$signal_port" \
 						-j REDIRECT --to-ports "$target_port"
 				fi
 			done
 			if [ "$BYPASS_TELEGRAM_CALL_UDP_REDIRECT_ENABLED" != "0" ]; then
-				[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m udp -m set --match-set "$signal_set" dst --dport 1024:65535 \
+				call_route_append -p udp -m udp -m set --match-set "$signal_set" dst --dport 1024:65535 \
 					-j REDIRECT --to-ports "$target_port"
 			fi
 		fi
@@ -1627,7 +1699,7 @@ refresh_telegram_call_learning_rules() {
 	for known_set in $(telegram_call_known_route_sets); do
 		call_set_exists "$known_set" || continue
 		mangle_write -A "$TELEGRAM_CALL_TPROXY_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
-		[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$known_set" dst -j RETURN
+		call_route_append -p udp -m set --match-set "$known_set" dst -j RETURN
 	done
 	for proto in $active_protocols; do
 		learned_set="$(telegram_call_learned_set "$proto")"
@@ -1640,11 +1712,13 @@ refresh_telegram_call_learning_rules() {
 				-j TPROXY --on-port "$tproxy_port" --tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK"
 		fi
 		if [ "$BYPASS_TELEGRAM_CALL_UDP_REDIRECT_ENABLED" != "0" ] && [ -n "$target_port" ]; then
-			[ "$mangle_only" = 1 ] || iptables -t nat -A "$TELEGRAM_CALL_ROUTE_CHAIN" -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"
+			call_route_append -p udp -m set --match-set "$learned_set" dst -j REDIRECT --to-ports "$target_port"
 		fi
 	done
 	batch_appends=0
-	flush_call_batch || { redirect_failed=1; return 1; }
+	flush_call_batch mangle "$batch_rules" "$TELEGRAM_CALL_LEARN_CHAIN" "$TELEGRAM_CALL_TPROXY_CHAIN" &&
+		flush_call_batch nat "$nat_rules" "$TELEGRAM_CALL_ROUTE_CHAIN" || { redirect_failed=1; return 1; }
+	batch_rules="" nat_rules=""
 	refresh_telegram_call_prerouting_jumps
 }
 
@@ -1747,6 +1821,27 @@ reconcile_protocol_redirects() {
     route_owner=$1
     plan=$(protocol_redirect_plan "$route_owner" "$2") || return 1
     [ -n "$plan" ] || return 0
+    # A fresh NAT reset has no surviving redirects. Apply just our
+    # generated inserts in one transaction. Replan even on restore errors
+    # to handle a missing tool, a partial write or a concurrent change.
+    if [ "${keep_mangle:-0}" = 1 ]; then
+        local additions=""
+        while read -r action pos proto name port; do
+            [ "$action" = I ] || { additions=""; break; }
+            case "$pos$port" in *[!0-9]*|"") return 1 ;; esac
+            case "$proto" in tcp|udp) ;; *) return 1 ;; esac
+            case "$name" in *[!a-zA-Z0-9_]*|"") return 1 ;; esac
+            additions="$additions-I PREROUTING $pos -p $proto -m set --match-set $name dst -j REDIRECT --to-ports $port
+"
+        done <<EOF
+$plan
+EOF
+        if [ -n "$additions" ]; then
+            restore_additions nat "$additions" || :
+            plan=$(protocol_redirect_plan "$route_owner" "$2") || return 1
+            [ -n "$plan" ] || return 0
+        fi
+    fi
     while read -r action pos proto name port; do
         set -- -w -p "$proto" -m set --match-set "$name" dst -j REDIRECT --to-ports "$port"
         case "$action" in
@@ -1762,10 +1857,13 @@ EOF
 }
 
 refresh_protocol_redirects() {
-    for name in unblocksh unblockvmess unblockvless unblockvlessudp unblockvless2 unblockvless2udp \
-                unblockhy2 unblockhy2udp unblocktroj unblockvlesspriority unblockvless2priority; do
-        ipset create "$name" hash:net -exist 2>/dev/null || return 1
-    done
+    local sets="unblocksh unblockvmess unblockvless unblockvlessudp unblockvless2 unblockvless2udp unblockhy2 unblockhy2udp unblocktroj unblockvlesspriority unblockvless2priority"
+    if [ "${keep_mangle:-0}" != 1 ] ||
+       ! printf 'create %s hash:net -exist\n' $sets | ipset restore 2>/dev/null; then
+        for name in $sets; do
+            ipset create "$name" hash:net -exist 2>/dev/null || return 1
+        done
+    fi
     reconcile_protocol_redirects "$youtube_route" || return 1
     for slot in unblockvless unblockvless2; do
         port=10812
@@ -1904,6 +2002,7 @@ remove_chrome_remote_desktop_tproxy_rules() {
 		"$TELEGRAM_CALL_TPROXY_PORT_VLESS2" \
 		"$TELEGRAM_CALL_TPROXY_PORT_TROJAN" \
 		"$TELEGRAM_CALL_TPROXY_PORT_HYSTERIA2"; do
+		[ "${keep_mangle:-0}" != 1 ] || break
 		while iptables -t mangle -C PREROUTING -w -p udp -d "$CHROME_REMOTE_DESKTOP_STUN_IP" \
 			--dport "$CHROME_REMOTE_DESKTOP_STUN_PORT" -j TPROXY --on-port "$tproxy_port" \
 			--tproxy-mark "$BYPASS_TELEGRAM_CALL_TPROXY_MARK/$BYPASS_TELEGRAM_CALL_TPROXY_MARK" 2>/dev/null; do
@@ -1997,7 +2096,6 @@ fi
 
 [ -z "$nat_target" ] || redirect_note retry
 
-redirect_note full
 # A reset plus a changed set policy requires a full pass. Record the
 # writes so we can prove the resulting layout without a second rebuild.
 sets_reset=0
@@ -2047,6 +2145,7 @@ mobile_push_redirect_candidates() (
         # A strictly UDP-only rule cannot shadow a TCP destination.
         /^-A PREROUTING (-d [0-9.]+(\/[0-9]+)? )?-p udp / { next }
         {
+            if (/ --dport (522[2389]|5230) / && / -j (RETURN|REDIRECT)( |$)/) busy=1
             position++
             if (position <= 10 && $0 != expected[position]) dirty=1
             if (position > 10 && / --dport (522[2389]|5230) / &&
@@ -2068,6 +2167,7 @@ mobile_push_redirect_candidates() (
 		END {
             if (!done || opened || !pre) exit 1
             if (target ~ /^[1-9][0-9]*$/ && position >= 10 && !dirty) printf "ready"
+            else if (!busy) printf "empty"
         }
 	'
 )
@@ -2083,8 +2183,29 @@ refresh_mobile_push_priority() {
 	[ "$proxy_action" != pause ] || target_port=""
 	push_indexed=0
 	if push_index="$(mobile_push_redirect_candidates "$target_port")"; then
-		case "$push_index" in *" ready") return 0 ;; esac
-		push_indexed=1
+		case "$push_index" in
+            *" ready") return 0 ;;
+            *" empty")
+                if [ "${keep_mangle:-0}" = 1 ] && [ -n "$target_port" ]; then
+                    # Ports and set names come from fixed lists only.
+                    local additions=""
+                    for direct_port in $(mobile_push_direct_ports); do
+                        additions="$additions-I PREROUTING -p tcp -m tcp --dport $direct_port -j RETURN
+"
+                    done
+                    for push_set in $(mobile_push_route_sets); do
+                        additions="$additions-I PREROUTING -p tcp -m set --match-set $push_set dst --dport 5222 -j REDIRECT --to-ports $target_port
+"
+                    done
+                    restore_additions nat "$additions" || :
+                    if push_index="$(mobile_push_redirect_candidates "$target_port")"; then
+                        case "$push_index" in *" ready") return 0 ;; esac
+                    else
+                        push_index=""
+                    fi
+                fi ;;
+        esac
+		[ -z "$push_index" ] || push_indexed=1
 	fi
 	for push_port in $(mobile_push_legacy_priority_ports); do
 		for push_set in $(mobile_push_route_sets); do
@@ -2367,7 +2488,31 @@ $repair_sets
 }
 
 refresh_legacy_and_dns
-if [ "$check_reset" = 1 ] && recheck_detached_calls; then exit 0; fi
+if [ "$check_reset" = 1 ] && recheck_detached_calls; then
+    redirect_note repair
+    exit 0
+fi
+redirect_note full
+# A NAT-only rebuild need not tear down working call chains. Preserve them
+# only for a recent exact mangle image and unchanged generator inputs.
+if [ "${try_nat:-1}" = 0 ] && [ -n "$age" ] && [ "$age" -lt 900 ] &&
+   [ "$check_reset" = 0 ] && [ -z "$proxy_action" ] && [ ! -d "$redirect_pending" ] &&
+   [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+   [ "$BYPASS_TELEGRAM_CALL_LEARNING_ENABLED" = 1 ] &&
+   [ "$BYPASS_TELEGRAM_CALL_TPROXY_ENABLED" = 1 ] &&
+   [ "${last_digest##*:}" = ready ] &&
+   [ "${redirect_before#*:*:}" = "${last_digest#*:*:}" ] &&
+   [ "${last_digest%.*.*:*}" = "${redirect_before%.*.*:*}" ]; then
+    prev_policy=${last_digest%%:*}
+    curr_policy=${redirect_before%%:*}
+    if [ "${prev_policy##*.}" = "${curr_policy##*.}" ]; then
+        keep_mangle=1
+        repair_sets=$(ipset list -n 2>/dev/null) || repair_sets=""
+        repair_sets="
+$repair_sets
+"
+    fi
+fi
 refresh_protocol_redirects || redirect_failed=1
 remove_vless_tcp_forward_guard
 
@@ -2390,6 +2535,19 @@ if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
    redirect_after=$(redirect_signature layout); then
     new_layout=${redirect_after%% *}
     redirect_after=${redirect_after#* }
+    if [ "${keep_mangle:-0}" = 1 ] && {
+        [ "${redirect_after#*:*:}" != "${last_digest#*:*:}" ] ||
+        [ "${redirect_after%.*.*:*}" != "${last_digest%.*.*:*}" ]
+    }; then
+        # A second reset raced the NAT pass. Rebuild immediately from policy.
+        # Never certify the interrupted pass or replay saved commands.
+        keep_mangle=0
+        redirect_note retry
+        refresh_telegram_call_learning_rules || redirect_failed=1
+        refresh_mobile_push_priority
+        refresh_chrome_remote_desktop_tproxy
+        exit "$redirect_failed"
+    fi
     # A router UPnP event may also detach our NAT rules. Allow a new
     # foreign layout only after the complete repair, never before it.
     # Verify all inputs, IPv6 and the full mangle graph and re-read the

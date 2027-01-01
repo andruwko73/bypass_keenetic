@@ -102,6 +102,7 @@ from proxy_status import (
     wait_for_socks5_handshake as _wait_for_socks5_handshake,
 )
 from unblock_lists import (
+    run_list_refresh,
     entries_from_service_text as _entries_from_service_text,
     list_label as _unblock_list_label,
     load_unblock_lists as _load_unblock_lists_store,
@@ -5085,7 +5086,7 @@ def _subscription_public_settings():
 def _subscription_record(proto, *, url=None, subscription_id=None):
     state = _load_subscription_state()
     if url is not None:
-        return _subscription_runtime().subscription_record_for_url(state, proto, url)
+        return _subscription_runtime().subscription_record_for_url(state, proto, url, normalized=True)
     records = state.get(proto, {}).get('sources', [])
     if subscription_id is not None:
         return next((record for record in records if record['id'] == subscription_id), {})
@@ -5101,8 +5102,8 @@ def _update_subscription_record(proto, **updates):
         state = _subscription_runtime().update_subscription_record(
             _read_json_file(SUBSCRIPTION_STATE_PATH, {}) or {}, proto, **updates,
         )
-        _write_json_file(SUBSCRIPTION_STATE_PATH, _subscription_runtime().serialize_subscription_state(state))
-        return _subscription_runtime().subscription_record_for_url(state, proto, updates.get('url'))
+        _write_json_file(SUBSCRIPTION_STATE_PATH, _subscription_runtime().serialize_subscription_state(state, normalized=True))
+        return _subscription_runtime().subscription_record_for_url(state, proto, updates.get('url'), normalized=True)
 
 
 def _remove_pool_subscription(proto, subscription_id):
@@ -5112,7 +5113,7 @@ def _remove_pool_subscription(proto, subscription_id):
         state = _subscription_runtime().remove_subscription_record(
             _load_subscription_state(), proto, subscription_id,
         )
-        _write_json_file(SUBSCRIPTION_STATE_PATH, _subscription_runtime().serialize_subscription_state(state))
+        _write_json_file(SUBSCRIPTION_STATE_PATH, _subscription_runtime().serialize_subscription_state(state, normalized=True))
 
 
 def _refresh_pool_subscription(proto, subscription_id):
@@ -6301,6 +6302,7 @@ def _refresh_ipset_for_udp_quic_drift(findings):
     try:
         env = os.environ.copy()
         env['UNBLOCK_IPSET_LOCK_BUSY_QUIET'] = '1'
+        env['UNBLOCK_IPSET_REQUIRE_APPLY'] = '1'
         result = subprocess.run(
             ['/opt/bin/unblock_ipset.sh'],
             stdout=subprocess.PIPE,
@@ -6311,12 +6313,14 @@ def _refresh_ipset_for_udp_quic_drift(findings):
             check=False,
         )
         output = (result.stdout or '').strip()
-        if result.returncode == 0:
-            if 'already running' in output:
+        if result.returncode in (0, 4):
+            if result.returncode == 4 or 'already running' in output:
                 _write_runtime_log('UDP/QUIC drift refresh skipped: unblock_ipset is already running.')
             else:
                 suffix = f' {output}' if output else ''
                 _write_runtime_log(f'UDP/QUIC drift refresh completed.{suffix}')
+        elif result.returncode == 3:
+            _write_runtime_log('UDP/QUIC drift refresh partial. Scheduler retry pending.')
         else:
             _write_runtime_log(f'UDP/QUIC drift refresh failed with code {result.returncode}.')
     except Exception as exc:
@@ -8284,7 +8288,7 @@ def _apply_entries_to_unblock_list(list_name, entries, service_label, remove=Fal
         action = 'добавлено'
     _write_unblock_list_entries(route_name, current)
     _sync_proxy_route_policy_config()
-    subprocess.run(['/opt/bin/unblock_update.sh'], check=False)
+    run_list_refresh('/opt/bin/unblock_update.sh')
     label = _list_label(f'{route_name}.txt')
     return f'✅ {service_label}: {action} {changed} записей в {label}. Всего в списке: {len(current)}.'
 
@@ -8465,11 +8469,15 @@ def _handle_unblock_list_state(message, level, bypass, set_menu_state, reply_mar
         return True
     updated_entries, changed = _apply_unblock_list_text_change(current_entries, message.text, remove=(level == 4))
     _write_unblock_list_entries(bypass, updated_entries)
-    bot.send_message(message.chat.id, "✅ Успешно удалено" if changed and level == 4 else
-                     "✅ Успешно добавлено" if changed else "Не найдено в списке" if level == 4 else "Было добавлено ранее")
     set_menu_state(2)
     _sync_proxy_route_policy_config()
-    subprocess.run(["/opt/bin/unblock_update.sh"], check=False)
+    try:
+        run_list_refresh('/opt/bin/unblock_update.sh')
+    except RuntimeError as exc:
+        bot.send_message(message.chat.id, f'⚠️ {exc}')
+    else:
+        bot.send_message(message.chat.id, "✅ Успешно удалено" if changed and level == 4 else
+                         "✅ Успешно добавлено" if changed else "Не найдено в списке" if level == 4 else "Было добавлено ранее")
     _send_unblock_list_menu(message, bypass)
     return True
 
@@ -8523,7 +8531,7 @@ def _append_entries_to_unblock_list(list_name, entries):
     existing.update(entries)
     _write_unblock_list_entries(list_name, existing)
     _sync_proxy_route_policy_config()
-    subprocess.run(['/opt/bin/unblock_update.sh'], check=False)
+    run_list_refresh('/opt/bin/unblock_update.sh')
     return len(existing) - before, len(existing)
 
 
@@ -9471,7 +9479,7 @@ def _service_route_worker_mutation(action, **values):
             raise RuntimeError('Worker маршрутов вернул некорректный результат')
         if payload.get('apply_required'):
             _sync_proxy_route_policy_config()
-            subprocess.run(['/opt/bin/unblock_update.sh'], check=False)
+            run_list_refresh('/opt/bin/unblock_update.sh')
         if _web_route_tools_runtime is not None:
             _web_route_tools_runtime.invalidate_intersections_cache()
         _invalidate_web_status_cache()
@@ -14437,7 +14445,7 @@ def _add_subscription_keys_to_pool(proto, fetched_keys, *, sync_subscription=Fal
     if sync_subscription:
         retained_keys = _subscription_preserve_active_keys(proto, fetched_keys, previous_managed_keys)
         shared_keys = _subscription_runtime().other_subscription_keys(
-            _load_subscription_state(), proto, subscription_url,
+            _load_subscription_state(), proto, subscription_url, normalized=True,
         ) if subscription_url is not None else []
     with key_pool_lock:
         if sync_subscription:
@@ -14457,11 +14465,9 @@ def _add_subscription_keys_to_pool(proto, fetched_keys, *, sync_subscription=Fal
             )
             removed_keys = []
             managed_keys = _subscription_runtime().subscription_keys_for_protocol(proto, fetched_keys)
-        _key_pool_store().save_key_pools(KEY_POOLS_PATH, pools)
+        _key_pool_store().save_key_pools(KEY_POOLS_PATH, pools, skip_identical=sync_subscription)
     if removed_keys:
         _forget_unreferenced_key_probes(removed_keys, pools)
-    if added_keys:
-        _probe_pool_keys_background(proto, added_keys)
     _invalidate_pool_data_cache()
     return pools, added_keys, removed_keys, managed_keys, retained_keys
 
@@ -14491,6 +14497,7 @@ def _import_subscription_keys_to_pools(proto, fetched_keys, *, sync_subscription
     }
     return {
         'selected_total': len(selected_keys),
+        '_new_keys': added_keys,
         'selected_added': len(added_keys),
         'selected_duplicate_count': max(0, len(selected_keys) - len(added_keys)),
         'removed_count': len(removed_keys),
@@ -14544,6 +14551,9 @@ def _import_pool_subscription_locked(proto, subscription_url, *, use_router_hwid
             managed_keys=summary.get('managed_keys', []) if use_router_hwid else [],
             imported_keys=selected_keys,
         )
+    new_keys = summary.pop('_new_keys', [])
+    if new_keys:
+        _probe_pool_keys_background(proto, new_keys)
     return summary
 
 
@@ -14562,6 +14572,9 @@ def _refresh_subscription_once(proto, record, *, source='auto'):
             auto_refresh_allowed=_subscription_auto_refresh_allowed,
             fetch_keys=_fetch_keys_from_subscription,
             add_keys_to_pool=_add_subscription_keys_to_pool,
+            track_probes=True,
+            current_source=(lambda: _subscription_record(
+                proto, subscription_id=record['id'])) if record.get('id') else None,
             update_record=_update_subscription_record,
             write_log=_write_runtime_log,
         )
@@ -14860,14 +14873,35 @@ def _maybe_start_nightly_subscription_pool_probe(subscription_state, now=None):
     return True
 
 
+def _dispatch_subscription_probe(proto, record):
+    """Hand off committed imports. Busy workers leave the intent on disk."""
+    with subscription_operation_lock, _key_pool_store().subscription_label_cache():
+        source = _subscription_record(proto, subscription_id=record['id'])
+        pending = set(source.get('pending_probe_ids') or ())
+        if not pending or pool_probe_lock.locked() or _update_maintenance_active():
+            return
+        if (time.time() - source['last_success_at'] < 90 and any(os.path.isdir('/tmp/' + name) for name in (
+                'bypass-redirect-iptables-ipv4.lock', 'bypass-runtime-dedupe.lock',
+                'bypass-unblock-ipset.lock'))):
+            return
+        current = set(_load_key_pools().get(proto, ()))
+        keys = [key for key in source['managed_keys'] if key in current and _hash_key(key) in pending]
+        if keys:
+            started, count = _probe_pool_keys_background(proto, keys)
+            if not started and count:
+                return
+        _update_subscription_record(proto, url=source['url'], pending_probe_ids=[])
+
+
 def _run_subscription_auto_refresh_cycle():
     if not SUBSCRIPTION_AUTO_REFRESH_ENABLED or not SUBSCRIPTION_STATE_PATH:
         return
     refreshed = False
+    state = None
     try:
         state = _load_subscription_state()
         now = time.time()
-        for proto, record in _subscription_runtime().iter_subscription_records(state):
+        for proto, record in _subscription_runtime().iter_subscription_records(state, normalized=True):
             if shutdown_requested.is_set():
                 break
             if _subscription_refresh_due(record, now):
@@ -14882,7 +14916,19 @@ def _run_subscription_auto_refresh_cycle():
         if refreshed:
             _memory_cleanup('Subscription auto refresh cycle', clear_status=False, log=False)
         try:
-            _maybe_start_nightly_subscription_pool_probe(_load_subscription_state())
+            state = _load_subscription_state() if refreshed or state is None else state
+            for proto, record in _subscription_runtime().iter_subscription_records(state, normalized=True):
+                if record.get('pending_probe_ids') and not shutdown_requested.is_set():
+                    _run_coordinated_background_task(
+                        'Subscription probe handoff',
+                        lambda: _dispatch_subscription_probe(proto, record),
+                    )
+                    break
+        except Exception as exc:
+            _write_runtime_log(f'Subscription probe handoff deferred: {type(exc).__name__}')
+        try:
+            if state is not None:
+                _maybe_start_nightly_subscription_pool_probe(state)
         except Exception as exc:
             _write_runtime_log(f'Nightly subscription pool probe scheduling error: {exc}')
 
@@ -14931,7 +14977,8 @@ def _maintenance_retry_at(name, due, now, interval, busy_until=0):
         return min(deadline, busy_until)
     lock = os.environ.get('BYPASS_RUNTIME_DEDUPE_LOCK_DIR') or '/tmp/bypass-runtime-dedupe.lock'
     redirect = os.environ.get('REDIRECT_LOCK_DIR') or '/tmp/bypass-redirect-iptables-ipv4.lock'
-    if any(os.path.isdir(path) for path in (lock, lock + '.dns', redirect)):
+    if any(os.path.isdir(path) for path in (lock, lock + '.dns', redirect,
+                                               os.environ.get('UNBLOCK_IPSET_LOCK_DIR') or '/tmp/bypass-unblock-ipset.lock')):
         return min(deadline, now + 1.5)
     try:
         fd = os.open(lock + '.scheduler/heartbeat', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)

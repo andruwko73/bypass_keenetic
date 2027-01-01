@@ -2089,3 +2089,119 @@ def test_cleanup_reads_live_snapshot_before_and_after_batch(monkeypatch, event):
         with pytest.raises(RuntimeError):
             service_routes.verified_runtime_cleanup(SETS, initial=raw, run_command=command)
         assert not writes
+
+
+@pytest.mark.parametrize('row', [
+    'add unblockvless2 192.0.2.7/24',
+    'add unblockvless2 192.0.2.7 nomatch',
+    'add unblocktroj 192.0.2.7',
+    'create unblockvless2 hash:net family inet',
+])
+def test_no_repeat_hint_for_nonhost_or_other_owner(row):
+    verified = 'create unblockvless hash:net family inet\n'
+    assert service_routes.repeated_host_rows(verified + row + '\n', verified, 1) is None
+
+
+@pytest.mark.parametrize('case,expected', [
+    ('same', '0 1'), ('policy', '1 0'), ('expired', '1 0'), ('header', '1 0'),
+    ('race', '1 0'), ('changed', '3 1'), ('restore', '3 1'), ('winner', '1 0'),
+])
+def test_repeat_rechecks_live_sets_and_policy(tmp_path, case, expected):
+    verified = ('create unblockvless hash:net family inet\n'
+                'add unblockvless 192.0.2.7\n'
+                'create unblockvless2 hash:net family inet\n')
+    initial = verified + 'add unblockvless2 192.0.2.7\n'
+    before, after, rows = service_routes.repeated_host_rows(initial, verified, 1)
+    assert rows == '4'
+    data = initial
+    if case == 'header':
+        data = data.replace('inet', 'inet6')
+    if case == 'winner':
+        data = data.replace('192.0.2.7', '192.0.2.8', 1)
+    (tmp_path / 'scan').write_bytes(data.encode())
+    (tmp_path / 'next').write_bytes(verified.encode())
+    fn = SCHED[SCHED.index('try_repeated_overlap()'):SCHED.index('run_service_runtime_dedupe()')]
+    result = run(tmp_path, fn.replace('ulimit -f 1024', ':') + f"""
+RUNTIME_DEDUPE_LOCK_DIR=. REDIRECT_LOCK_DIR=./unused
+repeat_rows={rows} repeat_before={before} repeat_after={after}
+repeat_code=valid policy_before=valid repeat_ts=1 now=2 DEDUP_FORCE_INTERVAL_SECONDS=900
+repeat_result=final last_signature=final repeat_source=input dedupe_input=input
+mode={case}
+[ "$mode" != expired ] || now=901
+stage_mark() {{ :; }}
+unblock_ipset_running() {{ return 1; }}
+repeat_policy() {{ if [ "$mode" = policy ]; then echo new; else echo valid; fi; }}
+ipset() {{
+    if [ "$1" = restore ]; then
+        cat > applied
+        [ "$mode" != restore ]
+    elif [ -e applied ] || [ "$mode" = race ]; then
+        cat next
+        if [ "$mode" = changed ]; then echo changed; fi
+    else cat scan
+    fi
+}}
+try_repeated_overlap
+status=$?
+applied=0
+[ ! -e applied ] || applied=1
+echo "$status $applied"
+""")
+    assert result == [expected]
+    if expected.endswith(' 1'):
+        assert (tmp_path / 'applied').read_text().splitlines() == ['del unblockvless2 192.0.2.7']
+
+
+def test_only_generated_nat_appends_replayed_on_partial_restore(tmp_path):
+    fn = HOOK[HOOK.index('batch_rules="" nat_rules=""'):HOOK.index('# Record only the writes')]
+    result = run(tmp_path, fn + r"""
+TELEGRAM_CALL_ROUTE_CHAIN=LOCAL
+mangle_only=0
+iptables() { echo "$*"; }
+restore_additions() { return 1; }
+call_route_append -p udp -j RETURN
+flush_call_batch nat "$nat_rules" LOCAL
+mangle_only=1
+call_route_append -j DROP
+mangle_only=0
+call_route_append -j 'RETURN bad' && exit 3
+[ "$redirect_failed" = 1 ] && [ "$nat_rules" = "-A LOCAL -p udp -j RETURN
+" ]
+""")
+    assert result == ['-w -t nat -F LOCAL', '-t nat -A LOCAL -p udp -j RETURN']
+
+
+def test_scoped_forward_return_needs_matching_upnp_pair(tmp_path):
+    (tmp_path / 'timeout').write_text('3600\n')
+    (tmp_path / 'sets').write_text('create test hash:net\n')
+    job = redirect_job().split('redirect_note()')[0] + """
+redirect_signature layout || exit 1
+"""
+    nat = ('-A _NDM_UPNP_NAT_0 -p tcp -m set --match-set inbound src,dst '
+           '-m tcp --dport 2222 -j DNAT --to-destination 192.0.2.8:8443\n')
+    allow = ('-A _NDM_UPNP_FORWARD_0 -d 192.0.2.8/32 -p tcp -m set --match-set inbound src,dst '
+             '-m tcp --dport 8443 -j ACCEPT\n')
+    skip = '-A _NDM_ALT_FWD -d 192.0.2.8/32 -o br0 -j RETURN\n'
+
+    def scan(mapping='', forward='', extra=''):
+        text = ('*filter\n:FORWARD ACCEPT [0:0]\n' + extra + forward + 'COMMIT\n'
+                '*nat\n:PREROUTING ACCEPT [0:0]\n' + mapping + 'COMMIT\n'
+                '*mangle\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n')
+        (tmp_path / 'rules').write_text(text, newline='\n')
+        line, = run(tmp_path, job)
+        return line.split()
+
+    layout, exact = scan()
+    valid, updated = scan(nat, allow, skip)
+    assert layout == valid and updated != exact
+    for mapping, forward, extra in [
+        ('', allow, skip), (nat, '', skip), (nat, allow, skip + skip),
+        (nat, allow.replace('8443', '8444'), skip),
+        (nat, allow.replace('tcp', 'udp'), skip),
+        (nat, allow.replace('inbound', 'another'), skip),
+        (nat, allow, skip.replace('.8/', '.9/')),
+        (nat, allow, skip.replace('/32', '/24')),
+        (nat, allow, skip.replace('RETURN', 'DROP')),
+        (nat, allow, skip.replace(' -o ', ' -i ')),
+    ]:
+        assert scan(mapping, forward, extra)[0] != layout

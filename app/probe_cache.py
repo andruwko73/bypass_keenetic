@@ -230,7 +230,18 @@ def _atomic_write_key_probe_cache(path, cache):
     tmp_path = f'{path}.tmp.{os.getpid()}.{threading.get_ident()}'
     try:
         with open(tmp_path, 'w', encoding='utf-8') as file:
-            json.dump(cache, file, ensure_ascii=False, separators=(',', ':'))
+            # Encode a few entries at a time. Avoid thousands of tiny writes
+            # without allocating a second copy of the entire cache.
+            file.write('{')
+            batch = {}
+            for number, (key, entry) in enumerate(cache.items(), 1):
+                batch[key] = entry
+                if len(batch) == 4 or number == len(cache):
+                    if number > len(batch):
+                        file.write(',')
+                    file.write(json.dumps(batch, ensure_ascii=False, separators=(',', ':'))[1:-1])
+                    batch.clear()
+            file.write('}')
             file.flush()
             try:
                 os.fsync(file.fileno())

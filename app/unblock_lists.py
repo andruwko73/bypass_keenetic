@@ -105,6 +105,17 @@ def move_unblock_list(source_list, target_list, *, unblock_dir=UNBLOCK_DIR, appl
     }
 
 
+def run_list_refresh(script):
+    result = subprocess.run([script], check=False)
+    rc = getattr(result, 'returncode', 0)
+    if rc == 4:
+        raise RuntimeError('Списки сохранены. Обновление наборов уже выполняется.')
+    if rc == 3:
+        raise RuntimeError('Списки сохранены. Наборы адресов обновлены частично, ожидается повторная проверка.')
+    if isinstance(rc, int) and rc:
+        raise RuntimeError('Списки сохранены, но применить сетевые правила не удалось.')
+
+
 def _run_unblock_update(async_update=False):
     if async_update:
         popen_kwargs = {
@@ -117,7 +128,7 @@ def _run_unblock_update(async_update=False):
         except TypeError:
             subprocess.Popen([UNBLOCK_UPDATE_SCRIPT], **popen_kwargs)
         return
-    subprocess.run([UNBLOCK_UPDATE_SCRIPT], check=False)
+    run_list_refresh(UNBLOCK_UPDATE_SCRIPT)
 
 
 def save_unblock_list_file(list_name, text, before_update=None, async_update=False):

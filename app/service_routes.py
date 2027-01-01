@@ -14,6 +14,7 @@ from service_catalog import (
     shared_service_route_entries,
 )
 from unblock_lists import (
+    run_list_refresh,
     BASE_LABELS,
     UNBLOCK_DIR,
     UNBLOCK_UPDATE_SCRIPT,
@@ -179,7 +180,7 @@ def _removable_service_entries(entries, shared_entries):
 
 def _run_update(update_script):
     if update_script:
-        subprocess.run([update_script], check=False)
+        run_list_refresh(update_script)
 
 
 def service_route_state(
@@ -906,6 +907,32 @@ def verified_route_digest(text, names):
         return None
     stream = '\n'.join(sorted(rows)) + '\n'
     return hashlib.sha256(text.encode('ascii')).hexdigest(), filtered.hexdigest(), hashlib.sha256(stream.encode('ascii')).hexdigest()
+
+
+def repeated_host_rows(initial, verified, deleted):
+    """A hint for the identical input only. Never persist a delete list."""
+    import hashlib
+    if not 0 < deleted <= 32 or len(initial) > 524288 or not initial.isascii():
+        return None
+    if not initial.endswith('\n') or not verified.endswith('\n'):
+        return None
+    after = iter(verified.splitlines(keepends=True))
+    expected = next(after, None)
+    rows = []
+    for number, line in enumerate(initial.splitlines(keepends=True), 1):
+        if line == expected:
+            expected = next(after, None)
+            continue
+        fields = line.split()
+        if (len(fields) != 3 or fields[0] != 'add' or
+                fields[1] not in ('unblockvless', 'unblockvless2', 'unblockvlessudp', 'unblockvless2udp') or
+                '/' in fields[2] or len(rows) >= deleted):
+            return None
+        rows.append(str(number))
+    if expected is not None or len(rows) != deleted:
+        return None
+    return (hashlib.sha256(initial.encode()).hexdigest(),
+            hashlib.sha256(verified.encode()).hexdigest(), ','.join(rows))
 
 
 def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None):
