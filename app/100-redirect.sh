@@ -361,32 +361,34 @@ redirect_signature() {
     set -o pipefail 2>/dev/null || exit 1
     # One ordered read. Keep the mangle digest separate so a Keenetic reset
     # does not invalidate a previously verified NAT and policy configuration.
-    # Do not split a full dump with ash wildcard substitutions. Repeated
-    # scans cost more than the two linear awk passes on large rule tables.
-    tables=$(iptables-save 2>/dev/null | awk '
-        /^#/ || !NF { next }
-        /^\*/ { if (opened || seen[$0]++) exit 1; opened=1; n++ }
-        !opened { exit 1 }
-        /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
-        /^COMMIT$/ { opened=0 }
-        { print }
-        END { if (!n || opened) exit 1 }
-    ') || exit 1
-    mangle=$(printf '%s\n' "$tables" | awk '
-        /^\*mangle$/ { on=1 }
-        on { print }
-        /^COMMIT$/ { on=0 }
-    ') || exit 1
-    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
-    shape=$(printf '%s\n' "$tables" | awk \
+    # Stream IPv4 straight to a fixed command. Finish one checksum before
+    # starting the next so output order cannot depend on process scheduling.
+    # Only mangle and (on full passes) the layout need to be retained.
+    scan=$(iptables-save 2>/dev/null | LC_ALL=C awk \
+        -v full="${1:-}" -v verify="${check_reset:-0}" \
         -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
-        /^\*/ { section=$1; next }
-        /^COMMIT$/ { section=""; next }
+        function keep_layout() {
+            if ($1=="-A" && $2 ~ /^_NDM_UPNP_[A-Za-z0-9_]+$/ &&
+                $0 ~ / --match-set / && $0 ~ / --dport / &&
+                $0 !~ / (unblock|bypass_|BYPASS)/) {
+                if (section=="*nat" && / -j DNAT --to-destination /) return 0
+                if (section=="*filter" && / -j ACCEPT$/) return 0
+            }
+            if (section=="*filter" && $1=="-A" && $2 ~ /^_NDM_[A-Za-z0-9_]+_FWD$/ &&
+                NF==4 && $3=="-j" && $4=="RETURN") return 0
+            return 1
+        }
+        BEGIN { hash="sha256sum"; printf "%s","" | hash }
+        /^#/ || !NF { next }
+        /^\*/ { if (section || seen[$0]++) exit 1; section=$0; n++ }
+        !section { exit 1 }
+        /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
+        full=="layout" && keep_layout() { layout[++nl]=$0 }
         $1==":PREROUTING" {
             if (section=="*nat") nat=1
             if (section=="*mangle") mangle=1
         }
-        section=="*filter" && $1==":FORWARD" { filter=1 }
+        section=="*filter" && $1==":FORWARD" { forward=1 }
         section=="*mangle" && $1=="-A" {
             for (i=3;i<NF;i++) {
                 if ($i!="-j" && $i!="-g") continue
@@ -398,13 +400,58 @@ redirect_signature() {
                 }
             }
         }
+        section=="*mangle" {
+            rows[++nm]=$0
+            if ($0=="COMMIT") section=""
+            next
+        }
+        # A trailing ACCEPT in an ACCEPT-policy FORWARD chain cannot
+        # change forwarding. Keep the exact order of every other rule.
+        # Never discard a rule ahead of another verdict, jump or log.
+        /^\*filter$/ { filter=1; accept=0 }
+        filter && $1==":FORWARD" { accept=($2=="ACCEPT") }
+        filter && accept && $1=="-A" && $2=="FORWARD" {
+            if ($0 ~ /^-A FORWARD -p (tcp|udp) -m (tcp|udp) --dport [0-9]+ -j ACCEPT$/ &&
+                $4==$6 && $8>0 && $8<=65535) {
+                tail[++nt]=$0
+                next
+            }
+            for (j=1;j<=nt;j++) print tail[j] | hash
+            nt=0
+        }
+        { print | hash }
+        /^COMMIT$/ { section=""; filter=0; nt=0 }
         END {
-            if (!nat || !filter || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
+            if (!n || section || close(hash)!=0) exit 1
+            if (!nm) print "" | hash
+            for (i=1;i<=nm;i++) print rows[i] | hash
+            if (close(hash)!=0) exit 1
+            if (full=="layout") {
+                for (i=1;i<=nl;i++) print layout[i] | hash
+                if (!nl || close(hash)!=0) exit 1
+            }
+            if (!nat || !forward || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
             else if (!any) print "reset"
             else if (target && jump[learn] && jump[proxy]) print "ready"
             else print "other"
+            if (verify==1) for (i=1;i<=nm;i++) print rows[i]
         }
     ') || exit 1
+    # BusyBox uses "-" for stdin, GNU in binary mode uses "*-".
+    read_scan_hash() {
+        read -r "$1" stream && { [ "$stream" = - ] || [ "$stream" = '*-' ]; }
+    }
+    {
+        read_scan_hash ipv4 && read_scan_hash digest || exit 1
+        if [ "${1:-}" = layout ]; then
+            read_scan_hash layout || exit 1
+        fi
+        read -r shape || exit 1
+        case "$shape" in ready|reset|other) ;; *) exit 1 ;; esac
+        if [ "$check_reset" = 1 ]; then mangle=$(cat) || exit 1; fi
+    } <<EOF_SCAN
+$scan
+EOF_SCAN
     if [ "$check_reset" = 1 ]; then
         [ "$shape" = ready ] && check_mangle_reset || exit 1
     fi
@@ -511,25 +558,6 @@ ipv6:$required6"}
         ip route show table "$BYPASS_TELEGRAM_CALL_TPROXY_TABLE" || exit 1
         cat /proc/sys/net/netfilter/nf_conntrack_tcp_timeout_established || exit 1
     } 2>/dev/null | sha256sum) || exit 1
-    ipv4=$(
-        printf '%s\n' "$tables" | awk '
-            /^\*mangle$/ { hidden=1 }
-            # A trailing ACCEPT in an ACCEPT-policy FORWARD chain cannot
-            # change forwarding. Keep the exact order of every other rule.
-            # Never discard a rule ahead of another verdict, jump or log.
-            /^\*filter$/ { filter=1; accept=0 }
-            filter && $1==":FORWARD" { accept=($2=="ACCEPT") }
-            filter && accept && $1=="-A" && $2=="FORWARD" {
-                if ($0 ~ /^-A FORWARD -p (tcp|udp) -m (tcp|udp) --dport [0-9]+ -j ACCEPT$/ &&
-                    $4==$6 && $8>0 && $8<=65535) {
-                    tail=tail $0 "\n"
-                    next
-                }
-                if (tail!="") { printf "%s",tail; tail="" }
-            }
-            !hidden { print }
-            /^COMMIT$/ { hidden=0; filter=0; tail="" }
-        ' | sha256sum) || exit 1
     ipv6=$({
         if [ -n "$TELEGRAM_CALL_LEARN_CHAIN" ] && command -v ip6tables >/dev/null 2>&1; then
             ip6tables-save -t filter | awk -v sets="$required6" -v enabled="$BYPASS_IPV6_FALLBACK_ENABLED" '
@@ -573,21 +601,8 @@ ipv6:$required6"}
     # On a full pass only, also describe the ordered layout outside
     # Keenetic's dynamic forwarding leaves. Never replace the exact seal.
     if [ "${1:-}" = layout ]; then
-        layout=$(printf '%s\n' "$tables" | awk '
-            /^\*/ { tab=$1 }
-            /^COMMIT$/ { tab="" }
-            $1=="-A" && $2 ~ /^_NDM_UPNP_[A-Za-z0-9_]+$/ &&
-                $0 ~ / --match-set / && $0 ~ / --dport / &&
-                $0 !~ / (unblock|bypass_|BYPASS)/ {
-                if (tab=="*nat" && / -j DNAT --to-destination /) next
-                if (tab=="*filter" && / -j ACCEPT$/) next
-            }
-            tab=="*filter" && $1=="-A" && $2 ~ /^_NDM_[A-Za-z0-9_]+_FWD$/ &&
-                NF==4 && $3=="-j" && $4=="RETURN" { next }
-            { print }
-        ' | sha256sum) || exit 1
-        layout=${layout%% *}
         [ "${#layout}" = 64 ] || exit 1
+        case "$layout" in *[!0-9a-f]*) exit 1 ;; esac
         printf '%s ' "$layout"
     fi
     common="r3.${inputs%% *}.${network%% *}.${policy_sets%% *}.${ipv4%% *}.${ipv6%% *}"

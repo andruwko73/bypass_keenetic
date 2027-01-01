@@ -622,6 +622,21 @@ def _ipv4_pair_candidates(left, right):
     """Prune only disjoint ranges from the freshly reread pair, never a report."""
     import socket
 
+    # A host-only IPv4 pair needs neither interval sorting nor two sweeps.
+    # Require the same strict parser as the range path before comparing
+    # strings. Mixed addresses and masks still go through the full check.
+    if isinstance(left, set) and isinstance(right, set):
+        try:
+            parse, family = socket.inet_pton, socket.AF_INET
+            for values in (left, right):
+                for value in values:
+                    parse(family, value)
+        except (AttributeError, ValueError, OverflowError, OSError, TypeError):
+            pass
+        else:
+            shared = left & right
+            return shared, shared
+
     def spans(values):
         out = []
         for value in values:
@@ -890,7 +905,7 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None)
                 raise ValueError('Incomplete ipset save')
             if fields[1] in wanted:
                 # Ignore countdowns and counters, just as the scheduler does.
-                item = tuple(fields if fields[0] == 'create' else fields[:3])
+                item = tuple(fields) if fields[0] == 'create' else ('add', fields[1], fields[2])
                 if item in rows:
                     raise ValueError('Duplicate ipset record')
                 rows.add(item)

@@ -71,10 +71,11 @@ exit 1''')
 
 def test_only_neutral_forward_tail_can_be_ignored():
     source = (APP / '100-redirect.sh').read_text(encoding='utf8')
-    piece = source.split('    ipv4=$(', 1)[1].split("' | sha256sum)", 1)[0].split("awk '", 1)[1]
+    scan = source.split('    scan=$(iptables-save', 1)[1].split("') || exit 1", 1)[0]
+    piece = scan[scan.index('        function keep_layout'):]
     def signature(rules='', policy='ACCEPT'):
         table = '*filter\n:FORWARD ' + policy + ' [0:0]\n' + rules + 'COMMIT\n'
-        return sp.check_output(['awk', piece], input=table, text=True)
+        return sp.check_output(['awk', piece], input=table, text=True).splitlines()[0]
     allowed = '-A FORWARD -p tcp -m tcp --dport 7049 -j ACCEPT\n'
     deny = '-A FORWARD -j DROP\n'
     assert signature(allowed) == signature()

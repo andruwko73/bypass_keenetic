@@ -276,20 +276,27 @@ def read_runtime_ipset_members_map(set_names, *, run_command=subprocess.run, str
         created = set()
         snapshot_format = False
         for raw_line in text.splitlines():
-            parts = raw_line.strip().split()
-            if strict and parts:
-                if len(parts) < 3 or parts[0] not in ('create', 'add'):
-                    raise RuntimeError('invalid ipset record')
-                if parts[0] == 'create':
-                    if parts[1] in created:
-                        raise RuntimeError('duplicate ipset header')
-                    created.add(parts[1])
-                elif parts[1] not in created:
+            parts = raw_line.split()
+            if not parts:
+                continue
+            # Most rows are members. Check their header and dispatch once,
+            # without sharing a parsed snapshot across live reads.
+            if len(parts) >= 3 and parts[0] == 'add':
+                name = parts[1]
+                if strict and name not in created:
                     raise RuntimeError('missing ipset header')
+                snapshot_format = True
+                if name in wanted:
+                    members_by_set[name].add(parts[2])
+                continue
+            if strict:
+                if len(parts) < 3 or parts[0] != 'create':
+                    raise RuntimeError('invalid ipset record')
+                if parts[1] in created:
+                    raise RuntimeError('duplicate ipset header')
+                created.add(parts[1])
             if len(parts) >= 2 and parts[0] in ('create', 'add'):
                 snapshot_format = True
-            if len(parts) >= 3 and parts[0] == 'add' and parts[1] in wanted:
-                members_by_set[parts[1]].add(parts[2])
         if snapshot_format:
             if strict:
                 # IPv6 can be disabled as a family. A partial set list, in

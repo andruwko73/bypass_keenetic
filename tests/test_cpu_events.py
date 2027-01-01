@@ -1263,6 +1263,36 @@ def test_live_pair_prefilter_matches_full_path(monkeypatch):
             assert actual == f(left, right, **args)
 
 
+def test_host_only_pair_matches_full_path_including_priorities(monkeypatch):
+    left = {f'192.0.2.{i}' for i in range(1, 180)}
+    other = {f'198.51.100.{i}' for i in range(1, 180)}
+    both = {'192.0.2.1', '192.0.2.4', '192.0.2.50'}
+    assert service_routes._ipv4_pair_candidates(left, other | both) == (both, both)
+    check = service_routes._runtime_overlapping_loser_members
+    for extra in (set(), both, {'192.0.2.0/29'}, {'192.0.2.1/32'}, {'2001:db8::1'}, {'invalid'}):
+        for a, b in ((set(), set()), (both, set()), (both, both), (set(), {'192.0.2.0/27'})):
+            priorities = dict(loser_priority_members=a, winner_priority_members=b)
+            actual = check(left, other | extra, **priorities)
+            with monkeypatch.context() as patch:
+                patch.setattr(service_routes, '_ipv4_pair_candidates', lambda x, y: (x, y))
+                assert actual == check(left, other | extra, **priorities)
+
+
+def test_member_fast_path_checks_every_live_header():
+    text = 'create a hash:net\ncreate b hash:net\nadd a 192.0.2.1 timeout 120\n'
+
+    def parse(raw):
+        return routes.read_runtime_ipset_members_map(
+            ['a', 'b'], strict=True, run_command=lambda *a, **k: SimpleNamespace(stdout=raw, returncode=0))
+
+    assert parse(text) == {'a': {'192.0.2.1'}, 'b': set()}
+    for raw in ('add a 192.0.2.1\n' + text, text + 'create a hash:net\n',
+                text + 'add unknown 192.0.2.1\n', text + 'add a\n', text + 'flush a 123\n',
+                text.replace('create b hash:net\n', '')):
+        with pytest.raises(RuntimeError):
+            parse(raw)
+
+
 @pytest.mark.parametrize('fault', ['none', 'partial', 'concurrent', 'invalid'])
 def test_verified_batch_deletes_only_exact_pair(monkeypatch, fault):
     members = ['192.0.2.1', '192.0.2.2']
@@ -1910,10 +1940,49 @@ echo "$signature"
         for port in range(2000, 3100)) + 'COMMIT\n'
     for rules in (body + other, other + body, other + body + '*raw\nCOMMIT\n',
                   large + body, body + large):
-        (tmp_path / 'rules').write_text(rules)
+        (tmp_path / 'rules').write_text(rules, newline='\n')
         signature, = run(tmp_path, script)
         normalized = body.replace('[1:42]', '')
         assert signature.split(':')[-2] == hashlib.sha256(normalized.encode()).hexdigest()
     for invalid in (body + body, other + body.removesuffix('COMMIT\n')):
-        (tmp_path / 'rules').write_text(invalid)
+        (tmp_path / 'rules').write_text(invalid, newline='\n')
+        assert run(tmp_path, script) == ['invalid']
+
+
+def test_ordered_scan_separates_digests_and_rejects_failed_reads(tmp_path):
+    import hashlib
+
+    def sha(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    (tmp_path / 'timeout').write_text('3600\n')
+    (tmp_path / 'sets').write_text('create test hash:net\n')
+    script = redirect_job().split('redirect_note()')[0] + """
+signature=$(redirect_signature layout) || { echo invalid; exit 0; }
+echo "$signature"
+"""
+    mangle = '*mangle\n:PREROUTING ACCEPT [7:22]\nCOMMIT\n'
+    nat = '*nat\n:PREROUTING ACCEPT [1:0]\nCOMMIT\n'
+    head = '*filter\n:FORWARD ACCEPT [0:0]\n'
+    allow = '-A FORWARD -p tcp -m tcp --dport 7049 -j ACCEPT\n'
+    deny = '-A FORWARD -j DROP\n'
+    end = 'COMMIT\n'
+    other = head + allow * 2 + deny + allow + end
+
+    def normalized(text):
+        return text.replace('[7:22]', '').replace('[1:0]', '').replace('[0:0]', '')
+
+    for body, rest, rules in (
+        (mangle, '', mangle), ('', nat, nat), (mangle, nat, nat + mangle),
+        (mangle, nat + head + allow * 2 + deny + end, nat + mangle + other),
+    ):
+        (tmp_path / 'rules').write_text('# start\n' + rules + '# done\n', newline='\n')
+        line, = run(tmp_path, script)
+        layout, exact = line.split()
+        common, _, digest, _ = exact.split(':')
+        assert (layout, common.split('.')[-2], digest) == (
+            sha(normalized(rules)), sha(normalized(rest)), sha(normalized(body) or '\n'))
+    assert run(tmp_path, script.replace('cat rules;', 'cat rules; return 1;')) == ['invalid']
+    for broken in ('', 'COMMIT\n', nat + nat, nat + '*raw\n', nat + 'trailing\n'):
+        (tmp_path / 'rules').write_text(broken, newline='\n')
         assert run(tmp_path, script) == ['invalid']
