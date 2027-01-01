@@ -306,6 +306,43 @@ def key_name(bot, key):
     return ""
 
 
+def auto_switch_cause(source, service, details):
+    # Never forward message, reason or confirmation. They may contain a
+    # proxy URL, an upstream error or a key. Only return fixed labels.
+    if source == "telegram_auto_failover_recovery":
+        return "Смена прервалась, восстановлен прежний ключ Telegram"
+    if source == "youtube_auto_failover_recovery":
+        return "Завершена прерванная смена ключа YouTube"
+    trigger = details.get("trigger")
+    if source == "youtube_auto_failover" or service == "youtube":
+        if trigger == "degraded":
+            return "Повторная проверка подтвердила снижение качества YouTube"
+        if trigger == "partial":
+            return "Часть проверок YouTube повторно завершилась ошибкой"
+        if trigger in ("failed", "youtube"):
+            return "YouTube не прошёл повторную проверку"
+        return "Проверка YouTube завершилась ошибкой"
+    if source == "telegram_auto_failover" or service == "telegram":
+        reason = details.get("reason")
+        if isinstance(reason, str) and any(
+            word in reason[:220].lower() for word in ("timed out", "timeout", "тайм-аут")
+        ):
+            return "Telegram не ответил за отведённое время"
+        if trigger == "telegram":
+            return "Повторные проверки подтвердили недоступность Telegram"
+        return "Не удалось подтвердить соединение с Telegram через прежний ключ"
+    for name, label in (
+        ("chatgpt_services", "ChatGPT / Codex"),
+        ("chatgpt", "ChatGPT"), ("openai", "OpenAI"),
+        ("discord", "Discord"), ("meta", "Instagram / Facebook"),
+    ):
+        if name == trigger or name == service:
+            return "Не пройдена проверка сервиса " + label
+    if source == "chatgpt_auto_failover":
+        return "Не пройдена проверка сервиса на прежнем ключе"
+    return "Причина не сохранена"
+
+
 def event_source(source):
     if source in ("web_pool_apply", "web", "web_install", "web_key_install"):
         return "web"
@@ -565,11 +602,15 @@ class Bridge:
             action = select(e.get("action") or e.get("event"), EVENTS, "event")
             proto = select(e.get("protocol"), PROTOS)
             source = event_source(e.get("source"))
+            if action == "key_switch" and source == "auto":
+                action = "key_switch_auto"
             service = e.get("service")
             detail = e.get("details") if isinstance(e.get("details"), dict) else {}
             entries.append(
                 dict(
                     event=action,
+                    cause=auto_switch_cause(e.get("source"), service, detail)
+                    if action == "key_switch_auto" else "",
                     apply_mode=select(detail.get("apply_mode"), ("hot", "restart")),
                     ts=number(e.get("ts") or e.get("timestamp")),
                     source=source,

@@ -6220,7 +6220,7 @@ def test_ipset_refresh_is_backend_aware_and_atomic():
     assert 'stop_scheduler_pid' not in tick_body
     assert 'stop_scheduler_pid "$pid"' in s99unblock
     assert 'run_service_runtime_dedupe()' in s99unblock
-    assert 'verified_runtime_cleanup(sys.argv[2].split())' in s99unblock
+    assert 'verified_runtime_cleanup(sys.argv[2].split(), initial=initial)' in s99unblock
     assert 'if not verified:' in s99unblock
     assert 'dedupe_input="$verified_signature"' in s99unblock
     assert 'run_service_runtime_dedupe' in s99unblock
@@ -7005,7 +7005,7 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert 'def _pool_probe_memory_checkpoint' not in source
     assert "'payloads': {}" in source
     assert "def _get_web_status_api_cache(cache_key='full')" in source
-    assert "def _store_web_status_api_cache(payload, timestamp=None, cache_key='full')" in source
+    assert "def _store_web_status_api_cache(payload, timestamp=None, cache_key='full', *, revision=None)" in source
     assert 'def _record_pool_probe_completion' in source
     assert "float(getattr(config, 'pool_probe_process_worker_poll_seconds', 2.0))" in source
     assert "signature = (int(stat_result.st_mtime_ns), int(stat_result.st_size))" in source

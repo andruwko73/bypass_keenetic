@@ -526,8 +526,8 @@ def test_deletions_require_recheck_even_if_dns_readds_same_conflict(tmp_path):
     worker = SCHED.split('from service_routes import verified_runtime_cleanup', 1)[1]
     worker = worker.split('\nPY\n', 1)[0]
     with pytest.raises(SystemExit) as changed:
-        exec(worker, {'sys': SimpleNamespace(argv=['-', 'unused', 'one two']),
-                      'verified_runtime_cleanup': lambda names: ({'deleted_members': 1}, None)})
+        exec(worker, {'sys': SimpleNamespace(argv=['-', 'unused', 'one two', '1', '']),
+                      'verified_runtime_cleanup': lambda names, initial: ({'deleted_members': 1}, None)})
     assert changed.value.code == 3
     lines = run(tmp_path, block + """
 DEDUP_INTERVAL_SECONDS=60
@@ -609,13 +609,14 @@ echo "$calls"
 
 
 @pytest.mark.parametrize('interference', ['none', 'dns', 'foreign', 'priority', 'failed'])
-def test_scheduler_verifies_exact_postimage(monkeypatch, interference):
+@pytest.mark.parametrize('reuse', [False, True])
+def test_scheduler_verifies_exact_postimage(monkeypatch, interference, reuse):
     headers = 'create a hash:net\ncreate b hash:net\ncreate priority hash:net\n'
     original = headers + 'add a 192.0.2.1\nadd b 192.0.2.1\n'
     final = headers + 'add b 192.0.2.1\n'
     final += {'dns': 'add a 192.0.2.1\n', 'foreign': 'add a 192.0.2.2\n',
               'priority': 'add priority 192.0.2.1\n'}.get(interference, '')
-    replies = iter([original, '', final])
+    replies = iter(['', final] if reuse else [original, '', final])
 
     def command(argv, **kwargs):
         return SimpleNamespace(stdout=next(replies), returncode=int(interference == 'failed' and argv[1] == 'del'))
@@ -627,7 +628,8 @@ def test_scheduler_verifies_exact_postimage(monkeypatch, interference):
         return {'deleted_members': 1 - rc, 'failed_members': rc}
 
     monkeypatch.setattr(service_routes, 'cleanup_runtime_service_route_intersections', cleanup)
-    _, result = service_routes.verified_runtime_cleanup(['a', 'b', 'priority'], run_command=command)
+    _, result = service_routes.verified_runtime_cleanup(
+        ['a', 'b', 'priority'], run_command=command, initial=original if reuse else None)
     assert result == (final if interference == 'none' else None)
 
 
@@ -1754,3 +1756,158 @@ probe "$lost" "$lost" 1
 probe "$detached" "$detached" 1
 """
     assert run(tmp_path, source) == ['stored r3.files.net.policy.v4.v6:new:layout:ready']
+
+def test_host_owner_set_and_fallback_match_baseline(tmp_path):
+    import hashlib
+    rng = random.Random(413)
+    cases, expected = [], []
+    for _ in range(20):
+        groups = {'unblock'+x+y: y for x in ('vless','vless2','vmess','troj','sh','hy2')
+                  for y in ('', 'udp')}
+        owners = {name: {f'192.0.2.{i}' for i in rng.sample(range(1, 250), 21)}
+                  for name in SETS}
+        cases.append(dump(owners))
+        rows = set(dump({}).splitlines()) | {'snapshot-v3 1'}
+        for name, addresses in owners.items():
+            rows.add('set ' + name)
+            for ip in addresses:
+                if name not in groups or any(
+                        other != name and groups[other] == groups[name] and ip in owners[other]
+                        for other in groups):
+                    rows.add(name + ' ' + ip)
+        expected.append(hashlib.sha256(('\n'.join(sorted(rows)) + '\n').encode()).hexdigest())
+    assert signatures(tmp_path, cases) == expected
+    for text, digest in zip(cases, expected):
+        raw = hashlib.sha256(text.encode()).hexdigest()
+        assert service_routes.verified_route_digest(text, SETS) == (raw, raw, digest)
+
+
+def test_verified_networks_and_fallback(tmp_path):
+    import hashlib
+    cases = [dump({'unblockvless': ['192.0.2.0/' + str(prefix), '192.0.2.1'],
+                   'unblockvless2': ['192.0.2.2', '192.0.3.1', '192.1.2.1'],
+                   'unblocksh': ['192.0.2.0/24'], 'unblocksh6': ['2001:db8::1']})
+             for prefix in range(8, 33)]
+    for text, reference in zip(cases, signatures(tmp_path, cases)):
+        full = text + 'create unrelated hash:ip\nadd unrelated 192.0.2.9\n'
+        raw = hashlib.sha256(full.encode()).hexdigest()
+        subset = hashlib.sha256((text+'create unrelated hash:ip\n').encode()).hexdigest()
+        assert service_routes.verified_route_digest(full, SETS) == (raw, subset, reference)
+    for member in ('192.0.2.1 timeout 50', '192.0.2.0/7', '10.00.0.1', '::1', '256.1.1.1'):
+        assert service_routes.verified_route_digest(dump({'unblockvless': [member]}), SETS) is None
+    for broken in (cases[0][:-1], cases[0] + cases[0], cases[0].partition('\n')[2]):
+        assert service_routes.verified_route_digest(broken, SETS) is None
+
+
+def test_recurring_dns_conflicts_reuse_parsing_but_never_skip_cleanup(tmp_path):
+    clean = {'unblockvless': ['192.0.2.5']}
+    for label, values in [('dns', ['192.0.2.5']), ('post', []), ('edit', ['192.0.2.5', '192.0.2.9'])]:
+        (tmp_path / label).write_bytes(dump(dict(clean, unblockvless2=values)).encode())
+    (tmp_path / 'private').mkdir()
+    result = run(tmp_path, sched().replace('ulimit -f 1024', ':').replace(
+        'runtime_ipset_save_signature() (', 'runtime_ipset_save_signature() (\n    echo run >> analysis'
+    ) + """
+dedupe_locked=1
+RUNTIME_DEDUPE_LOCK_DIR=private
+clock=200
+data=post
+runtime_dedupe_due && mark_runtime_dedupe_done || exit 1
+for data in dns post dns post dns; do
+    if runtime_dedupe_due; then echo worker; else echo skip; fi
+done
+cfg=edited
+data=post
+runtime_dedupe_due && echo edited
+cfg=same
+clock=1100
+runtime_dedupe_due && echo forced
+BYPASS_RUNTIME_DEDUPE_FAST=0
+runtime_dedupe_due && echo policy
+""")
+    assert result == ['worker', 'skip', 'worker', 'skip', 'worker', 'edited', 'forced', 'policy']
+    assert len((tmp_path / 'analysis').read_text().splitlines()) == 3
+    assert len((tmp_path / 'state.input').read_text().splitlines()) <= 3
+
+
+def test_dynamic_forwarding_requires_exact_confirmation(tmp_path):
+    start = HOOK.index('if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&')
+    post = HOOK[start:HOOK.index('if [ "$proxy_action" = resume ]', start)]
+    script = """
+redirect_failed=0
+BYPASS_TELEGRAM_CALL_LEARNING_ENABLED=1
+BYPASS_TELEGRAM_CALL_TPROXY_ENABLED=1
+old_layout=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+last_digest=r3.files.net.sets.old.v6:prior:graph:ready
+redirect_before=r3.files.net.sets.lost.v6:now:empty:reset
+redirect_commit() { echo "stored $mode"; }
+redirect_signature() {
+    if [ "$1" = layout ]; then echo "$layout $after"; else echo "$check"; fi
+}
+probe() (
+    age=40 mode=$1 layout=$old_layout
+    after=r3.files.net.sets.new.v6:now:graph:ready
+    case "$mode" in
+        expired) age=900 ;;
+        changed) layout=other ;;
+        legacy) old_layout= ;;
+        config) after=r3.edit.net.sets.new.v6:now:graph:ready ;;
+        route) after=r3.files.route.sets.new.v6:now:graph:ready ;;
+        sets) after=r3.files.net.more.new.v6:now:graph:ready ;;
+        family) after=r3.files.net.sets.new.v6x:now:graph:ready ;;
+        order) after=r3.files.net.sets.new.v6:now:foreign:ready ;;
+        lost) after=r3.files.net.sets.new.v6:now:empty:reset ;;
+        manual) proxy_action=resume ;;
+        disabled) BYPASS_REDIRECT_DYNAMIC_SETS=0 ;;
+        failed) redirect_failed=1 ;;
+    esac
+    check=$after
+    if [ "$mode" = race ]; then check=shifted; fi
+    """ + post + """
+    exit 0
+)
+for case_name in ok expired changed legacy config route sets family order lost manual disabled race failed; do
+    probe "$case_name"
+done
+"""
+    assert run(tmp_path, script) == ['stored ok']
+
+
+def test_new_dns_member_survives_between_analysis_and_live_pair(monkeypatch):
+    before = dump({'unblockvless': ['192.0.2.5'], 'unblockvless2': ['192.0.2.5']})
+    arrival = before + 'add unblockvless2 192.0.2.9\n'
+    calls = []
+
+    def command(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(stdout=arrival, returncode=0)
+
+    def cleanup(*, strict, run_command, delete_batch):
+        assert run_command(['ipset', 'save']).stdout == before
+        run_command(['ipset', 'save'])
+        pytest.fail('a changed pair must invalidate the plan before deletion')
+
+    monkeypatch.setattr(service_routes, 'cleanup_runtime_service_route_intersections', cleanup)
+    with pytest.raises(RuntimeError, match='changed before cleanup'):
+        service_routes.verified_runtime_cleanup(SETS, run_command=command, initial=before)
+    assert calls == [['ipset', 'save']]
+
+
+def test_mangle_digest_uses_complete_ordered_section(tmp_path):
+    import hashlib
+
+    (tmp_path / 'timeout').write_text('3600\n')
+    (tmp_path / 'sets').write_text('create test hash:net\n')
+    script = redirect_job().split('redirect_note()')[0] + """
+signature=$(redirect_signature) || { echo invalid; exit 0; }
+echo "$signature"
+"""
+    other = '*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -m comment --comment "*mangle COMMIT"\nCOMMIT\n'
+    body = '*mangle\n:PREROUTING ACCEPT [1:42]\n-A PREROUTING -j A\n-A PREROUTING -j B\nCOMMIT\n'
+    for rules in (body + other, other + body, other + body + '*raw\nCOMMIT\n'):
+        (tmp_path / 'rules').write_text(rules)
+        signature, = run(tmp_path, script)
+        normalized = body.replace('[1:42]', '')
+        assert signature.split(':')[-2] == hashlib.sha256(normalized.encode()).hexdigest()
+    for invalid in (body + body, other + body.removesuffix('COMMIT\n')):
+        (tmp_path / 'rules').write_text(invalid)
+        assert run(tmp_path, script) == ['invalid']

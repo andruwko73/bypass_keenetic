@@ -1233,3 +1233,33 @@ def test_pool_pages_only_format_visible_rows(monkeypatch, total):
         assert api.snapshot("pools", query)["sequence"] not in seq
         assert api.snapshot("pools", dict(query, q="missing"))["count"] == 0
         assert api.snapshot("pools", dict(query, filter="unknown"))["count"] <= total - 1
+
+
+@pytest.mark.parametrize("source,service,trigger,reason,expected", [
+    ("telegram_auto_failover", "telegram", "", "Read timed out", "не ответил"),
+    ("telegram_auto_failover", "telegram", "telegram", "", "недоступность Telegram"),
+    ("youtube_auto_failover", "youtube", "partial", "", "Часть проверок"),
+    ("youtube_auto_failover", "youtube", "degraded", "", "снижение качества"),
+    ("youtube_auto_failover", "youtube", "failed", "", "повторную проверку"),
+    ("chatgpt_auto_failover", "chatgpt_services", "chatgpt_services", "", "ChatGPT / Codex"),
+    ("chatgpt_auto_failover", "discord", "discord", "", "Discord"),
+    ("chatgpt_auto_failover", "meta", "meta", "", "Instagram / Facebook"),
+    ("telegram_auto_failover_recovery", "telegram", "", "", "прежний ключ"),
+    ("youtube_auto_failover_recovery", "youtube", "degraded", "", "прерванная смена"),
+    ("auto", "", "", "", "Причина не сохранена"),
+])
+def test_journal_safe_cause(source, service, trigger, reason, expected):
+    b, _, api = fixture()
+    private = "https://hidden.example/" + b.token
+    details = dict(trigger=trigger, reason=reason + private, confirmation=private,
+                   application=private, apply_mode="hot")
+    b._event_history_snapshot = lambda limit: [
+        dict(action=action, source=source, service=service, message=private, details=details)
+        for action in ("key_switch_auto", "key_switch")
+    ] + [dict(action="key_switch", source="web", details={"reason": "manual install"})]
+    rows = api.snapshot("journal", {})["events"]
+    for event in rows[:2]:
+        assert event["event"] == "key_switch_auto" and expected in event["cause"]
+        assert event["apply_mode"] == "hot"
+    assert not rows[2]["cause"] and rows[2]["reason"] == "manual install"
+    assert "hidden.example" not in json.dumps(rows) and b.token not in json.dumps(rows)

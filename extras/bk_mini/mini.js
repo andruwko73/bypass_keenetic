@@ -382,10 +382,13 @@ const origins={mini:'Mini App',web:'Веб',telegram:'Telegram',auto:'Авто',
 function logRow(v){
  const name=eventMap[v.event]||eventMap.event;
  const action=v.command==='remove'?'Удалить компоненты':cmdLabels[commands.indexOf(v.command)];
- const reason=v.recovery?'Восстановление после сбоя':v.event==='key_switch_auto'?('Автосмена'+(v.apply_mode==='hot'?' без перезапуска Xray':v.apply_mode==='restart'?' с перезапуском Xray':'')):({'manual active key refresh':'Повторное применение','manual install':'Ручная установка','manual pool apply':'Выбор из пула'})[v.reason];
+ const auto=v.event==='key_switch_auto';
+ const cause=auto&&(v.cause||(v.recovery?'Восстановление после сбоя':'Причина не сохранена'));
+ const reason=auto?(v.apply_mode==='hot'?'Без перезапуска Xray':v.apply_mode==='restart'?'С перезапуском Xray':''):({ 'manual active key refresh':'Повторное применение','manual install':'Ручная установка','manual pool apply':'Выбор из пула'})[v.reason];
  const meta=[v.proto&&display(v.proto),origins[v.source],v.level==='error'?'Ошибка':['warning','warn'].includes(v.level)?'Предупреждение':''].filter(Boolean);
  const detail=[action,v.service,profiles[profileIds.indexOf(v.profile)],v.key,reason].filter(Boolean).join(' · ');
  return '<article class="event">'+pair('<b>'+name+'</b>',small(stamp(v.ts)))+
+  (cause?'<div>'+esc(cause)+'</div>':'')+
   (detail?'<div>'+esc(detail)+'</div>':'')+small(meta.join(' · '))+'</article>'
 }
 function journal(){

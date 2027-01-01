@@ -805,7 +805,78 @@ def _delete_runtime_pair_overlaps(pair, *, run_command=subprocess.run, strict=Fa
     return result
 
 
-def verified_runtime_cleanup(names, *, run_command=subprocess.run):
+def verified_route_digest(text, names):
+    """Match snapshot-v3 for ordinary IPv4 sets. Otherwise defer to awk."""
+    import hashlib
+    import socket
+    groups = {base + suffix: suffix for suffix in ('', 'udp') for base in (
+        'unblocksh', 'unblockvmess', 'unblockvless', 'unblockvless2', 'unblocktroj', 'unblockhy2',
+    )}
+    wanted = set(names)
+    if not set(groups) <= wanted or not text.isascii() or not text.endswith('\n'):
+        return None
+    created = set()
+    filtered = hashlib.sha256()
+    rows = {'snapshot-v3 1'}
+    owners = {}
+    buckets = {}
+    count = 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0] not in ('create', 'add'):
+            return None
+        op, name, member = parts[:3]
+        if op != 'add' or name in wanted:
+            filtered.update((line + '\n').encode('ascii'))
+        if name not in wanted:
+            continue
+        if op == 'create':
+            if name in created or (name in groups and (
+                    member not in ('hash:net', 'hash:ip') or 'family inet6' in line)):
+                return None
+            rows.update((line, 'set ' + name))
+            created.add(name)
+        elif name not in created:
+            return None
+        elif name not in groups:
+            rows.add(name + ' ' + member)
+        else:
+            count += 1
+            if count > 4096 or len(parts) != 3:
+                return None
+            group = groups[name]
+            addr, slash, bits = member.partition('/')
+            try:
+                packed = socket.inet_pton(socket.AF_INET, addr)
+                if socket.inet_ntop(socket.AF_INET, packed) != addr:
+                    return None
+            except (ValueError, OSError):
+                return None
+            if slash:
+                if not bits.isdecimal() or len(bits) > 2 or not 8 <= int(bits) <= 32 or bits[0] == '0':
+                    return None
+                # Match the conservative /8, /16, /24 buckets of S99unblock.
+                key = (group, packed[:min(3, int(bits) // 8)])
+                if buckets.setdefault(key, name) != name:
+                    buckets[key] = None
+                rows.add(name + ' ' + member)
+                continue
+            first = owners.setdefault((group, packed), name)
+            if first != name:
+                rows.update((first + ' ' + member, name + ' ' + member))
+    if buckets:
+        for (group, packed), owner in owners.items():
+            for size in (1, 2, 3):
+                if buckets.get((group, packed[:size]), owner) != owner:
+                    rows.add(owner + ' ' + socket.inet_ntop(socket.AF_INET, packed))
+                    break
+    if created != wanted:
+        return None
+    stream = '\n'.join(sorted(rows)) + '\n'
+    return hashlib.sha256(text.encode('ascii')).hexdigest(), filtered.hexdigest(), hashlib.sha256(stream.encode('ascii')).hexdigest()
+
+
+def verified_runtime_cleanup(names, *, run_command=subprocess.run, initial=None):
     """Acknowledge only an exact set difference produced by our own deletes."""
     wanted = set(names)
     expected = None
@@ -825,23 +896,37 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run):
                 rows.add(item)
         return rows
 
+    previous = None
+
     def tracked(argv, **kwargs):
-        nonlocal expected, changed
-        result = run_command(argv, **kwargs)
+        nonlocal expected, changed, initial, previous
+        if argv[:2] == ['ipset', 'del'] and (
+                changed or not expected or ('add', *argv[2:]) not in expected):
+            changed = True
+            return subprocess.CompletedProcess(argv, 1)
+        if initial is not None and argv == ['ipset', 'save']:
+            # Only the analysis can consume the scheduler's snapshot.
+            # Reread both owners and their priorities before any removal.
+            result = subprocess.CompletedProcess(argv, 0, stdout=initial)
+            initial = None
+        else:
+            result = run_command(argv, **kwargs)
         if result.returncode:
             changed = True
-        elif argv == ['ipset', 'save'] and expected is None:
-            expected = records(result.stdout)
-        elif argv[:2] == ['ipset', 'del']:
-            item = ('add', *argv[2:])
-            if expected is None or item not in expected:
+        elif argv == ['ipset', 'save']:
+            if expected is None:
+                expected = records(result.stdout)
+            elif previous != result.stdout and records(result.stdout) != expected:
                 changed = True
-            else:
-                expected.remove(item)
+                raise RuntimeError('routing sets changed before cleanup')
+            previous = result.stdout
+        elif argv[:2] == ['ipset', 'del']:
+            expected.remove(('add', *argv[2:]))
+            previous = None
         return result
 
     def delete_batch(name, members):
-        nonlocal changed
+        nonlocal changed, previous
         items = [('add', name, member) for member in members]
         if (changed or not expected or name not in _runtime_set_index() or
                 any(row not in expected or _runtime_ip_network(row[2]) is None or
@@ -855,6 +940,7 @@ def verified_runtime_cleanup(names, *, run_command=subprocess.run):
             changed = True
             return False
         expected.difference_update(items)
+        previous = None
         return True
 
     result = cleanup_runtime_service_route_intersections(

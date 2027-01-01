@@ -81,6 +81,19 @@ def _status_payload(ctx, query=''):
     compact = str((params.get('compact') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
     lite = str((params.get('lite') or [''])[0]).strip().lower() in ('1', 'true', 'yes', 'on')
     cache_key = ('lite' if compact else 'lite_full') if lite else ('compact' if compact else 'full')
+    # Synchronize only equivalent reads in this router's authenticated
+    # status cache. Command, refresh and Mini App paths never take this lock.
+    lock = (_ctx(ctx, 'status_build_locks') or {}).get(cache_key)
+    acquired = lock is not None and lock.acquire(timeout=1.0)
+    try:
+        return _read_status(ctx, cache_key, compact, lite, store=lock is None or acquired)
+    finally:
+        if acquired:
+            lock.release()
+
+
+def _read_status(ctx, cache_key, compact, lite, *, store):
+    revision = _call(ctx, 'status_cache_revision')
     now = _ctx(ctx, 'time_provider', time.time)()
     cache_ttl = float(_ctx(ctx, 'status_api_cache_ttl', 0) or 0)
     if compact and cache_ttl > 0:
@@ -90,11 +103,6 @@ def _status_payload(ctx, query=''):
     progress = _ctx(ctx, 'get_pool_probe_progress', lambda: {})() if pool_enabled else {}
     pool_probe_running = _pool_probe_running(progress)
     pool_probe_paused = _pool_probe_paused(ctx, progress) if pool_enabled else False
-    command_state_getter = _ctx(ctx, 'get_web_command_state')
-    try:
-        web_command_running = bool(command_state_getter and command_state_getter().get('running'))
-    except Exception:
-        web_command_running = False
     cache_getter = _ctx(ctx, 'get_status_api_cache')
     if cache_ttl > 0 and cache_getter and not pool_probe_running and not pool_probe_paused:
         try:
@@ -104,10 +112,15 @@ def _status_payload(ctx, query=''):
         if (
             isinstance(cached, dict) and
             cached.get('payload') is not None and
-            now - float(cached.get('timestamp') or 0) < cache_ttl
+            0 <= now - float(cached.get('timestamp') or 0) < cache_ttl
         ):
             return _guard_status_payload(ctx, cached['payload'])
 
+    command_state_getter = _ctx(ctx, 'get_web_command_state')
+    try:
+        web_command_running = bool(command_state_getter and command_state_getter().get('running'))
+    except Exception:
+        web_command_running = False
     current_keys = _ctx(ctx, 'load_current_keys')()
     snapshot = _ctx(ctx, 'cached_status_snapshot')(current_keys)
     pool_probe_locked = _ctx(ctx, 'pool_probe_locked', lambda: False)
@@ -178,11 +191,14 @@ def _status_payload(ctx, query=''):
     })
     payload = _guard_status_payload(ctx, payload)
     cache_store = _ctx(ctx, 'store_status_api_cache')
-    if cache_ttl > 0 and cache_store and not pool_probe_running and not pool_probe_paused:
-        try:
-            cache_store(payload, now, cache_key)
-        except TypeError:
-            cache_store(payload, now)
+    if store and cache_ttl > 0 and cache_store and not pool_probe_running and not pool_probe_paused:
+        if revision is not None:
+            cache_store(payload, now, cache_key, revision=revision)
+        else:
+            try:
+                cache_store(payload, now, cache_key)
+            except TypeError:
+                cache_store(payload, now)
     return payload
 
 

@@ -159,3 +159,49 @@ def test_lite_queries_never_share_incompatible_pool_summary():
             assert 'router_health' not in result
             assert result['pool_summary'] == (None if compact else {'ok': True})
         assert calls == ['full']
+
+@pytest.mark.parametrize('clients', [1, 2, 4])
+def test_status_reuses_work_per_variant_only(clients):
+    from concurrent.futures import ThreadPoolExecutor
+    from web_get_actions import _status_payload
+    cache, calls, guarded = {}, [], []
+    keys = ('lite', 'lite_full', 'compact', 'full')
+    ctx = dict(pool_enabled=True, status_api_cache_ttl=10, time_provider=lambda: 20,
+               get_web_command_state=lambda: calls.append('command') or {},
+               status_build_locks={k: threading.Lock() for k in keys},
+               get_status_api_cache=cache.get, load_current_keys=lambda: {},
+               store_status_api_cache=lambda p, t, k: cache.update({k: dict(timestamp=t, payload=p)}),
+               cached_status_snapshot=lambda keys: time.sleep(.02) or {},
+               guard_status_payload=lambda p: guarded.append(1) or p,
+               pool_status_summary=lambda keys: {'ok': True})
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        for query in ('lite=1&compact=1', 'lite=1', 'compact=1', ''):
+            results = list(pool.map(lambda q: _status_payload(ctx, q), [query] * clients))
+            assert all(('router_health' in p) == ('lite' not in query) for p in results)
+            assert all(bool(p['pool_summary']) == ('compact' not in query) for p in results)
+    assert len(calls) == len(cache) == 4
+    assert len(guarded) == clients * 4
+    ctx['get_pool_probe_progress'] = lambda: {'running': True, 'total': 2}
+    assert _status_payload(ctx)['pool_probe_running']
+    assert not cache['full']['payload']['pool_probe_running']
+
+
+def test_status_invalidated_during_build_cannot_repopulate_cache():
+    from web_get_actions import _status_payload
+    tree = ast.parse((APP / 'bot.py').read_text(encoding='utf-8'))
+    names = {'_get_web_status_api_cache', '_store_web_status_api_cache', '_invalidate_web_status_api_cache',
+             '_reset_web_status_payloads'}
+    env = dict(web_status_api_cache={}, web_status_api_cache_lock=threading.Lock(),
+               _process_rss_kb=lambda: 0, time=time, _invalidate_pool_summary_cache=lambda: None)
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(APP / 'bot.py'), 'exec'), env)
+    get = env['_get_web_status_api_cache']
+    ctx = dict(pool_enabled=True, status_api_cache_ttl=10, get_status_api_cache=get,
+               load_current_keys=lambda: {}, store_status_api_cache=env['_store_web_status_api_cache'],
+               status_cache_revision=lambda: env['web_status_api_cache'].get('revision', False),
+               cached_status_snapshot=lambda _: env['_invalidate_web_status_api_cache']() or {})
+    _status_payload(ctx, 'compact=1')
+    assert get('compact') is None
+    ctx['cached_status_snapshot'] = lambda _: {'web': {'updated': True}}
+    assert _status_payload(ctx, 'compact=1')['web']['updated']
+    assert get('compact')['payload']['web']['updated']

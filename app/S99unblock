@@ -860,7 +860,6 @@ runtime_ipset_save_signature() (
             return ((k in buckets) && buckets[k] != owner)
         }
         function possible_match(group, addr, owner, oct, k) {
-            if ((group SUBSEP addr) in shared) return 1
             if (!(group in ranged)) return 0
             split(addr, oct, ".")
             k=group SUBSEP oct[1]
@@ -901,11 +900,14 @@ runtime_ipset_save_signature() (
                 print row
                 next
             }
+            # Emit both owners on collision. sort -u also handles a
+            # third owner. Only a later subnet or fallback needs a walk.
             key=group SUBSEP $3
-            if ((key in seen) && seen[key] != $2) shared[key]=1
+            if ((key in seen) && seen[key] != $2) {
+                print seen[key] " " $3
+                print row
+            }
             seen[key]=$2
-            owners[++count]=$2
-            addresses[count]=$3
             next
         }
         NF && (NF < 3 || ($1 != "create" && $1 != "add")) { bad=1 }
@@ -915,12 +917,15 @@ runtime_ipset_save_signature() (
                 print "set " name
                 if (!created[name]) fast=0
             }
-            for (i=1; i<=count; i++) {
-                owner=owners[i]
-                group=kind[owner]
-                if (fast != 1 || full[group] ||
-                    possible_match(group, addresses[i], owner))
-                    print owner " " addresses[i]
+            if (fast != 1 || full["tcp"] || full["udp"] ||
+                ("tcp" in ranged) || ("udp" in ranged)) {
+                for (key in seen) {
+                    owner=seen[key]
+                    group=kind[owner]
+                    addr=substr(key, length(group)+2)
+                    if (fast != 1 || full[group] || possible_match(group, addr, owner))
+                        print owner " " addr
+                }
             }
             for (name in full) if (full[name]) print "full " name
             print "snapshot-v3 " fast
@@ -942,7 +947,9 @@ runtime_ipset_signature() {
     # The cache never acknowledges a worker run or changes the forced deadline.
     scan="$RUNTIME_DEDUPE_LOCK_DIR/scan"
     cache="$RUNTIME_DEDUPE_STATE_FILE.input"
-    if ! (umask 077; ulimit -f 1024 && ipset save > "$scan") 2>/dev/null; then
+    if [ -n "${verified_path:-}" ] && [ "$verified_path" = "$RUNTIME_DEDUPE_LOCK_DIR/verified.save" ]; then
+        scan=$verified_path
+    elif ! (umask 077; ulimit -f 1024 && ipset save > "$scan") 2>/dev/null; then
         rm -f "$scan"
         runtime_ipset_save_signature
         return
@@ -951,38 +958,67 @@ runtime_ipset_signature() {
     prefix="v7:${BYPASS_RUNTIME_DEDUPE_FAST:-1}:$ROUTE_IPSET_SIGNATURE_SETS"
     raw="${raw%% *}"
     [ "${#raw}" = 64 ] || return 1
+    # An input and its postimage can alternate on DNS renewals.
+    # Cache only parses. Reappearing conflicts still need a live worker.
+    backup_raw= backup_subset= backup_digest=
     if [ -r "$cache" ] && {
-        IFS= read -r previous && read -r prior subset saved
-    } < "$cache" && [ "$prefix" = "$previous" ] && [ "${#saved}" = 64 ]; then
+        IFS= read -r previous && read -r prior subset saved &&
+        [ "$prefix" = "$previous" ] && [ "${#saved}" = 64 ] && {
+            [ "$raw" = "$prior" ] ||
+            read -r backup_raw backup_subset backup_digest || backup_digest=
+        }
+    } < "$cache"; then
         if [ "$raw" = "$prior" ]; then
             rm -f "$scan"
             printf '%s\n' "$saved"
             return
         fi
+        if [ "$raw" = "$backup_raw" ] && [ "${#backup_digest}" = 64 ]; then
+            rm -f "$scan"
+            printf '%s\n' "$backup_digest"
+            return
+        fi
     else
-        subset=-
+        subset=- saved=
     fi
-    filtered=$(
-        set -o pipefail 2>/dev/null || exit 1
-        awk -v sets="$ROUTE_IPSET_SIGNATURE_SETS" '
-            BEGIN {n=split(sets,a," ");for (i=1;i<=n;i++) wanted[a[i]]=1}
-            NF && (NF<3 || ($1!="create" && $1!="add")) {exit 1}
-            $1!="add" || ($2 in wanted)
-        ' "$scan" | sha256sum
-    ) || filtered=-
-    filtered="${filtered%% *}"
-    if [ "${#filtered}" = 64 ] && [ "$filtered" = "$subset" ]; then
-        rm -f "$scan"
-        printf '%s\n' "$saved"
-        return
+    if [ "$raw" = "${verified_raw:-}" ] && [ "${#verified_derived}" = 64 ] &&
+       [ "${#verified_filtered}" = 64 ]; then
+        filtered=$verified_filtered
+        derived=$verified_derived
+    else
+        filtered=$(
+            set -o pipefail 2>/dev/null || exit 1
+            awk -v sets="$ROUTE_IPSET_SIGNATURE_SETS" '
+                BEGIN {n=split(sets,a," ");for (i=1;i<=n;i++) wanted[a[i]]=1}
+                NF && (NF<3 || ($1!="create" && $1!="add")) {exit 1}
+                $1!="add" || ($2 in wanted)
+            ' "$scan" | sha256sum
+        ) || filtered=-
+        filtered="${filtered%% *}"
+        if [ "${#filtered}" = 64 ] && [ "$filtered" = "$subset" ]; then
+            rm -f "$scan"
+            printf '%s\n' "$saved"
+            return
+        fi
+        if [ "${#filtered}" = 64 ] && [ "$filtered" = "$backup_subset" ] &&
+           [ "${#backup_digest}" = 64 ]; then
+            rm -f "$scan"
+            printf '%s\n' "$backup_digest"
+            return
+        fi
+        derived=$(
+            ipset() { cat "$scan"; }
+            runtime_ipset_save_signature
+        ) || return 1
     fi
-    derived=$(
-        ipset() { cat "$scan"; }
-        runtime_ipset_save_signature
-    ) || return 1
-    rm -f "$scan"
+    # Hand the exact first dump to the worker under this same lock.
+    # Alias and priority checks before deletion still read the live sets.
+    [ "${keep_initial:-0}" = 1 ] || rm -f "$scan"
     if [ "${#derived}" = 64 ]; then
-        (umask 077; printf '%s\n%s\n' "$prefix" "$raw $filtered $derived" > "$RUNTIME_DEDUPE_LOCK_DIR/input") &&
+        (umask 077; {
+            printf '%s\n%s\n' "$prefix" "$raw $filtered $derived" || exit 1
+            if [ "${#saved}" = 64 ]; then printf '%s\n' "$prior $subset $saved"; fi
+        } > "$RUNTIME_DEDUPE_LOCK_DIR/input") &&
             mv -f "$RUNTIME_DEDUPE_LOCK_DIR/input" "$cache" || rm -f "$RUNTIME_DEDUPE_LOCK_DIR/input"
     fi
     printf '%s\n' "$derived"
@@ -1006,7 +1042,10 @@ route_content_signature() {
 $route_hashes
 EOF
     [ "$#" = 0 ] || return 1
-    line=$(printf '%s\n' "$route_hashes" | sha256sum) || return 1
+    line=$(sha256sum <<EOF
+$route_hashes
+EOF
+    ) || return 1
     digest=${line%% *}
     [ "${#digest}" = 64 ] || return 1
     case "$line" in "$digest  -"|"$digest *-") ;; *) return 1 ;; esac
@@ -1069,7 +1108,8 @@ runtime_dedupe_signature() {
 runtime_dedupe_due() {
     now="$(date +%s 2>/dev/null || echo 0)"
     dedupe_input=""
-    signature="$(runtime_dedupe_signature)" || return 1
+    verified_raw= verified_path=
+    signature="$(keep_initial=1 runtime_dedupe_signature)" || return 1
     dedupe_input="$signature"
     last_signature=""
     last_run_at=0
@@ -1129,7 +1169,11 @@ run_service_runtime_dedupe() {
     [ -n "$python_bin" ] || return 1
     [ -f /opt/etc/bot/service_routes.py ] || return 1
     verified_dump="$RUNTIME_DEDUPE_LOCK_DIR/verified.save"
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" -S - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" <<'PY'
+    initial=""
+    if [ "${dedupe_locked:-0}" = 1 ] && [ -s "$RUNTIME_DEDUPE_LOCK_DIR/scan" ]; then
+        initial="$RUNTIME_DEDUPE_LOCK_DIR/scan"
+    fi
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" -S - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" "${BYPASS_RUNTIME_DEDUPE_FAST:-1}" "$initial" <<'PY'
 import sys
 
 # Cache five routing modules on tmpfs, never in /opt.
@@ -1204,7 +1248,11 @@ except (EOFError, ValueError, ImportError):
     import route_intersections
 
 from service_routes import verified_runtime_cleanup
-result, verified = verified_runtime_cleanup(sys.argv[2].split())
+initial = None
+if sys.argv[4]:
+    with open(sys.argv[4], encoding='utf-8') as source:
+        initial = source.read()
+result, verified = verified_runtime_cleanup(sys.argv[2].split(), initial=initial)
 deleted = int(result.get('deleted_members') or 0)
 failed = int(result.get('failed_members') or 0)
 if deleted or failed:
@@ -1221,12 +1269,28 @@ if deleted:
     import os
     with os.fdopen(os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
         stream.write(verified)
+    # Reuse the existing process for large IPv4 dumps. The shell
+    # still verifies the exact bytes, policy and list revision on return.
+    if sys.argv[3] == '1' and 16384 <= len(verified) <= 524288:
+        try:
+            digests = service_routes.verified_route_digest(verified, sys.argv[2].split())
+            if digests:
+                with os.fdopen(os.open(sys.argv[1] + '.digest', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+                    print(*digests, file=stream)
+        except Exception:
+            pass
 PY
     rc=$?
     if [ "$rc" -eq 0 ] && [ -s "$verified_dump" ]; then
         # Hash the verified postimage only. A subsequent DNS edit must
         # mismatch it on the next tick, not be swallowed by a new live read.
         verified_signature=$(
+            keep_initial=0
+            verified_path=$verified_dump
+            verified_raw=
+            if [ -f "$verified_dump.digest" ]; then
+                read -r verified_raw verified_filtered verified_derived < "$verified_dump.digest" || verified_raw=
+            fi
             ipset() { cat "$verified_dump"; }
             runtime_dedupe_signature
         ) || rc=3
@@ -1237,7 +1301,7 @@ PY
             rc=3
         fi
     fi
-    rm -f "$verified_dump"
+    rm -f "$verified_dump" "$verified_dump.digest"
     return "$rc"
 }
 
@@ -1245,7 +1309,7 @@ cleanup_runtime_dedupe_lock() {
     [ "$dedupe_locked" = 1 ] || return 0
     dedupe_locked=0
     owns_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner" || return 1
-    for item in scan input verified.save priority.save priority.pairs; do
+    for item in scan input verified.save verified.save.digest priority.save priority.pairs; do
         [ ! -f "$RUNTIME_DEDUPE_LOCK_DIR/$item" ] || rm -f "$RUNTIME_DEDUPE_LOCK_DIR/$item"
     done
     release_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner"

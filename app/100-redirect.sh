@@ -356,28 +356,20 @@ check_mangle_reset() (
 
 # Only skip a short burst when the previous pass left all inputs unchanged
 # and the kernel still has the same ordered rules. A partial read is a miss.
-redirect_signature() (
+# Each caller already captures stdout in an isolated command substitution.
+redirect_signature() {
     set -o pipefail 2>/dev/null || exit 1
     # One ordered read. Keep the mangle digest separate so a Keenetic reset
     # does not invalidate a previously verified NAT and policy configuration.
     # These lines are data for comparison only, never replayed as commands.
-    tables=$(iptables-save 2>/dev/null | awk '
+    graph=$(iptables-save 2>/dev/null | awk \
+        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
         /^#/ || !NF { next }
         /^\*/ { if (opened || seen[$0]++) exit 1; opened=1; n++ }
         !opened { exit 1 }
         /^:/ { sub(/\[[0-9]+:[0-9]+\]$/, "") }
         /^COMMIT$/ { opened=0 }
         { print }
-        END { if (!n || opened) exit 1 }
-    ') || exit 1
-    mangle=$(printf '%s\n' "$tables" | awk '
-        /^\*mangle$/ { on=1 }
-        on { print }
-        /^COMMIT$/ { on=0 }
-    ') || exit 1
-    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
-    shape=$(printf '%s\n' "$tables" | awk \
-        -v learn="$TELEGRAM_CALL_LEARN_CHAIN" -v proxy="$TELEGRAM_CALL_TPROXY_CHAIN" '
         /^\*/ { section=$1; next }
         /^COMMIT$/ { section=""; next }
         $1==":PREROUTING" {
@@ -397,12 +389,27 @@ redirect_signature() (
             }
         }
         END {
+            if (!n || opened) exit 1
             if (!nat || !filter || !mangle || learn=="" || proxy=="" || learn==proxy) print "other"
             else if (!any) print "reset"
             else if (target && jump[learn] && jump[proxy]) print "ready"
             else print "other"
         }
     ') || exit 1
+    # Section markers are complete lines from the validated save, never
+    # fragments of a rule. Keep the original order for the layout check.
+    nl='
+'
+    shape=${graph##*"$nl"}
+    tables=${graph%"$nl"*}
+    frame="$nl$tables$nl"
+    mangle=
+    case "$frame" in
+        *"$nl*mangle$nl"*)
+            block="$nl"${frame#*"$nl*mangle$nl"}
+            mangle="*mangle${block%%"${nl}COMMIT$nl"*}${nl}COMMIT" ;;
+    esac
+    digest=$(printf '%s\n' "$mangle" | sha256sum) || exit 1
     if [ "$check_reset" = 1 ]; then
         [ "$shape" = ready ] && check_mangle_reset || exit 1
     fi
@@ -568,9 +575,29 @@ ipv6:$required6"}
         [ "${#hash}" = 64 ] || exit 1
         case "$hash" in *[!0-9a-f]*) exit 1 ;; esac
     done
+    # On a full pass only, also describe the ordered layout outside
+    # Keenetic's dynamic forwarding leaves. Never replace the exact seal.
+    if [ "${1:-}" = layout ]; then
+        layout=$(printf '%s\n' "$tables" | awk '
+            /^\*/ { tab=$1 }
+            /^COMMIT$/ { tab="" }
+            $1=="-A" && $2 ~ /^_NDM_UPNP_[A-Za-z0-9_]+$/ &&
+                $0 ~ / --match-set / && $0 ~ / --dport / &&
+                $0 !~ / (unblock|bypass_|BYPASS)/ {
+                if (tab=="*nat" && / -j DNAT --to-destination /) next
+                if (tab=="*filter" && / -j ACCEPT$/) next
+            }
+            tab=="*filter" && $1=="-A" && $2 ~ /^_NDM_[A-Za-z0-9_]+_FWD$/ &&
+                NF==4 && $3=="-j" && $4=="RETURN" { next }
+            { print }
+        ' | sha256sum) || exit 1
+        layout=${layout%% *}
+        [ "${#layout}" = 64 ] || exit 1
+        printf '%s ' "$layout"
+    fi
     common="r3.${inputs%% *}.${network%% *}.${policy_sets%% *}.${ipv4%% *}.${ipv6%% *}"
     printf '%s:%s:%s:%s\n' "$common" "${members%% *}" "${digest%% *}" "$shape"
-)
+}
 
 # Only aggregate counts in tmpfs. The event lock serializes writers.
 redirect_note() {
@@ -639,10 +666,18 @@ redirect_miss_causes() {
 }
 
 redirect_commit() {
-    (umask 077; printf '%s %s\n' "$1" "$redirect_now" > "$REDIRECT_LOCK_DIR/verified") &&
+    (umask 077; {
+        printf '%s %s\n' "$1" "$redirect_now" || exit 1
+        if [ "${#new_layout}" = 64 ]; then
+            printf '%s\n' "$new_layout"
+        elif [ "${#old_layout}" = 64 ] && [ "${1%%:*}" = "${last_digest%%:*}" ]; then
+            printf '%s\n' "$old_layout"
+        fi
+    } > "$REDIRECT_LOCK_DIR/verified") &&
         mv -f "$REDIRECT_LOCK_DIR/verified" "$redirect_state" || rm -f "$REDIRECT_LOCK_DIR/verified"
 }
 
+new_layout= old_layout=
 redirect_before=""
 age=""
 repair_target=""
@@ -652,7 +687,9 @@ if [ "${BYPASS_REDIRECT_VERIFY_CACHE:-1}" = 1 ] && [ -f "$0" ]; then
     read -r redirect_now _ < /proc/uptime
     redirect_now=${redirect_now%%.*}
     if redirect_before=$(redirect_signature) && [ -n "$redirect_before" ]; then
-        if [ -f "$redirect_state" ] && read -r last_digest last_second < "$redirect_state" &&
+        if [ -f "$redirect_state" ] && {
+            read -r last_digest last_second && { read -r old_layout || old_layout=; }
+        } < "$redirect_state" &&
            [ "$redirect_now" -ge "$last_second" ] 2>/dev/null; then
             age=$((redirect_now - last_second))
             if [ "$last_digest" = "$redirect_before" ] && [ "$age" -lt 30 ]; then
@@ -2301,7 +2338,31 @@ refresh_mobile_push_priority
 refresh_chrome_remote_desktop_tproxy
 
 if [ "$redirect_failed" = 0 ] && [ -n "$redirect_before" ] &&
-   redirect_after=$(redirect_signature); then
+   redirect_after=$(redirect_signature layout); then
+    new_layout=${redirect_after%% *}
+    redirect_after=${redirect_after#* }
+    # A router UPnP event may also detach our NAT rules. Allow a new
+    # foreign layout only after the complete repair, never before it.
+    # Verify all inputs, IPv6 and the full mangle graph and re-read the
+    # exact (including UPnP and membership) result before committing it.
+    if [ -z "$proxy_action" ] && [ -n "$age" ] && [ "$age" -lt 900 ] &&
+       [ "${BYPASS_REDIRECT_DYNAMIC_SETS:-1}" = 1 ] &&
+       [ "${redirect_after##*:}" = ready ] && [ "${#old_layout}" = 64 ] &&
+       [ "$new_layout" = "$old_layout" ] &&
+       [ "${redirect_after%%:*}" != "${last_digest%%:*}" ] &&
+       [ "${redirect_after%.*.*:*}" = "${last_digest%.*.*:*}" ] &&
+       [ "${redirect_after%.*.*:*}" = "${redirect_before%.*.*:*}" ] &&
+       [ "${redirect_after#*:*:}" = "${last_digest#*:*:}" ]; then
+        current_policy=${redirect_after%%:*}
+        prior_policy=${last_digest%%:*}
+        input_policy=${redirect_before%%:*}
+        if [ "${current_policy##*.}" = "${prior_policy##*.}" ] &&
+           [ "${current_policy##*.}" = "${input_policy##*.}" ] &&
+           checked_again=$(redirect_signature) && [ "$checked_again" = "$redirect_after" ]; then
+            redirect_commit "$redirect_after"
+            exit 0
+        fi
+    fi
     if [ "$redirect_after" != "$redirect_before" ]; then
         # check_mangle_reset proves exact ordered additions and unchanged
         # foreign rules. For a recent set change also require the last known

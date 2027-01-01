@@ -4531,6 +4531,7 @@ active_mode_status_cache = {
 }
 active_mode_status_cache_lock = threading.Lock()
 web_status_api_cache_lock = threading.Lock()
+web_status_build_locks = {key: threading.Lock() for key in ('lite', 'lite_full', 'compact', 'full')}
 web_pools_api_cache_lock = threading.Lock()
 web_pools_api_build_lock = threading.Lock()
 web_service_routes_cache_lock = threading.Lock()
@@ -7303,8 +7304,7 @@ def _clear_runtime_memory_caches(clear_status=False, *, clear_pool_summary=False
     with status_refresh_lock:
         status_refresh_last_started_at.clear()
         status_refresh_last_finished_at.clear()
-    with web_status_api_cache_lock:
-        web_status_api_cache.update({'timestamp': 0, 'payload': None, 'payloads': {}})
+    _reset_web_status_payloads()
     with active_mode_status_cache_lock:
         active_mode_status_cache.update({'timestamp': 0, 'signature': None, 'status': None})
     if clear_pool_summary:
@@ -9659,11 +9659,16 @@ def _invalidate_status_snapshot_cache():
 
 
 def _invalidate_web_status_api_cache():
+    _reset_web_status_payloads()
+    _invalidate_pool_summary_cache()
+
+
+def _reset_web_status_payloads():
     with web_status_api_cache_lock:
         web_status_api_cache['timestamp'] = 0
         web_status_api_cache['payload'] = None
         web_status_api_cache['payloads'] = {}
-    _invalidate_pool_summary_cache()
+        web_status_api_cache['revision'] = object()
 
 
 def _invalidate_pool_data_cache():
@@ -9828,15 +9833,16 @@ def _get_web_status_api_cache(cache_key='full'):
         } if payload is not None and str(cache_key or 'full') == 'full' else None
 
 
-def _store_web_status_api_cache(payload, timestamp=None, cache_key='full'):
+def _store_web_status_api_cache(payload, timestamp=None, cache_key='full', *, revision=None):
     rss_kb = int(_process_rss_kb() or 0)
     if rss_kb and MEMORY_CLEANUP_RSS_KB > 0 and rss_kb >= MEMORY_CLEANUP_RSS_KB:
-        with web_status_api_cache_lock:
-            web_status_api_cache.update({'timestamp': 0, 'payload': None, 'payloads': {}})
+        _reset_web_status_payloads()
         return
     key = str(cache_key or 'full')
     cache_timestamp = time.time() if timestamp is None else timestamp
     with web_status_api_cache_lock:
+        if revision is not None and revision is not web_status_api_cache.get('revision', False):
+            return
         payloads = web_status_api_cache.setdefault('payloads', {})
         payloads[key] = {'timestamp': cache_timestamp, 'payload': payload}
         if key == 'full':
@@ -16383,6 +16389,8 @@ def _web_get_context(handler):
         'refresh_status_caches_async': refresh_status_caches,
         'pool_probe_locked': pool_probe_lock.locked,
         'get_status_api_cache': _get_web_status_api_cache,
+        'status_build_locks': web_status_build_locks,
+        'status_cache_revision': lambda: web_status_api_cache.get('revision', False),
         'store_status_api_cache': _store_web_status_api_cache,
         'guard_status_payload': _web_status_payload_with_polling_guard,
         'status_api_cache_ttl': WEB_STATUS_API_CACHE_TTL,

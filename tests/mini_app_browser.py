@@ -40,6 +40,7 @@ def main(output=None):
     fixture._event_history_snapshot = lambda limit: [
         dict(
             action="key_switch_auto",
+            details={"trigger": "telegram"},
             protocol="vless",
             source="telegram_auto_failover",
             service="telegram",
@@ -582,6 +583,7 @@ def main(output=None):
             hit("proto:0")
             hit("nav:log")
             contains("Автосмена ключа")
+            contains("недоступность Telegram")
             verify_layout()
             if output:
                 page.screenshot(path=output / "journal.png")
