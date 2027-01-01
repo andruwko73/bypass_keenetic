@@ -13,7 +13,8 @@ import pytest
 def test_route_cache_validates_source_and_fails_open(tmp_path):
     script = (Path(__file__).parents[1] / 'app/S99unblock').read_text('utf8')
     start = script.index('def prepare_route_cache():')
-    code = script[start:script.index('result, verified =', start)]
+    last_import = 'from service_routes import verified_runtime_cleanup'
+    code = script[start:script.index(last_import, start) + len(last_import)]
     root = tmp_path / 'modules'
     root.mkdir()
     prefix = str(tmp_path / 'cache-')
