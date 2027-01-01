@@ -7079,7 +7079,19 @@ def test_runtime_startup_limits_router_flash_and_overhead():
     assert 'def _check_youtube_protocol_for_background' in source
     assert 'POOL_FAILOVER_PROCESS_WORKER_ENABLED and not POOL_PROBE_WORKER_MODE' in source
     assert 'POOL_FAILOVER_PROCESS_WORKER_ENABLED and not HEALTH_CHECK_WORKER_MODE' in source
-    assert 'check_telegram_api=_check_telegram_api_for_background' in source
+    # Exercise the actual callback binding, including any profiling wrapper.
+    from proxy_apply_coordinator import recovery_phase
+    recovery = next(n for n in ast.parse(source).body
+                    if isinstance(n, ast.FunctionDef) and n.name == '_attempt_auto_failover')
+    callback, = [n.value for n in ast.walk(recovery)
+                 if isinstance(n, ast.keyword) and n.arg == 'check_telegram_api']
+    def background(proxy_url, **kwargs):
+        return proxy_url, kwargs
+    bound = eval(compile(ast.Expression(callback), '<recovery callback>', 'eval'), {
+        '__builtins__': {}, 'recovery_phase': recovery_phase,
+        '_check_telegram_api_for_background': background,
+    })
+    assert bound('fixture', read_timeout=10) == ('fixture', {'read_timeout': 10})
     assert 'metrics=yt_metrics' in source
     assert "profile='emergency'" in youtube_failover_runtime_source
     candidate_parent_block = source.split('def _find_pool_failover_candidate_in_process', 1)[1].split(
