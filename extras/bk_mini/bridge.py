@@ -49,12 +49,14 @@ COMMANDS = (
     "reboot",
     "remove",
 )
+DEDUPE_LOCK = "/tmp/bypass-runtime-dedupe.lock"
 READS = (
     "overview",
     "pools",
     "subscriptions",
     "checks",
     "routes",
+    "overlaps",
     "list",
     "journal",
     "health",
@@ -96,6 +98,7 @@ ACTIONS = {
     "service_profile_apply": ("profile_id", "routes", "H"),
     "route_list_move": ("source_list target_list", "routes", "H"),
     "route_intersections_resolve": ("target_route", "routes", "H"),
+    "route_intersections_keep": ("member_id target_protocol", "overlaps", "H"),
     "route_diagnostics/save": (
         "label url device wan protocols direct_allowed revision",
         "diagnostics",
@@ -466,6 +469,13 @@ class Bridge:
             )
         if name == "diagnostics":
             return self.diagnostics()
+        if name == "overlaps":
+            require(mode == "advanced", 403, "mode")
+            signature = self.file_versions()
+            revision = self.digest(mode, signature, self.assignments())
+            details = self.intersections(signature, details=True)
+            require(self.file_versions() == signature, 409, "changed")
+            return dict(revision=revision, **details)
         if name == "routes":
             return self.routes(True)
         if name == "list":
@@ -574,6 +584,7 @@ class Bridge:
         heavy = op in (
             "pool_import", "pool_probe", "pool_resume", "pool_subscription_refresh",
             "service_profile_apply", "route_intersections_resolve", "route_diagnostics/run",
+            "route_intersections_keep",
         ) or (op == "command" and (args or {}).get("command") in ("update", "rollback_update"))
         if heavy:
             require(policy == "ready", 503, "reserve")
@@ -865,14 +876,14 @@ class Bridge:
             **self.intersections(signature),
         )
 
-    def intersections(self, signature):
+    def intersections(self, signature, *, details=False):
         # The HTML helper can schedule changes. The two read-only analyses
         # below never trigger repair and keep dynamic sets out of file moves.
         import route_intersections as ri
 
         key = (signature, ri.runtime_ipset_signature())
         cached = self.overlap_cache
-        if cached and cached[0] == key and time.monotonic() - cached[1] < 10:
+        if not details and cached and cached[0] == key and time.monotonic() - cached[1] < 10:
             return cached[2]
         static = ri.analyze_route_intersections(include_runtime=False)
         files = number(static.get("file_count"))
@@ -898,7 +909,7 @@ class Bridge:
         traffic = {
             name: kind for sets in ri.ROUTE_IPSET_SETS.values() for name, kind in sets
         }
-        details = [
+        groups = [
             dict(
                 traffic=next(
                     (
@@ -919,15 +930,104 @@ class Bridge:
             files=files,
             shared=shared,
             runtime=runtime,
-            overlaps=details,
+            overlaps=groups,
             truncated=bool(
                 static.get("truncated")
-                or len(issues) >= ri.MAX_ISSUES
+                or len(issues) > len(groups) or len(issues) >= ri.MAX_ISSUES
                 or (files or 0) >= ri.MAX_ISSUES
             ),
         )
-        self.overlap_cache = (key, time.monotonic(), result)
+        if not details:
+            self.overlap_cache = (key, time.monotonic(), result)
+            return result
+
+        # Only an explicit, authenticated read gets address details. Never
+        # add them to the shared summary cache, action log or confirmation URL.
+        import ipaddress
+
+        def entries(items):
+            rows = []
+            for item in items[:20]:
+                values = item.get("entries") or [item.get("entry")]
+                names = []
+                for raw in values[:2]:
+                    value = str(raw or "").split("#", 1)[0].strip()
+                    if re.fullmatch(r"[a-zA-Z0-9_.*:-]{1,253}(?:/[0-9]{1,3})?", value):
+                        names.append(value)
+                rows.append(dict(names=names, routes=[
+                    by_route[r] for r in item.get("routes", []) if r in by_route
+                ]))
+            return rows
+
+        result["file_rows"] = entries(static.get("issues", []))
+        result["shared_rows"] = entries(static.get("allowed_shared_entries", []))
+        result["truncated"] |= bool(
+            static.get("allowed_shared_truncated") or (shared or 0) > 20 or (files or 0) > 20
+        )
+        for group, issue in zip(groups, issues):
+            group["samples"] = []
+            for value in issue.get("samples", [])[:8]:
+                try:
+                    nets = [ipaddress.ip_network(v, strict=False) for v in value.split(" / ")]
+                except (ValueError, AttributeError):
+                    continue
+                if len(nets) not in (1, 2):
+                    continue
+                if len(value) > 96 or not re.fullmatch(r"[0-9a-fA-F.:/ ]+", value):
+                    continue
+                item = dict(address=value)
+                if len(nets) == 1 and "/" not in value and len(group["routes"]) == 2:
+                    item["id"] = self.digest("member", signature, group["routes"], group["traffic"], value)
+                group["samples"].append(item)
         return result
+
+    def keep_member(self, form):
+        # The pair and host come only from the fresh server-side analysis.
+        import route_intersections as ri
+        import service_routes as sr
+
+        host, routes, kind = form["member"]
+        target = form["target_protocol"][0]
+        names = {p: next(name for name, k in ri.ROUTE_IPSET_SETS[FILES[PROTOS.index(p)][:-4]]
+                         if k == kind) for p in routes}
+        other = next(p for p in routes if p != target)
+        keep, drop = names[target], names[other]
+        protected = {
+            ri.ROUTE_PRIORITY_IPSET_SETS.get(FILES[PROTOS.index(p)][:-4], {}).get(kind)
+            for p in routes
+        } - {None}
+
+        def current():
+            return ri.read_runtime_ipset_members_map(
+                {keep, drop} | protected, run_command=subprocess.run, strict=True
+            )
+
+        try:
+            members = current()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            require(False, 409, "changed")
+        require(host in members[keep] and host in members[drop], 409, "changed")
+        priorities = set().union(*(members[p] for p in protected))
+        require(not sr._runtime_network_in_priority(
+            sr._runtime_ip_network(host), sr._runtime_priority_networks(priorities)
+        ), 409, "priority")
+        require(self.file_versions() == form["versions"], 409, "changed")
+        require(not any(os.path.lexists(p) for p in (
+            "/tmp/bypass-unblock-ipset.lock", "/tmp/bypass-redirect-iptables-ipv4.lock",
+            DEDUPE_LOCK + ".dns",
+        )), 409, "busy")
+        self.overlap_cache = None
+        try:
+            done = subprocess.run(
+                ["ipset", "del", drop, host], timeout=3,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            after = current()
+            if done.returncode or host not in after[keep] or host in after[drop]:
+                return "partial"
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return "unknown"
+        return "done"
 
     def diagnostics(self):
         from route_profiles import profile_fingerprint
@@ -1076,6 +1176,7 @@ class Bridge:
             self.check_memory(op, args)
         p = args.get("type") or "vless"
         page = args.get("page", "0")
+        versions = self.file_versions() if view == "overlaps" else None
         snap = self.snapshot(
             view, dict(type=p, list_name=args.get("list_name"), page=page)
         )
@@ -1126,6 +1227,16 @@ class Bridge:
                 if self.digest(p, v["id"]) == args["subscription_id"]
             ]
             require(len(form["subscription_id"]) == 1, 409, "changed")
+        if op == "route_intersections_keep":
+            found = [
+                (m["address"], group["routes"], group["traffic"])
+                for group in snap["overlaps"] for m in group["samples"]
+                if m.get("id") and m["id"] == args["member_id"]
+                and args["target_protocol"] in group["routes"]
+            ]
+            require(len(found) == 1, 409, "changed")
+            form["member"] = found[0]
+            form["versions"] = versions
         if op == "custom_check_delete":
             form["id"] = [
                 v["id"]
@@ -1158,6 +1269,7 @@ class Bridge:
             "save_unblock_list": "Сохранить список",
             "route_list_move": "Перенести список",
             "route_intersections_resolve": "Собрать пересечения",
+            "route_intersections_keep": "Исправить один активный IP",
             "append_socialnet": "Добавить набор",
             "remove_socialnet": "Удалить набор",
             "custom_check_add": "Добавить проверку",
@@ -1169,10 +1281,30 @@ class Bridge:
         }.get(request["op"], request["op"])
         return self.access.prepare(sid, request, level, label)
 
+    def apply_member(self, request):
+        # Share the scheduler workspace. Never evict a current owner or
+        # touch any files in an existing directory.
+        lock = DEDUPE_LOCK
+        try:
+            os.mkdir(lock, 0o700)
+        except FileExistsError:
+            require(False, 409, "busy")
+        owned = os.stat(lock, follow_symlinks=False)
+        try:
+            _, form = self.check(request)
+            require(os.path.samestat(owned, os.stat(lock, follow_symlinks=False)), 409, "busy")
+            return self.keep_member(form)
+        finally:
+            if os.path.samestat(owned, os.stat(lock, follow_symlinks=False)):
+                os.rmdir(lock)
+
     def perform(self, request):
         b = self.b
         require(b.mutation_gate.acquire(blocking=False), 409, "busy")
         try:
+            if isinstance(request, dict) and request.get("op") == "route_intersections_keep":
+                require(self.cfg["write"], 403, "readonly")
+                return self.apply_member(request)
             _, form = self.check(request)
             operation = request["op"]
             if operation == "pool_resume":

@@ -626,6 +626,73 @@ def test_route_icons_from_application_catalog():
     ]
 
 
+@pytest.mark.parametrize("kind,target", [("tcp", "vless2"), ("udp", "vless")])
+def test_owner_selects_one_live_host_only(monkeypatch, tmp_path, kind, target):
+    import bk_mini.bridge as bridge
+    import route_intersections as ri
+
+    b, _, api = fixture()
+    member = "192.0.2.7"
+    sets = {name: {member} for name in (
+        "unblockvless", "unblockvless2", "unblockvlessudp", "unblockvless2udp"
+    )}
+    sets.update(unblockvlesspriority=set(), unblockvless2priority=set())
+    calls = []
+
+    def kernel(cmd, **kw):
+        if cmd == ["ipset", "save"]:
+            return SimpleNamespace(returncode=0, stdout="".join(
+                f"create {k} hash:ip\n" + "".join(f"add {k} {v}\n" for v in values)
+                for k, values in sets.items()
+            ))
+        assert cmd[:2] == ["ipset", "del"]
+        calls.append(cmd[2:])
+        sets[cmd[2]].remove(cmd[3])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bridge, "DEDUPE_LOCK", str(tmp_path / "lock"))
+    monkeypatch.setattr(bridge.subprocess, "run", kernel)
+    monkeypatch.setattr(ri, "analyze_route_intersections", lambda **kw: dict(
+        file_count=0, allowed_shared_count=1, allowed_shared_entries=[
+            dict(routes=["vless", "vless-2"], entries=["shared.example", "https://bad.example"])
+        ]))
+    snap = api.snapshot("overlaps", {})
+    assert "shared.example" in str(snap) and "bad.example" not in str(snap)
+    assert member not in json.dumps(api.routes(True))
+    group = next(g for g in snap["overlaps"] if g["traffic"] == kind)
+    one = group["samples"][0]
+    assert one["address"] == member and member not in one["id"]
+    request = dict(op="route_intersections_keep", revision=snap["revision"],
+                   args=dict(member_id=one["id"], target_protocol=target))
+    assert api.check(request)[0] == "H" and calls == []
+    for field, value in (("member_id", member), ("target_protocol", "vmess")):
+        with pytest.raises(Refusal):
+            api.perform(dict(request, args=dict(request["args"], **{field: value})))
+    with pytest.raises(Refusal):
+        api.perform(dict(request, revision="stale"))
+    api.cfg["write"] = False
+    with pytest.raises(Refusal):
+        api.perform(request)
+    api.cfg["write"] = True
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    with pytest.raises(Refusal):
+        api.perform(request)
+    lock.rmdir()
+    sets["unblockvlesspriority"].add(member)
+    with pytest.raises(Refusal):
+        api.perform(request)
+    sets["unblockvlesspriority"].clear()
+    assert not calls and not lock.exists()
+    assert api.perform(request) == "done"
+    assert calls == [["unblockvless" if kind == "tcp" else "unblockvless2udp", member]]
+    assert not lock.exists()
+    with pytest.raises(Refusal):
+        api.perform(request)
+    assert len(calls) == 1
+    assert api.snapshot("overlaps", {})["runtime"] == 1
+
+
 @pytest.mark.parametrize("ipset,expected", [(True, 2), (False, None)])
 def test_separate_static_shared_and_live_overlaps(ipset, expected, monkeypatch):
     import route_intersections as ri

@@ -43,7 +43,7 @@ const commands=['restart_services','update','rollback_update','dns_on','dns_off'
 const cmdLabels=['Перезапустить сервисы','Обновить программу','Откатить обновление','Включить DNS Override','Выключить DNS Override','Перезагрузить роутер','Удалить компоненты'];
 const profileIds=['youtube_vless2_rest_vless','all_vless','all_vless2'];
 const profiles=['YouTube → Vless 2, остальные → Vless 1','Все сервисы → Vless 1','Все сервисы → Vless 2'];
-const labels={reserve:'Недостаточно свободной памяти для этой операции. Дождитесь завершения фоновых задач.',readonly:'В домашней панели откройте «Быстрый старт → Mini App → Разрешить изменения владельцу». Затем снова откройте /mini в Telegram.',mode:'Недоступно в этом режиме.',session:'Сеанс завершён. Снова откройте /mini в личном чате.',launch:'Откройте /mini в личном чате текущего бота.',pair:'Сначала привяжите владельца через /mini и домашнюю панель.',disabled:'Владелец отключил Mini App.',origin:'Проверьте адрес HTTPS и настройки прокси.',replay:'Ссылка уже использована. Откройте Mini App заново.',confirmation:'Подтвердите этот запрос в Mini App.',memory:'Сработала защита памяти. Операция не запущена. Проверьте ресурсы роутера.',maintenance:'Идёт обслуживание. Запись временно закрыта.',busy:'Выполняется другая операция.',changed:'Состояние изменилось. Обновите раздел и проверьте выбор заново.',expired:'Срок подтверждения истёк. Сверьте состояние.',invalid:'Проверьте поля и допустимые значения.',slow:'Слишком много запросов. Повторите позже.',unknown:'Итог не подтверждён. Сверьте состояние перед повтором.',failed:'Программа отклонила действие. Проверьте состояние в локальной панели.',unavailable:'Сервис временно недоступен.',partial:'Маршрут изменён. Проверка не добавлена.',network:'Нет связи. После подключения перечитайте состояние.',limit:'Превышен размер запроса или ответа.'};
+const labels={priority:'У адреса есть приоритет маршрута. Измените назначение сервиса или оставьте его как есть.',reserve:'Недостаточно свободной памяти для этой операции. Дождитесь завершения фоновых задач.',readonly:'В домашней панели откройте «Быстрый старт → Mini App → Разрешить изменения владельцу». Затем снова откройте /mini в Telegram.',mode:'Недоступно в этом режиме.',session:'Сеанс завершён. Снова откройте /mini в личном чате.',launch:'Откройте /mini в личном чате текущего бота.',pair:'Сначала привяжите владельца через /mini и домашнюю панель.',disabled:'Владелец отключил Mini App.',origin:'Проверьте адрес HTTPS и настройки прокси.',replay:'Ссылка уже использована. Откройте Mini App заново.',confirmation:'Подтвердите этот запрос в Mini App.',memory:'Сработала защита памяти. Операция не запущена. Проверьте ресурсы роутера.',maintenance:'Идёт обслуживание. Запись временно закрыта.',busy:'Выполняется другая операция.',changed:'Состояние изменилось. Обновите раздел и проверьте выбор заново.',expired:'Срок подтверждения истёк. Сверьте состояние.',invalid:'Проверьте поля и допустимые значения.',slow:'Слишком много запросов. Повторите позже.',unknown:'Итог не подтверждён. Сверьте состояние перед повтором.',failed:'Программа отклонила действие. Проверьте состояние в локальной панели.',unavailable:'Сервис временно недоступен.',partial:'Маршрут изменён. Проверка не добавлена.',network:'Нет связи. После подключения перечитайте состояние.',limit:'Превышен размер запроса или ответа.'};
 const display=p=>pro[protocols.indexOf(p)]||(p==='none'?'Без прокси':p==='direct'?'Напрямую':'—'), mb=x=>x==null?'—':Math.round(x/1024),stamp=x=>x?new Date(x*1000).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'Нет данных';
 let csrf='',alive=false,screen='home',trail=[],themeDraft=null,dirty=false,toastTimer,prevFocus,confirmAction;
 let info={},data={},operation={},selection=0,file=0,tab=0,sort=0,filter=0,search='',offset=0,epoch=0;
@@ -97,7 +97,8 @@ function requestPath(){
   if(tab===1){params.set('q',search);params.set('sort',['original','tg','yt','score','ts'][sort]);params.set('batch','1')}
   return 'pools?'+params;
  case 'checks':return 'checks?offset='+offset;
- case 'lists':case 'routes':case 'move':case 'cross':return 'routes';
+ case 'lists':case 'routes':case 'move':return 'routes';
+  case 'cross':return 'overlaps';
  case 'editor':return 'list?list_name='+currFile()+'&page='+listPage;
  case 'log':return 'journal';
  case 'diag':return 'diagnostics';
@@ -160,7 +161,7 @@ function chromeUI(){
  $('#header').innerHTML=(trail.length?ib('back','back','Назад'):ib('reload','sync','Обновить'))+'<div class="grow"><b>Bypass Keenetic</b><span class="demo">'+(stale?'Снимок устарел':info.write?'Управление':'Только просмотр')+' · '+(modes[modeKeys.indexOf(info.mode)]||'Mini App')+'</span></div>'+ib(screen==='theme'?'back':'go:theme',screen==='theme'?'close':'paint',screen==='theme'?'Закрыть':'Оформление');
  $('#nav').innerHTML=join(nav.map(([a,t,i])=>btn('nav:'+a,ico(i,21)+t,'',a===area?'aria-current="page"':'')))
 }
-const mutating=new Set('local import enterKey enterPool enterSub remove start mode cmd proxyAlt proxy proxySet apply delete clear renew unsubscribe resume all probe stopProbe checkAdd checkSave checkDelete checksList save addSet dropSet append removeSet move resolve assign profile preset newDiag saveDiag run dropDiag cancelDiag toggleCalls toggleProxy'.split(' '));
+const mutating=new Set('local import enterKey enterPool enterSub remove start mode cmd proxyAlt proxy proxySet apply delete clear renew unsubscribe resume all probe stopProbe checkAdd checkSave checkDelete checksList save addSet dropSet append removeSet move resolve keepIp assign profile preset newDiag saveDiag run dropDiag cancelDiag toggleCalls toggleProxy'.split(' '));
 const requiresWrite=a=>mutating.has((a||'').split(':')[0]);
 function render(){
  const y=view.scrollTop;chromeUI();sticky.innerHTML='';
@@ -255,7 +256,26 @@ function more(){
 }
 function bot(){return title('Telegram-бот')+card(row('','bot','Состояние',botState()))+gap+primary('start','Повторить запуск','play')+sec('Маршрут')+card(row('proxy','route','Прокси бота',display(info.proxy))+row('fast','key','Замена ключа'))+(info.recovery?note('Восстановление связи',info.recovery):'')+note('Локальная панель на Android','При ERR_LOCAL_NETWORK_PERMISSION_MISSING подключитесь к домашнему Wi-Fi. В разрешениях Chrome проверьте доступ к локальной сети или устройствам поблизости. Затем снова откройте панель.')+note('Если нет связи','Откройте домашнюю панель. Бот и Mini App не нужны для локального управления.')}
 function mode(){return title('Режим программы')+card(join(modes.map((n,i)=>row('mode:'+i,info.mode===modeKeys[i]?'check':'settings',n,['Без пула, подписок и своих проверок','Все возможности пула','Отключит бота и Mini App'][i]))))}
-function access(){return title('Доступ к Mini App')+card(row('','lock','Владелец подтверждён',data.write?'Изменения разрешены':'Только просмотр')+row('','system','Открытые сеансы','Включая этот',data.count))+gap+act('revoke','Закрыть другие сеансы')+act('logout','Выйти')+note('Привязка и отключение','В домашней панели откройте Mini App. Там можно отозвать сеансы, изменить права, сменить владельца или отключить надстройку.')}
+// Only fixed, data-free events go to the Telegram mobile client.
+function shortcut(){
+ const native=window.TelegramWebviewProxy,app=window.Telegram?.WebApp;
+ try{
+  if(app?.addToHomeScreen)app.addToHomeScreen();
+  else if(typeof native?.postEvent==='function'){
+   const tg=window.Telegram??={};
+   tg.WebView??={};
+   tg.WebView.receiveEvent??=((name)=>{
+    if(name==='home_screen_added')toast('Ярлык добавлен');
+    if(name==='home_screen_failed')toast('Telegram не поддерживает ярлык на этом устройстве');
+   });
+   native.postEvent('web_app_add_to_home_screen','null')
+  }else throw new Error();
+  if(!$('#notice').textContent)toast('Подтвердите добавление в Telegram. Если окна нет, проверьте меню ⋮.')
+ }catch{
+  sheet('Ярлык недоступен',p('Откройте Mini App в мобильном Telegram. Проверьте пункт «На главный экран» в меню приложения и версию Telegram.')+act('close','Закрыть'))
+ }
+}
+function access(){return title('Доступ к Mini App')+card(row('','lock','Владелец подтверждён',data.write?'Изменения разрешены':'Только просмотр')+row('','system','Открытые сеансы','Включая этот',data.count))+gap+card(row('shortcut','home','На главный экран','Ярлык Mini App на этом телефоне'))+gap+act('revoke','Закрыть другие сеансы')+act('logout','Выйти')+note('Привязка и отключение','В домашней панели откройте Mini App. Там можно отозвать сеансы, изменить права, сменить владельца или отключить надстройку.')}
 const warnings=['Службы прокси и DNS перезапустятся. Возможен краткий перерыв связи.','Будет установлена версия программы с GitHub. Проверьте совместимость с Mini App, резервную копию и свободное место.','Из последней резервной копии будут восстановлены программа, ключи, списки, настройки прокси и режим работы.','Роутер сохранит настройки DNS и перезагрузится. Связь временно прервётся.','Роутер выключит DNS Override, сохранит настройки и перезагрузится. Связь временно прервётся.','Связь с роутером пропадёт до окончания перезагрузки.'];
 function commandRow(i){
  const danger=[4,5].includes(i);
@@ -362,18 +382,45 @@ function editor(){
   two(act('addSet','Добавить набор','plus'),act('dropSet','Убрать набор','trash','risk'))
 }
 function move(){return title('Перенести список')+field('Откуда',sel('from',pro))+field('Куда',sel('to',pro,1))+note('Источник будет очищен','Адреса объединятся с выбранным списком.')+primary('move','Проверить перенос')}
+const trafficName=o=>({tcp:'TCP',udp:'UDP',ipv6:'IPv6'}[o.traffic]||'IP');
+const routeNames=o=>o.routes.map(display).join(' и ')||'Наборы IP';
+function overlapRows(){
+ return join((data.overlaps||[]).map((o,i)=>row('ipGroup:'+i,'swap',routeNames(o),trafficName(o)+' · Совпадений адресов',o.matches??'—')))
+}
+function overlapFiles(shared){
+ const entries=shared?data.shared_rows:data.file_rows;
+ const text=shared?'Эти записи разрешены в нескольких списках. Переносить их не требуется.':'Откройте нужный список, чтобы проверить или исправить запись.';
+ sheet(shared?'Общие записи':'Конфликты в файлах',
+  (entries?.length?p(text)+join(entries.map(o=>sec(o.names.map(esc).join(' · ')||'Запись списка')+card(join(o.routes.map(r=>row('edit:'+protocols.indexOf(r),'list',display(r),'Открыть список')))))):
+  p(shared?'Разрешённых общих записей нет.':'В файлах конфликтов нет. Активные IP проверяются отдельно.'))+
+  gap+act('go:lists','Все списки','list')+act('close','Закрыть'))
+}
+function ipGroup(i){
+ const o=data.overlaps[i],samples=o.samples||[];
+ const rows=join(samples.map((v,j)=>row(v.id?'ipChoice:'+i+':'+j:'','signal',esc(v.address),v.id?'Выбрать маршрут':'Пересечение подсетей · только просмотр')));
+ sheet(trafficName(o)+' · '+routeNames(o),
+  p('Показано '+samples.length+' из '+o.matches+'. Для подсетей доступна только проверка.')+
+  (rows?card(rows):'')+gap+act('go:routes','Карта сервисов','route')+act('close','Закрыть'))
+}
+function ipChoice(i,j){
+ const o=data.overlaps[i],m=o.samples[j];
+ sheet(trafficName(o)+' · '+esc(m.address),
+  p('Где оставить этот IP? Из второго активного набора он будет удалён. Списки останутся прежними. При обновлении DNS адрес может появиться снова.')+
+  (info.write?gap+join(o.routes.map((r,n)=>act('keepIp:'+i+':'+j+':'+n,'Оставить в '+display(r),'route'))):p('Включён только просмотр.'))+
+  act('close','Оставить как есть'))
+}
 function cross(){
- const limited=data.truncated?note('Показана часть результатов','Обнаружено много совпадений. Проверьте списки в домашней панели.'):'';
- const counts=card(row('','list','Конфликты в файлах','Адреса из разных списков',chip(data.files??'—'))+
-  row('','signal','Активные IP','Пересечения наборов ipset',chip(data.runtime??'—'))+
-  row('','check','Общие записи','Разрешены в нескольких списках',chip(data.shared??'—')));
- const details=join((data.overlaps||[]).map(o=>row('','swap',o.routes.map(display).join(' и ')||'Наборы IP',({tcp:'TCP · ',udp:'UDP · ',ipv6:'IPv6 · '}[o.traffic]||'')+'Совпадений адресов',o.matches??'—')));
+ const limited=data.truncated?note('Показана часть результатов','Полный список можно открыть в редакторе адресов.'):'';
+ const counts=card(row('overlapFiles','list','Конфликты в файлах','Адреса из разных списков',chip(data.files??'—'))+
+  row('overlapLive','signal','Активные IP','Группы пересечений ipset',chip(data.runtime??'—'))+
+  row('overlapShared','check','Общие записи','Разрешены в нескольких списках',chip(data.shared??'—')));
+ const details=overlapRows();
  const live=data.runtime==null?note('Активные IP не проверены','Не удалось получить данные ipset. Повторите проверку позже.'):
   data.runtime?sec('Активные пересечения')+card(details)+p('Наборы IP меняются при работе роутера. Перенос строк в файлах не устраняет такие совпадения.'):'';
  const fix=data.files>0?sec('Конфликты в файлах')+p('Перенос затронет только конфликтующие записи файлов. Разрешённые общие записи исключены.')+
   (info.write?field('Оставить в',sel('keep',pro))+primary('resolve','Собрать в одном списке'):p('Включён только просмотр.')):'';
  const clean=data.files===0&&data.runtime===0?note('Конфликтов не найдено',data.shared?'Общие записи разрешены для этих сервисов.':''):'';
- return title('Пересечения адресов','Конфликты в файлах и активных наборах учитываются отдельно.')+counts+limited+live+fix+clean
+ return title('Пересечения адресов','Конфликты в файлах и активных наборах учитываются отдельно.')+counts+gap+act('reload','Проверить заново','sync')+limited+live+fix+clean
 }
 function diag(){return title('Диагностика',data.profiles.length+' из 8 профилей',ib('newDiag','plus','Создать профиль'))+
  (data.readonly?note('Не удалось прочитать профили.'):data.running?note('Идёт проверка маршрутов','Списки остаются прежними.',act('cancelDiag','Остановить','stop')):p('Сравнение доступности HTTPS по выбранным маршрутам.'))+
@@ -455,7 +502,7 @@ function dismiss(){
 function propose(op,args,titleText,detail,revision=data.revision){
  if(!info.write||stale||working||!revision)return sheet('Действие недоступно',p(stale||!revision?labels.changed:working?labels.busy:labels.readonly)+act('close','Закрыть'));
  pending={op,args,revision};
- const risk=(op==='proxy_pause'&&args.paused==='1')||['pool_delete','pool_clear','pool_subscription_remove','custom_check_delete','remove_socialnet','route_diagnostics/remove','route_list_move','set_app_mode'].includes(op)||op==='command'&&['reboot','dns_off','remove'].includes(args.command)||op==='install'||op==='save_unblock_list'&&!args.content.trim();
+ const risk=(op==='proxy_pause'&&args.paused==='1')||['pool_delete','pool_clear','pool_subscription_remove','custom_check_delete','remove_socialnet','route_diagnostics/remove','route_list_move','route_intersections_keep','set_app_mode'].includes(op)||op==='command'&&['reboot','dns_off','remove'].includes(args.command)||op==='install'||op==='save_unblock_list'&&!args.content.trim();
  summary={op,title:esc(titleText),detail:esc(detail),risk,remove:op==='command'&&args.command==='remove',screen,epoch};
  ask(summary.title,summary.detail,'Продолжить',prepare,risk)
 }
@@ -478,7 +525,7 @@ function outcome(v){
  if(v.state==='confirm'){awaiting=true;confirmationSheet();return}
  approval=''; actionId='';pending=null;
  if(['accepted','done','partial'].includes(v.state)){
-  const stay=summary.screen===screen&&summary.epoch===epoch&&['custom_checks_to_list','start','save_unblock_list','append_socialnet','remove_socialnet','pool_import','install','service_route_apply','service_profile_apply','call_learning','custom_check_delete','custom_check_add','pool_delete','pool_clear','pool_subscription_remove','pool_subscription_refresh','route_diagnostics/save','route_diagnostics/remove','route_diagnostics/run','route_diagnostics/cancel'].includes(summary.op);
+  const stay=summary.screen===screen&&summary.epoch===epoch&&['route_intersections_keep','custom_checks_to_list','start','save_unblock_list','append_socialnet','remove_socialnet','pool_import','install','service_route_apply','service_profile_apply','call_learning','custom_check_delete','custom_check_add','pool_delete','pool_clear','pool_subscription_remove','pool_subscription_refresh','route_diagnostics/save','route_diagnostics/remove','route_diagnostics/run','route_diagnostics/cancel'].includes(summary.op);
   if(stay&&['save_unblock_list','append_socialnet','remove_socialnet'].includes(summary.op))listPage=0;
   if(stay&&summary.op==='pool_import'){offset=0;search='';sort=filter=0;if(tab!==2)tab=1}
   if(stay){dirty=false;refresh(true,view.scrollTop)}else if(summary.screen===screen&&!dirty)go('home','root');
@@ -595,6 +642,15 @@ async function click(a){
   sheet(k==='addSet'?'Добавить набор':'Убрать набор',card(join(rows.map(o=>row((k==='addSet'?'append:':'removeSet:')+o.id,o.id==='all'?'globe':serviceIcon(o),esc(o.label))))));break}
  case 'append':case 'removeSet':propose(k==='append'?'append_socialnet':'remove_socialnet',{list_name,service_key:x,page:String(data.page)},list_name,(k==='append'?'Добавить ':'Убрать ')+(x==='all'?'все наборы':x));break;
  case 'move':{let source_list=files[+val('from')],target_list=files[+val('to')];if(source_list===target_list)return toast('Выберите разные списки');propose('route_list_move',{source_list,target_list},'Перенести весь список?',source_list+' → '+target_list+'. Источник будет очищен.');break}
+ case 'shortcut':shortcut();break;
+ case 'overlapFiles':case 'overlapShared':overlapFiles(k==='overlapShared');break;
+ case 'overlapLive':sheet('Активные IP',(data.runtime?card(overlapRows()):p(data.runtime==null?'Нет данных об активных IP.':'Совпадений нет.'))+gap+act('reload','Проверить заново','sync')+act('close','Закрыть'));break;
+ case 'ipGroup':ipGroup(i);break;
+ case 'ipChoice':ipChoice(i,+a.split(':')[2]);break;
+ case 'keepIp':{
+  const parts=a.split(':'),o=data.overlaps[i],m=o.samples[+parts[2]],n=+parts[3];
+  propose('route_intersections_keep',{member_id:m.id,target_protocol:o.routes[n]},'Изменить маршрут одного IP?',trafficName(o)+' · '+m.address+' · Оставить в '+display(o.routes[n])+', удалить из '+display(o.routes[1-n])+'. Файлы не изменятся.');break
+ }
  case 'resolve':propose('route_intersections_resolve',{target_route:files[+val('keep')]},'Разрешить пересечения?','Конфликты в файлах · '+data.files+' → '+pro[+val('keep')]);break;
  case 'route':{
   const current=epoch;

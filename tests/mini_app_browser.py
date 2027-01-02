@@ -209,17 +209,27 @@ def main(output=None):
     fixture._service_route_summary = lambda: {
         v["id"]: route_state(v["id"]) for v in route_service_items()
     }
-    runtime.api.intersections = lambda signature: dict(
+    runtime.api.intersections = lambda signature, **kw: dict(
         files=0,
         shared=1,
+        shared_rows=[dict(names=["shared.example"], routes=["vless", "vless2"])],
+        file_rows=[],
         runtime=2,
         conflicts=2,
         truncated=False,
         overlaps=[
-            {"routes": ["vless", "vless2"], "matches": 1, "traffic": "tcp"},
-            {"routes": ["vless", "vless2"], "matches": 1, "traffic": "udp"},
+            {"routes": ["vless", "vless2"], "matches": 1, "traffic": "tcp",
+             "samples": [{"address": "192.0.2.7", "id": "sample1"}]},
+            {"routes": ["vless", "vless2"], "matches": 1, "traffic": "udp",
+             "samples": [{"address": "192.0.2.7", "id": "sample2"}]},
         ],
     )
+    chosen = []
+    def choose(request):
+        _, form = runtime.api.check(request)
+        chosen.append((form["member"], form["target_protocol"][0]))
+        return "done"
+    runtime.api.apply_member = choose
     origin = runtime.config["origin"]
     errors = []
     paths = []
@@ -439,6 +449,29 @@ def main(output=None):
             assert not page.locator('[data-a="resolve"]').count()
             if output:
                 page.screenshot(path=output / "intersections.png")
+            hit("overlapFiles")
+            contains("В файлах конфликтов нет")
+            hit("close")
+            hit("overlapShared")
+            contains("shared.example")
+            hit("close")
+            hit("overlapLive")
+            page.locator('#modal [data-a="ipGroup:0"]').click()
+            contains("192.0.2.7")
+            if output:
+                page.screenshot(path=output / "overlap-detail.png")
+            hit("ipChoice:0:0")
+            contains("Оставить как есть")
+            if output:
+                page.screenshot(path=output / "choice.png")
+            hit("close")
+            assert chosen == []
+            hit("reload")
+            contains("Активные пересечения")
+            hit("ipGroup:0")
+            hit("ipChoice:0:0")
+            review("keepIp:0:0:1", True)
+            assert chosen == [(("192.0.2.7", ["vless", "vless2"], "tcp"), "vless2")]
             hit("nav:home")
             contains("В сети")
             fixture._get_pool_probe_progress = lambda: dict(
@@ -652,7 +685,7 @@ def main(output=None):
             hit("go:move")
             review("move", True)
             intersect = runtime.api.intersections
-            runtime.api.intersections = lambda signature: dict(
+            runtime.api.intersections = lambda signature, **kw: dict(
                 intersect(signature), files=2, conflicts=4
             )
             hit("nav:lists")
@@ -818,6 +851,17 @@ def main(output=None):
             print("prepared", len(prepared), sorted(prepared))
             hit("nav:more")
             hit("go:access")
+            if output:
+                page.screenshot(path=output / "access.png")
+            hit("shortcut")
+            contains("Ярлык недоступен")
+            hit("close")
+            page.evaluate("""() => {
+                window.sent = []
+                window.TelegramWebviewProxy = {postEvent:(...args)=>window.sent.push(args)}
+            }""")
+            hit("shortcut")
+            assert page.evaluate("window.sent") == [["web_app_add_to_home_screen", "null"]]
             hit("revoke")
             hit("yes")
             contains("Открытые сеансы")
