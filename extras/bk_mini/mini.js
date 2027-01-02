@@ -156,7 +156,7 @@ async function refresh(fresh=false,y=0,overview=null){
  }finally{if(seq===epoch){reading=null;schedule()}}
 }
 function chromeUI(){
- const area=({editor:'lists',routes:'lists',move:'lists',cross:'lists',checks:'keys',calls:'log',health:'log'})[screen]||(nav.some(x=>x[0]===screen)?screen:'more');
+ const area=trail[0]?.[0]==='more'?'more':({editor:'lists',routes:'lists',move:'lists',cross:'lists',checks:'keys',calls:'log',health:'log'})[screen]||(nav.some(x=>x[0]===screen)?screen:'more');
  $('#header').innerHTML=(trail.length?ib('back','back','Назад'):ib('reload','sync','Обновить'))+'<div class="grow"><b>Bypass Keenetic</b><span class="demo">'+(stale?'Снимок устарел':info.write?'Управление':'Только просмотр')+' · '+(modes[modeKeys.indexOf(info.mode)]||'Mini App')+'</span></div>'+ib(screen==='theme'?'back':'go:theme',screen==='theme'?'close':'paint',screen==='theme'?'Закрыть':'Оформление');
  $('#nav').innerHTML=join(nav.map(([a,t,i])=>btn('nav:'+a,ico(i,21)+t,'',a===area?'aria-current="page"':'')))
 }
@@ -227,7 +227,7 @@ function proxySwitch(){
 }
 function home(){
  let h=info.health||{},n=h.total_kb?Math.round(h.used_kb*100/h.total_kb):0;
- const recent={done:'Изменения применены.',accepted:'Запрос принят. Проверьте ход выполнения.',partial:'Изменения применены частично. Проверьте состояние.',failed:'Не удалось выполнить команду.',unknown:'Итог не подтверждён. Проверьте состояние перед повтором.'}[info.last_action];
+ const recent={accepted:'Запрос принят. Проверьте ход выполнения.',partial:'Изменения применены частично. Проверьте состояние.',failed:'Не удалось выполнить команду.',unknown:'Итог не подтверждён. Проверьте состояние перед повтором.'}[info.last_action];
  return (info.action_busy?note('Выполняется команда Mini App','Дождитесь завершения. Повторять действие не нужно.')+gap:recent?note('Последняя команда Mini App',recent)+gap:'')+'<div class="hero">'+pair('<div><span id="online" class="chip pos"><span class="dot"></span>В сети</span><h1>Keenetic</h1>'+small('Версия '+esc(info.version))+'</div>',proxySwitch())+
  (info.proxy_mode==='telegram_only'?small('Только Telegram. Остальные сервисы подключаются напрямую.'):info.proxy_paused?small('Прокси выключен. Домашние устройства подключаются напрямую.'):'')+row('go:bot','bot','Telegram-бот',display(info.proxy),botState())+'</div><div class="stats">'+
  btn('go:health','<span class="metrichead">Процессор'+ico('cpu',17)+'</span><strong>'+(h.cpu_percent??'—')+' %</strong>'+bar(h.cpu_percent||0),'card metric')+
@@ -241,7 +241,19 @@ function health(){const h=data;return title('Ресурсы роутера',h.st
  memoryNotice(h,true)+pad(pair('<h2>Загрузка CPU</h2>',chip((h.cpu_percent??'—')+' %'))+gap+bar(h.cpu_percent||0))+
  card(row('','box','ОЗУ','Доступно '+mb(h.available_kb)+' из '+mb(h.total_kb)+' МБ')+row('','bot','Бот · RSS','Память процесса',mb(h.bot_rss_kb)+' МБ')+row('','shield','Xray · RSS','Память процесса',h.xray_rss_kb==null?'Нет замера':mb(h.xray_rss_kb)+' МБ')+
  (h.persistent_rss_kb!=null?row('','box','Постоянные процессы','Сумма RSS, включая бота',mb(h.persistent_rss_kb)+' МБ')+row('','clock','Временные процессы','Фоновые проверки и задачи',mb(h.temporary_rss_kb)+' МБ'):'')+row('','folder','Накопитель','Свободно '+mb(h.flash_free_kb)+' из '+mb(h.flash_total_kb)+' МБ',mb(h.flash_used_kb)+' МБ занято'))+sec('Службы')+card(row('go:bot','tg','Telegram-бот',botState()+' · '+display(info.proxy),'Настроить')+row('go:commands','globe','DNS и обслуживание','DNS Override '+(data.dns?'включён':'выключен'),'Настроить')+row('go:calls','signal','Звонки','Автообучение '+(data.learning?'включено':'неактивно'),'Настроить')+row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)],'Изменить'))}
-function more(){return title('Ещё')+card(row('go:theme','paint','Оформление',themes[theme.mode]+' · свой фон и оттенки текста','','purple')+row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)])+row('go:bot','tg','Telegram-бот',display(info.proxy),'','blue')+row('go:access','lock','Доступ к Mini App','Привязка и сеансы'))+sec('Инструменты')+card(row('go:diag','pulse','Диагностика маршрутов')+row('go:health','cpu','Состояние роутера')+row('go:commands','system','Сервисные команды','Обновление, откат и перезапуск'))+p('Bypass Keenetic · '+esc(info.version))}
+function more(){
+ return title('Ещё')+sec('Настройки')+card(
+  row('go:calls','signal','Звонки Telegram','Автообучение маршрутам звонков')+
+  row('go:bot','tg','Telegram-бот','Прокси и замена ключа · '+display(info.proxy),'','blue')+
+  (advanced()?row('go:checks','globe','Проверки ключей','Базовые и дополнительные сервисы'):'')+
+  row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)])+
+  row('go:theme','paint','Оформление',themes[theme.mode]+' · свой фон и оттенки текста','','purple')+
+  row('go:access','lock','Доступ к Mini App','Привязка и сеансы'))+
+  sec('Инструменты')+card(row('go:diag','pulse','Диагностика маршрутов')+
+  row('go:health','cpu','Состояние роутера')+
+  row('go:commands','system','Сервисные команды','Обновление, откат и перезапуск'))+
+  p('Bypass Keenetic · '+esc(info.version))
+}
 function bot(){return title('Telegram-бот')+card(row('','bot','Состояние',botState()))+gap+primary('start','Повторить запуск','play')+sec('Маршрут')+card(row('proxy','route','Прокси бота',display(info.proxy))+row('fast','key','Замена ключа'))+(info.recovery?note('Восстановление связи',info.recovery):'')+note('Локальная панель на Android','При ERR_LOCAL_NETWORK_PERMISSION_MISSING подключитесь к домашнему Wi-Fi. В разрешениях Chrome проверьте доступ к локальной сети или устройствам поблизости. Затем снова откройте панель.')+note('Если нет связи','Откройте домашнюю панель. Бот и Mini App не нужны для локального управления.')}
 function mode(){return title('Режим программы')+card(join(modes.map((n,i)=>row('mode:'+i,info.mode===modeKeys[i]?'check':'settings',n,['Без пула, подписок и своих проверок','Все возможности пула','Отключит бота и Mini App'][i]))))}
 function access(){return title('Доступ к Mini App')+card(row('','lock','Владелец подтверждён',data.write?'Изменения разрешены':'Только просмотр')+row('','system','Открытые сеансы','Включая этот',data.count))+gap+act('revoke','Закрыть другие сеансы')+act('logout','Выйти')+note('Привязка и отключение','В домашней панели откройте Mini App. Там можно отозвать сеансы, изменить права, сменить владельца или отключить надстройку.')}
@@ -403,7 +415,7 @@ function journal(){
 }
 function calls(){
  const available=advanced()&&data.enabled&&data.auto;
- return title('Звонки','Автоматическое обучение маршрутам Telegram',ib('reload','sync','Обновить'))+
+ return title('Звонки Telegram','Автоматическое обучение маршрутам Telegram',ib('reload','sync','Обновить'))+
   card(row('','signal','Автообучение',available?data.paused?'На паузе':data.watching?'Анализирует звонки':'Включено':'Отключено в настройках программы')+
    row('','route','Маршруты звонков',data.routes.map(display).join(', ')||'Нет свежих данных')+row('','search','Кандидатов','',String(data.candidates))+row('','check','Добавлено','',String(data.added)))+
   (available?gap+act('toggleCalls',data.paused?'Возобновить обучение':'Приостановить обучение',data.paused?'play':'pause')+p('Изменение сохранится после перезапуска. Уже добавленные адреса останутся без изменений.'):p('Требуются сложный режим и включённое автообучение в конфигурации программы.'))+

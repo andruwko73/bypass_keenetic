@@ -16300,6 +16300,13 @@ def _set_client_proxy_paused(paused, source):
     return True, 'Прокси включён. Действуют сохранённые маршруты.'
 
 
+def _web_start_button_label(telegram_enabled):
+    # HTTP can be ready before startup has restored the bot's autostart flag.
+    if not telegram_enabled or bot_ready or _load_bot_autostart():
+        return ''
+    return APP_START_IDLE_LABEL
+
+
 def _start_web_bot_action():
     global bot_ready
     if not _app_mode_telegram_enabled():
@@ -16834,7 +16841,7 @@ class KeyInstallHTTPRequestHandler(WebRequestMixin, BaseHTTPRequestHandler):
         initial_command_running = form_basics['initial_command_running']
 
         telegram_enabled = _app_mode_telegram_enabled(app_runtime_mode)
-        start_button_label = APP_START_IDLE_LABEL if telegram_enabled and not bot_ready else ''
+        start_button_label = _web_start_button_label(telegram_enabled)
         mode_toggle_label = f'{APP_MODE_LABEL}:'
         quick_start_note = (
             'В режиме Web only Telegram-бот отключен; управление доступно через веб-интерфейс.'

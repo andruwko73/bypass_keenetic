@@ -885,8 +885,14 @@ def verified_route_digest(text, names):
     wanted = set(names)
     if not set(groups) <= wanted or not text.isascii() or not text.endswith('\n'):
         return None
+    if any(ch in text for ch in '\r\v\f\x1c\x1d\x1e'):
+        return None
     created = set()
+    raw = hashlib.sha256(text.encode('ascii')).hexdigest()
+    # Most rows are managed. Hash whole spans between foreign records,
+    # rather than converting and hashing every managed line separately.
     filtered = hashlib.sha256()
+    start = offset = 0
     rows = {'snapshot-v3 1'}
     owners = {}
     buckets = {}
@@ -896,8 +902,12 @@ def verified_route_digest(text, names):
         if len(parts) < 3 or parts[0] not in ('create', 'add'):
             return None
         op, name, member = parts[:3]
-        if op != 'add' or name in wanted:
-            filtered.update((line + '\n').encode('ascii'))
+        end = offset + len(line) + 1
+        if op == 'add' and name not in wanted:
+            if start < offset:
+                filtered.update(text[start:offset].encode('ascii'))
+            start = end
+        offset = end
         if name not in wanted:
             continue
         if op == 'create':
@@ -935,15 +945,19 @@ def verified_route_digest(text, names):
             if first != name:
                 rows.update((first + ' ' + member, name + ' ' + member))
     if buckets:
+        widths = {group: tuple({len(prefix) for kind, prefix in buckets if kind == group})
+                  for group in ('', 'udp')}
         for (group, packed), owner in owners.items():
-            for size in (1, 2, 3):
+            for size in widths[group]:
                 if buckets.get((group, packed[:size]), owner) != owner:
                     rows.add(owner + ' ' + socket.inet_ntop(socket.AF_INET, packed))
                     break
     if created != wanted:
         return None
     stream = '\n'.join(sorted(rows)) + '\n'
-    return hashlib.sha256(text.encode('ascii')).hexdigest(), filtered.hexdigest(), hashlib.sha256(stream.encode('ascii')).hexdigest()
+    if start:
+        filtered.update(text[start:].encode('ascii'))
+    return raw, filtered.hexdigest() if start else raw, hashlib.sha256(stream.encode('ascii')).hexdigest()
 
 
 def repeated_host_rows(initial, verified, deleted, names=None):

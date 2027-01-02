@@ -12154,7 +12154,15 @@ def test_telegram_bot_menu_button_smoke():
         assert len(subscription_calls) == 1
 
         bot_module.proxy_mode = 'vless'
+        from unittest.mock import patch as patch_autostart
+        bot_module.bot_ready = False
+        with patch_autostart.object(bot_module, '_load_bot_autostart', return_value=True):
+            assert bot_module._web_start_button_label(True) == ''
+        with patch_autostart.object(bot_module, '_load_bot_autostart', return_value=False):
+            assert bot_module._web_start_button_label(True) == bot_module.APP_START_IDLE_LABEL
+            assert bot_module._web_start_button_label(False) == ''
         bot_module.bot_ready = True
+        assert bot_module._web_start_button_label(True) == ''
         bot_module.bot_polling = True
         bot_module._load_app_runtime_mode = lambda: 'advanced'
         bot_module._app_mode_telegram_enabled = lambda mode=None: True

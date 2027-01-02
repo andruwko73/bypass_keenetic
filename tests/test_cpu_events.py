@@ -2304,3 +2304,110 @@ def test_tcp_udp_single_restore_still_verifies_both(monkeypatch, partial):
     else:
         assert result['deleted_members'] == 2
         assert checked == dump({'unblockvless': addr, 'unblockvlessudp': addr})
+
+def test_filtered_digest_preserves_foreign_boundaries_and_prefix_widths(tmp_path):
+    import hashlib
+
+    raw = dump({
+        'unblockvless': ['10.0.0.0/8', '198.51.100.0/24', '172.16.0.0/12'],
+        'unblockvless2': ['10.3.2.1', '172.23.1.2', '203.0.113.7', '198.51.100.8'],
+        'unblocktrojudp': ['192.0.2.0/25'],
+        'unblockvlessudp': ['192.0.2.15'],
+    })
+    foreign = 'create extra hash:ip timeout 20\n'
+    for i in range(3):
+        rows = raw.splitlines(keepends=True)
+        rows.insert((0, 4, len(rows))[i], 'add extra 192.0.2.71 timeout 17\n')
+        text = foreign + ''.join(rows)
+        (tmp_path / 'snapshot').write_bytes(text.encode())
+        result = service_routes.verified_route_digest(text, SETS)
+        assert result[0] == hashlib.sha256(text.encode()).hexdigest()
+        assert result[1] == hashlib.sha256((foreign + raw).encode()).hexdigest()
+        assert run(tmp_path, sched() + 'data=snapshot\nruntime_ipset_save_signature\n') == [result[2]]
+
+
+@pytest.mark.parametrize('change', ['fresh', 'foreign', 'same', 'expired', 'no_hint', 'opposite'])
+def test_new_vless_group_only_selects_parser(tmp_path, change):
+    # Keep a successful removal in the scheduler but invalidate the raw cache.
+    work = tmp_path / 'l'
+    work.mkdir()
+    a, b = 'unblockvless', 'unblockvless2'
+    old = '149.154.167.9'
+    new = '149.154.167.5'
+    base = ['10.9.%d.%d' % divmod(i, 250) for i in range(1700)]
+    raw = dump({a: base + ['149.154.160.0/20'] + (['192.0.2.4'] if change == 'opposite' else []),
+                b: [] if change in ('foreign', 'opposite') else [old if change == 'same' else new]})
+    raw += 'create extra hash:ip timeout 20\nadd extra 192.0.2.13 timeout 10\n'
+    (tmp_path / 'snapshot').write_bytes(raw.encode())
+    probe = sched() + f'''
+data=snapshot
+dedupe_locked=1
+RUNTIME_DEDUPE_LOCK_DIR=l
+UNBLOCK_DIR=/opt/etc/unblock
+BOT_DIR=/opt/etc/bot
+repeat_ts=100
+now={1000 if change == 'expired' else 101}
+repeat_pairs={b}:{old}
+repeat_result=previous
+repeat_count={0 if change != 'no_hint' else '-'}
+keep_initial=1 runtime_ipset_signature
+'''
+    value, = run(tmp_path, probe)
+    if change == 'fresh':
+        import hashlib
+        assert value == 'pending-' + hashlib.sha256(raw.encode()).hexdigest()
+        assert not (tmp_path / 'state').exists()
+        assert not (tmp_path / 'state.input').exists()
+    else:
+        assert value == service_routes.verified_route_digest(raw, SETS)[2]
+    assert (work / 'scan').read_bytes() == raw.encode()
+
+@pytest.mark.parametrize('mode,rc', [
+    ('absent', 3), ('changed', 3), ('unsupported', 5), ('same', 4), ('fresh', 0),
+])
+def test_deferred_scan_validated_before_cleanup(tmp_path, monkeypatch, mode, rc):
+    import hashlib
+    data = dump({'unblockvless2': ['192.0.2.9']})
+    if mode == 'unsupported':
+        data = dump({'unblockvless2': ['192.0.2.9 timeout 10']})
+    path = tmp_path / 'scan'
+    path.write_bytes(data.encode())
+    raw = hashlib.sha256(data.encode()).hexdigest()
+    signature = service_routes.verified_route_digest(data, SETS)
+    previous = signature[2] if mode == 'same' else 'x' * 64
+    verified = tmp_path / 'verified.save'
+    args = ['-', str(verified), ' '.join(SETS), '1',
+            '' if mode == 'absent' else str(path),
+            '0' * 64 if mode == 'changed' else raw, previous]
+    monkeypatch.setattr(sys, 'argv', args)
+    code = SCHED.split('from service_routes import verified_runtime_cleanup\n', 1)[1]
+    prefix = code.split('result, verified = verified_runtime_cleanup(', 1)[0]
+    context = {'service_routes': service_routes, 'sys': sys}
+    if rc:
+        with pytest.raises(SystemExit) as stopped:
+            exec(prefix, context)
+        assert stopped.value.code == rc
+    else:
+        exec(prefix, context)
+        assert context['initial'] == data
+    assert Path(str(verified) + '.input').exists() == (mode in ('fresh', 'same'))
+    assert not verified.exists()
+
+
+def test_pending_signature_never_acknowledged(tmp_path):
+    assert run(tmp_path, sched() + """
+clock=12
+dedupe_input='v5;contents=x;runtime_ipsets=pending-xyz'
+mark_runtime_dedupe_done || echo blocked
+""") == ['blocked']
+    assert not (tmp_path / 'state').exists()
+
+
+@pytest.mark.parametrize('last', ['0', '02', 'unknown', '', '1001', '100', '101'])
+def test_same_digest_defers_to_original_forced_deadline(tmp_path, last):
+    result = run(tmp_path, sched() + f"""
+now=1000
+last_run_at='{last}'
+if runtime_dedupe_expired; then echo due; else echo wait; fi
+""")
+    assert result == (['wait'] if last == '101' else ['due'])

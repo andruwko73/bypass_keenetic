@@ -981,6 +981,26 @@ runtime_ipset_signature() {
     else
         subset=- saved=
     fi
+    # A verified removal can be followed by a different group of DNS
+    # conflicts. Consider only growth of a set with confirmed deletions.
+    # If a removed row is still absent this cannot be the same
+    # batch. Let the worker calculate snapshot-v3 once, before deciding
+    # whether any cleanup is due. Never commit the provisional marker.
+    if [ "${keep_initial:-0}" = 1 ] && [ -n "${repeat_pairs:-}" ] &&
+       [ "${UNBLOCK_DIR:-}" = /opt/etc/unblock ] && [ "${BOT_DIR:-}" = /opt/etc/bot ] &&
+       [ "${BYPASS_RUNTIME_DEDUPE_FAST:-1}" = 1 ] && [ -n "${repeat_result:-}" ] &&
+       [ "$now" -ge "$repeat_ts" ] && [ $((now-repeat_ts)) -lt "$DEDUP_FORCE_INTERVAL_SECONDS" ] &&
+       [ "${repeat_count:--}" != - ] &&
+       [ "$(LC_ALL=C grep -c "^add ${repeat_pairs%%:*} " "$scan")" -gt "$repeat_count" ] 2>/dev/null; then
+        local first="${repeat_pairs%%,*}" absent=0
+        LC_ALL=C grep -F -q -f - "$scan" <<EOF || absent=$?
+add ${first%%:*} ${first#*:}
+EOF
+        if [ "$absent" = 1 ]; then
+            printf '%s\n' "pending-$raw"
+            return
+        fi
+    fi
     if [ "$raw" = "${verified_raw:-}" ] && [ "${#verified_derived}" = 64 ] &&
        [ "${#verified_filtered}" = 64 ]; then
         filtered=$verified_filtered
@@ -1120,6 +1140,10 @@ runtime_dedupe_due() {
     fi
     [ -n "$signature" ] || return 0
     [ "$signature" != "$last_signature" ] && return 0
+    runtime_dedupe_expired
+}
+
+runtime_dedupe_expired() {
     case "$now:$last_run_at:$DEDUP_FORCE_INTERVAL_SECONDS" in
         *[!0-9:]*|0:*|*:0) return 0 ;;
     esac
@@ -1129,6 +1153,7 @@ runtime_dedupe_due() {
 
 mark_runtime_dedupe_done() {
     now="$(date +%s 2>/dev/null || echo 0)"
+    case "$dedupe_input" in *";runtime_ipsets=pending-"*) return 3 ;; esac
     # Only acknowledge the observed input, never concurrent edits.
     signature="$dedupe_input"
     state_parent="${RUNTIME_DEDUPE_STATE_FILE%/*}"
@@ -1165,7 +1190,7 @@ apply_vless_priority_domain_ips_if_due() {
 
 # Only the running scheduler keeps this bounded hint. It contains row
 # numbers and digests, never addresses or commands from a previous tick.
-repeat_source= repeat_code= repeat_before= repeat_after= repeat_rows= repeat_result=
+repeat_source= repeat_code= repeat_before= repeat_after= repeat_rows= repeat_result= repeat_count=
 repeat_policy() {
     route_content_signature /opt/etc/bot/protocol_catalog.py /opt/etc/bot/service_catalog.py \
         /opt/etc/bot/unblock_lists.py /opt/etc/bot/route_intersections.py /opt/etc/bot/service_routes.py \
@@ -1308,7 +1333,17 @@ run_service_runtime_dedupe() {
         repeat_rows= repeat_pairs= repeat_headers=
         [ "$repeat_rc" = 1 ] || return 3
     fi
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" -S - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" "${BYPASS_RUNTIME_DEDUPE_FAST:-1}" "$initial" <<'PY'
+    local deferred="" previous="" input_digest="" input_filtered=""
+    case "$dedupe_input" in
+        *";runtime_ipsets=pending-"*)
+            deferred=${dedupe_input##*pending-}
+            if [ "$last_signature" = "$repeat_result" ] &&
+               [ "${last_signature%;runtime_ipsets=*}" = "${dedupe_input%;runtime_ipsets=*}" ] &&
+               ! runtime_dedupe_expired; then
+                previous=${last_signature##*=}
+            fi ;;
+    esac
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="/opt/etc/bot" "$python_bin" -S - "$verified_dump" "$ROUTE_IPSET_SIGNATURE_SETS" "${BYPASS_RUNTIME_DEDUPE_FAST:-1}" "$initial" "$deferred" "$previous" <<'PY'
 import sys
 
 # Cache five routing modules on tmpfs, never in /opt.
@@ -1360,7 +1395,7 @@ def prepare_route_cache():
         try:
             sys.pycache_prefix = os.path.join(cache, 'stdlib')
             sys.dont_write_bytecode = False
-            import ipaddress, socket, subprocess
+            import ipaddress, socket, subprocess, bisect, hashlib
         finally:
             sys.dont_write_bytecode = blocked
             sys.pycache_prefix = prefix
@@ -1387,6 +1422,20 @@ initial = None
 if sys.argv[4]:
     with open(sys.argv[4], encoding='utf-8') as source:
         initial = source.read()
+if len(sys.argv) > 6 and sys.argv[5]:
+    import os
+    if not initial:
+        raise SystemExit(3)
+    digest = service_routes.verified_route_digest(initial, sys.argv[2].split())
+    if digest is None:
+        # No writes made. Re-read through the ordinary shell parser.
+        raise SystemExit(5)
+    if digest[0] != sys.argv[5]:
+        raise SystemExit(3)
+    with os.fdopen(os.open(sys.argv[1] + '.input', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+        print(digest[1], digest[2], file=stream)
+    if digest[2] == sys.argv[6]:
+        raise SystemExit(4)
 result, verified = verified_runtime_cleanup(sys.argv[2].split(), initial=initial)
 deleted = int(result.get('deleted_members') or 0)
 failed = int(result.get('failed_members') or 0)
@@ -1409,7 +1458,10 @@ if deleted:
             proof = service_routes.repeated_host_rows(initial, verified, deleted, sys.argv[2].split())
             if proof:
                 with os.fdopen(os.open(sys.argv[1] + '.rows', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
-                    print(*proof, file=stream)
+                    # Size and row count are hints only, never evidence for writes.
+                    losing = proof[4].split(':', 1)[0]
+                    count = verified.count('\nadd ' + losing + ' ') if 32768 <= len(verified) <= 131072 else '-'
+                    print(*proof, count, file=stream)
         except (OSError, ValueError, AttributeError):
             pass
     # Reuse the existing process for large IPv4 dumps. The shell
@@ -1424,6 +1476,30 @@ if deleted:
             pass
 PY
     rc=$?
+    if [ -n "$deferred" ]; then
+        if [ "$rc" = 5 ]; then
+            # The scheduler hint was cleared. Only a fresh, ordinary scan
+            # can decide whether to schedule a write.
+            repeat_pairs=
+            runtime_dedupe_due || return 4
+            case "$dedupe_input" in *";runtime_ipsets=pending-"*) return 3 ;; esac
+            ! unblock_ipset_running && [ ! -d "${REDIRECT_LOCK_DIR:-/tmp/bypass-redirect-iptables-ipv4.lock}" ] || return 3
+            run_service_runtime_dedupe
+            return $?
+        fi
+        if [ -s "$verified_dump.input" ] &&
+           read -r input_filtered input_digest < "$verified_dump.input" &&
+           [ "${#input_filtered}" = 64 ] && [ "${#input_digest}" = 64 ]; then
+            # Keep the parsed preimage for exact repeats just as the awk path does.
+            (umask 077; printf '%s\n%s\n' "v7:1:$ROUTE_IPSET_SIGNATURE_SETS" "$deferred $input_filtered $input_digest" > "$RUNTIME_DEDUPE_LOCK_DIR/input") &&
+                mv -f "$RUNTIME_DEDUPE_LOCK_DIR/input" "$RUNTIME_DEDUPE_STATE_FILE.input" || :
+            dedupe_input="${dedupe_input%;runtime_ipsets=*};runtime_ipsets=$input_digest"
+        else
+            # Never acknowledge a provisional signature.
+            rc=3
+        fi
+        rm -f "$verified_dump.input"
+    fi
     if [ "$rc" -eq 0 ] && [ -s "$verified_dump" ]; then
         # Hash the verified postimage only. A subsequent DNS edit must
         # mismatch it on the next tick, not be swallowed by a new live read.
@@ -1441,7 +1517,7 @@ PY
            [ "${verified_signature%;runtime_ipsets=*}" = "${dedupe_input%;runtime_ipsets=*}" ]; then
             if [ "$rc" = 0 ] && [ -n "$policy_before" ] && [ -s "$verified_dump.rows" ] &&
                 [ "$(repeat_policy)" = "$policy_before" ] &&
-                read -r repeat_before repeat_after repeat_rows repeat_headers repeat_pairs < "$verified_dump.rows"; then
+                read -r repeat_before repeat_after repeat_rows repeat_headers repeat_pairs repeat_count < "$verified_dump.rows"; then
                 repeat_source=$dedupe_input repeat_code=$policy_before repeat_result=$verified_signature repeat_ts=$now
             fi
             dedupe_input="$verified_signature"
@@ -1457,7 +1533,7 @@ cleanup_runtime_dedupe_lock() {
     [ "$dedupe_locked" = 1 ] || return 0
     dedupe_locked=0
     owns_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner" || return 1
-    for item in scan input verified.save verified.save.digest verified.save.rows live projected projected.live headers expected recheck priority.save priority.pairs; do
+    for item in scan input verified.save verified.save.digest verified.save.rows verified.save.input live projected projected.live headers expected recheck priority.save priority.pairs; do
         [ ! -f "$RUNTIME_DEDUPE_LOCK_DIR/$item" ] || rm -f "$RUNTIME_DEDUPE_LOCK_DIR/$item"
     done
     release_workspace "$RUNTIME_DEDUPE_LOCK_DIR" "$dedupe_owner"
@@ -1573,7 +1649,12 @@ run_runtime_dedupe() {
         else
             worker_rc=$?
             [ "$worker_rc" != 3 ] || rm -f "$RUNTIME_DEDUPE_STATE_FILE" || true
-            stage_mark worker_end "$worker_rc"
+            if [ "$worker_rc" = 4 ]; then
+                # Same semantic snapshot. Do not advance the forced deadline.
+                stage_mark worker_end 0
+            else
+                stage_mark worker_end "$worker_rc"
+            fi
         fi
     fi
     cleanup_runtime_dedupe_lock
