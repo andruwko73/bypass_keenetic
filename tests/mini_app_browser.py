@@ -603,11 +603,20 @@ def main(output=None):
             review("proxySet:1")
             hit("nav:more")
             contains("Настройки")
+            order = page.locator('#view [data-a^="go:"]').evaluate_all(
+                "items => items.map(el => el.dataset.a)"
+            )
+            assert order == [
+                "go:theme", "go:mode", "go:bot", "go:checks", "go:access",
+                "go:calls", "go:diag", "go:health",
+            ], order
             verify_layout()
             if output:
                 page.screenshot(path=output / "more.png")
             hit("go:calls")
             contains("Приостановить обучение")
+            if output:
+                page.screenshot(path=output / "calls.png")
             assert page.locator('[data-a="nav:more"][aria-current="page"]').count() == 1
             hit("back")
             hit("go:checks")
@@ -615,20 +624,28 @@ def main(output=None):
             hit("back")
             hit("go:mode")
             review("mode:0", True)
-            hit("nav:more")
+            hit("nav:home")
+            contains("В сети")
+            assert not page.get_by_text("Быстрый запуск", exact=True).count()
+            assert not page.locator('[data-a="go:diag"]').count()
+            assert page.locator('[data-a="go:commands"]').count() == 1
+            if output:
+                page.locator('[data-a="go:commands"]').scroll_into_view_if_needed()
+                page.screenshot(path=output / "quick.png")
             hit("go:commands")
             contains("Перезагрузить роутер")
+            assert page.locator('[data-a="nav:home"][aria-current="page"]').count() == 1
             assert page.locator("button.line.danger").count() == 3
             verify_layout()
             if output:
                 page.screenshot(path=output / "commands.png")
             for ix in (0, 1, 2, 4, 5):
                 review("cmd:" + str(ix), ix in (4, 5))
-                hit("nav:more")
+                hit("nav:home")
                 hit("go:commands")
             review("remove", True)
             fixture._dns_override_enabled = lambda: False
-            hit("nav:more")
+            hit("nav:home")
             hit("go:commands")
             review("cmd:3")
             hit("nav:lists")
@@ -795,7 +812,7 @@ def main(output=None):
             hit("route:youtube")
             assert not page.locator("#target").count()
             hit("close")
-            hit("nav:more")
+            hit("nav:home")
             hit("go:commands")
             assert page.locator('[data-a="cmd:5"]').is_disabled()
             print("prepared", len(prepared), sorted(prepared))

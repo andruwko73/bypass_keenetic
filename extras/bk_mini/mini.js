@@ -156,7 +156,7 @@ async function refresh(fresh=false,y=0,overview=null){
  }finally{if(seq===epoch){reading=null;schedule()}}
 }
 function chromeUI(){
- const area=trail[0]?.[0]==='more'?'more':({editor:'lists',routes:'lists',move:'lists',cross:'lists',checks:'keys',calls:'log',health:'log'})[screen]||(nav.some(x=>x[0]===screen)?screen:'more');
+ const area=screen==='commands'&&trail[0]?.[0]==='home'?'home':trail[0]?.[0]==='more'?'more':({editor:'lists',routes:'lists',move:'lists',cross:'lists',checks:'keys',calls:'log',health:'log'})[screen]||(nav.some(x=>x[0]===screen)?screen:'more');
  $('#header').innerHTML=(trail.length?ib('back','back','Назад'):ib('reload','sync','Обновить'))+'<div class="grow"><b>Bypass Keenetic</b><span class="demo">'+(stale?'Снимок устарел':info.write?'Управление':'Только просмотр')+' · '+(modes[modeKeys.indexOf(info.mode)]||'Mini App')+'</span></div>'+ib(screen==='theme'?'back':'go:theme',screen==='theme'?'close':'paint',screen==='theme'?'Закрыть':'Оформление');
  $('#nav').innerHTML=join(nav.map(([a,t,i])=>btn('nav:'+a,ico(i,21)+t,'',a===area?'aria-current="page"':'')))
 }
@@ -234,7 +234,7 @@ function home(){
  btn('go:health','<span class="metrichead">Память'+ico('box',17)+'</span><strong>'+mb(h.used_kb)+' <span class="unit">/ '+mb(h.total_kb)+' МБ</span></strong>'+bar(n,n>85?'warn':''),'card metric')+'</div>'+
  memoryNotice(h)+
  sec('Карта сервисов',tx('go:routes','Все сервисы '+ico('arr',14)))+(info.routes?.length?card(join(info.routes.map(routeRow))):p('Данные о сервисах пока недоступны.'))+
- sec('Быстрый доступ')+card(row('fast','key',advanced()?'Пул ключей':'Подключения',display(info.proxy))+row('go:bot','tg','Быстрый запуск','Режим и запуск бота')+row('go:diag','pulse','Диагностика маршрутов','Сравнить доступность сервисов'))+
+ sec('Быстрый доступ')+card(row('fast','key',advanced()?'Пул ключей':'Подключения',display(info.proxy))+row('go:commands','system','Сервисные команды','Обновление, откат и перезапуск'))+
  sec('Накопитель')+card(row('go:health','box','Свободно '+mb(h.flash_free_kb)+' МБ','Всего '+mb(h.flash_total_kb)+' МБ'))
 }
 function health(){const h=data;return title('Ресурсы роутера',h.stale?'Последние доступные данные':h.age!=null?'Обновлено '+h.age+' с назад':'Состояние системы',ib('reload','sync','Обновить'))+
@@ -243,15 +243,14 @@ function health(){const h=data;return title('Ресурсы роутера',h.st
  (h.persistent_rss_kb!=null?row('','box','Постоянные процессы','Сумма RSS, включая бота',mb(h.persistent_rss_kb)+' МБ')+row('','clock','Временные процессы','Фоновые проверки и задачи',mb(h.temporary_rss_kb)+' МБ'):'')+row('','folder','Накопитель','Свободно '+mb(h.flash_free_kb)+' из '+mb(h.flash_total_kb)+' МБ',mb(h.flash_used_kb)+' МБ занято'))+sec('Службы')+card(row('go:bot','tg','Telegram-бот',botState()+' · '+display(info.proxy),'Настроить')+row('go:commands','globe','DNS и обслуживание','DNS Override '+(data.dns?'включён':'выключен'),'Настроить')+row('go:calls','signal','Звонки','Автообучение '+(data.learning?'включено':'неактивно'),'Настроить')+row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)],'Изменить'))}
 function more(){
  return title('Ещё')+sec('Настройки')+card(
-  row('go:calls','signal','Звонки Telegram','Автообучение маршрутам звонков')+
+  row('go:theme','paint','Оформление',themes[theme.mode]+' · свой фон и оттенки текста','','purple')+
+  row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)])+
   row('go:bot','tg','Telegram-бот','Прокси и замена ключа · '+display(info.proxy),'','blue')+
   (advanced()?row('go:checks','globe','Проверки ключей','Базовые и дополнительные сервисы'):'')+
-  row('go:mode','settings','Режим программы',modes[modeKeys.indexOf(info.mode)])+
-  row('go:theme','paint','Оформление',themes[theme.mode]+' · свой фон и оттенки текста','','purple')+
-  row('go:access','lock','Доступ к Mini App','Привязка и сеансы'))+
+  row('go:access','lock','Доступ к Mini App','Привязка и сеансы')+
+  row('go:calls','signal','Звонки Telegram','Автообучение маршрутам звонков'))+
   sec('Инструменты')+card(row('go:diag','pulse','Диагностика маршрутов')+
-  row('go:health','cpu','Состояние роутера')+
-  row('go:commands','system','Сервисные команды','Обновление, откат и перезапуск'))+
+  row('go:health','cpu','Состояние роутера'))+
   p('Bypass Keenetic · '+esc(info.version))
 }
 function bot(){return title('Telegram-бот')+card(row('','bot','Состояние',botState()))+gap+primary('start','Повторить запуск','play')+sec('Маршрут')+card(row('proxy','route','Прокси бота',display(info.proxy))+row('fast','key','Замена ключа'))+(info.recovery?note('Восстановление связи',info.recovery):'')+note('Локальная панель на Android','При ERR_LOCAL_NETWORK_PERMISSION_MISSING подключитесь к домашнему Wi-Fi. В разрешениях Chrome проверьте доступ к локальной сети или устройствам поблизости. Затем снова откройте панель.')+note('Если нет связи','Откройте домашнюю панель. Бот и Mini App не нужны для локального управления.')}
